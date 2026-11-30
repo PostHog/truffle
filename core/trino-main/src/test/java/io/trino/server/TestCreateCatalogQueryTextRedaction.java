@@ -186,9 +186,31 @@ public class TestCreateCatalogQueryTextRedaction
             assertThat(results.getError().getErrorName()).isEqualTo("NOT_SUPPORTED");
             assertRedacted(results.getId(), SECRET);
         }
-        // A harmless client prepared statement still works
+        // Prepared CREATE CATALOG with parameter placeholders executed via EXECUTE ... USING
+        String parameterizedPrepared = "CREATE CATALOG redaction_header_param USING tpch WITH (\"connection-password\" = ?)";
+        QueryResults parameterizedResults = run(
+                "EXECUTE redaction_header_param USING '" + SECRET + "'",
+                "redaction_header_param=" + URLEncoder.encode(parameterizedPrepared, UTF_8));
+        assertThat(parameterizedResults.getError()).isNotNull();
+        assertThat(parameterizedResults.getError().getErrorName()).isEqualTo("NOT_SUPPORTED");
+        assertThat(assertRedacted(parameterizedResults.getId(), SECRET))
+                .isEqualTo("EXECUTE redaction_header_param USING '***'");
+
+        QueryResults brokenParameterizedResults = run(
+                "EXECUTE redaction_header_param USING '" + SECRET + "' 'broken'",
+                "redaction_header_param=" + URLEncoder.encode(parameterizedPrepared, UTF_8));
+        assertThat(brokenParameterizedResults.getError()).isNotNull();
+        assertThat(brokenParameterizedResults.getError().getErrorName()).isEqualTo("NOT_SUPPORTED");
+        assertThat(assertRedacted(brokenParameterizedResults.getId(), SECRET))
+                .isEqualTo(REDACTED_STATEMENT);
+
+        // A harmless client prepared statement still works and records its parameters unchanged
         QueryResults results = run("EXECUTE harmless", "harmless=" + URLEncoder.encode("SELECT 'create catalog'", UTF_8));
         assertThat(results.getError()).isNull();
+        QueryResults harmlessParamResults = run("EXECUTE harmless_param USING 'visible-value'", "harmless_param=" + URLEncoder.encode("SELECT ?", UTF_8));
+        assertThat(harmlessParamResults.getError()).isNull();
+        assertThat(server.getDispatchManager().getQueryInfo(new QueryId(harmlessParamResults.getId())).getQuery())
+                .isEqualTo("EXECUTE harmless_param USING 'visible-value'");
     }
 
     @Test

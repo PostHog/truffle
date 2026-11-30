@@ -16,6 +16,7 @@ package io.trino.execution;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.tree.CreateCatalog;
+import io.trino.sql.tree.Execute;
 import io.trino.sql.tree.ExecuteImmediate;
 import io.trino.sql.tree.Explain;
 import io.trino.sql.tree.Expression;
@@ -84,13 +85,38 @@ public final class CatalogPropertyRedaction
     }
 
     /**
-     * The recorded text for a parsed statement that is, or wraps, a {@code CREATE CATALOG}, with
-     * every property value masked. Empty when the statement defines no catalog properties, in which
-     * case the original text is recorded unchanged.
+     * The recorded text for a parsed statement that is, or wraps, a {@code CREATE CATALOG}
+     * (or an {@code EXECUTE ... USING} statement whose target prepared statement is unknown),
+     * with every property or parameter value masked. Empty when the statement needs no redaction,
+     * in which case the original text is recorded unchanged.
      */
     public static Optional<String> redactedSql(Statement statement, SqlParser sqlParser)
     {
-        return redact(statement, sqlParser).map(redacted -> formatSql(redacted));
+        return redactedSql(statement, Optional.empty(), sqlParser);
+    }
+
+    /**
+     * The recorded text for a parsed statement, using the resolved prepared SQL when available to
+     * determine whether {@code EXECUTE ... USING} parameters must be masked.
+     */
+    public static Optional<String> redactedSql(Statement statement, Optional<String> preparedSql, SqlParser sqlParser)
+    {
+        return redact(statement, preparedSql, sqlParser).map(redacted -> formatSql(redacted));
+    }
+
+    /**
+     * Redacts a submitted query whose session carries a prepared statement that defines catalog
+     * properties, before rejecting the request. If the query cannot be parsed, replaces the whole
+     * query text so parameter literals cannot leak.
+     */
+    public static String redactForRejectedPreparedStatement(String query, SqlParser sqlParser)
+    {
+        try {
+            return redactedSql(sqlParser.createStatement(query), sqlParser).orElse(query);
+        }
+        catch (ParsingException | IllegalArgumentException _) {
+            return REDACTED_STATEMENT;
+        }
     }
 
     /**
@@ -98,7 +124,13 @@ public final class CatalogPropertyRedaction
      */
     public static boolean definesCatalogProperties(Statement statement, SqlParser sqlParser)
     {
-        return redact(statement, sqlParser).isPresent();
+        return switch (statement) {
+            case CreateCatalog _ -> true;
+            case Explain explain -> definesCatalogProperties(explain.getStatement(), sqlParser);
+            case Prepare prepare -> definesCatalogProperties(prepare.getStatement(), sqlParser);
+            case ExecuteImmediate executeImmediate -> definesCatalogProperties(executeImmediate.getStatement().getValue(), sqlParser);
+            default -> false;
+        };
     }
 
     /**
@@ -118,17 +150,29 @@ public final class CatalogPropertyRedaction
         }
     }
 
-    private static Optional<Statement> redact(Statement statement, SqlParser sqlParser)
+    private static Optional<Statement> redact(Statement statement, Optional<String> preparedSql, SqlParser sqlParser)
     {
         return switch (statement) {
             case CreateCatalog createCatalog -> Optional.of(redact(createCatalog));
-            case Explain explain -> redact(explain.getStatement(), sqlParser)
+            case Explain explain -> redact(explain.getStatement(), preparedSql, sqlParser)
                     .map(inner -> new Explain(location(explain), inner, explain.getOptions()));
-            case Prepare prepare -> redact(prepare.getStatement(), sqlParser)
+            case Prepare prepare -> redact(prepare.getStatement(), preparedSql, sqlParser)
                     .map(inner -> new Prepare(location(prepare), prepare.getName(), inner));
             case ExecuteImmediate executeImmediate -> redact(executeImmediate, sqlParser);
+            case Execute execute -> redact(execute, preparedSql, sqlParser);
             default -> Optional.empty();
         };
+    }
+
+    private static Optional<Statement> redact(Execute execute, Optional<String> preparedSql, SqlParser sqlParser)
+    {
+        if (execute.getParameters().isEmpty()) {
+            return Optional.empty();
+        }
+        if (preparedSql.isPresent() && !definesCatalogProperties(preparedSql.get(), sqlParser)) {
+            return Optional.empty();
+        }
+        return Optional.of(new Execute(location(execute), execute.getName(), redactParameters(execute.getParameters())));
     }
 
     private static Optional<Statement> redact(ExecuteImmediate executeImmediate, SqlParser sqlParser)
@@ -139,7 +183,7 @@ public final class CatalogPropertyRedaction
         }
         String redactedInner;
         try {
-            Optional<Statement> inner = redact(sqlParser.createStatement(innerSql), sqlParser);
+            Optional<Statement> inner = redact(sqlParser.createStatement(innerSql), Optional.empty(), sqlParser);
             if (inner.isEmpty()) {
                 return Optional.empty();
             }
@@ -152,13 +196,17 @@ public final class CatalogPropertyRedaction
             redactedInner = REDACTED_STATEMENT;
         }
         // The parameters are the values of the inner statement's placeholders, so they are masked too
-        List<Expression> parameters = executeImmediate.getParameters().stream()
-                .map(_ -> (Expression) new StringLiteral(UNKNOWN_LOCATION, REDACTED_VALUE))
-                .collect(toImmutableList());
         return Optional.of(new ExecuteImmediate(
                 location(executeImmediate),
                 new StringLiteral(executeImmediate.getStatement().getLocation().orElse(UNKNOWN_LOCATION), redactedInner),
-                parameters));
+                redactParameters(executeImmediate.getParameters())));
+    }
+
+    private static List<Expression> redactParameters(List<Expression> parameters)
+    {
+        return parameters.stream()
+                .map(_ -> (Expression) new StringLiteral(UNKNOWN_LOCATION, REDACTED_VALUE))
+                .collect(toImmutableList());
     }
 
     private static CreateCatalog redact(CreateCatalog createCatalog)

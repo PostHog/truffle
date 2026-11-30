@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.hoglake;
 
+import io.airlift.log.Logger;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInput;
@@ -26,6 +27,7 @@ import java.util.Optional;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.trino.plugin.hoglake.HoglakeDeletionVector.invalid;
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_DELETION_VECTOR_NOT_FOUND;
+import static io.trino.plugin.hoglake.HoglakeStorageRedaction.sanitizeLocation;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -54,6 +56,8 @@ import static java.util.Objects.requireNonNull;
  */
 final class HoglakeDeletionVectorLoader
 {
+    private static final Logger log = Logger.get(HoglakeDeletionVectorLoader.class);
+
     /**
      * The largest serialized vector this connector reads into memory.
      * Decoded allocations are reserved separately against query memory.
@@ -86,12 +90,14 @@ final class HoglakeDeletionVectorLoader
             throw new IllegalArgumentException("split has no deletion vector");
         }
         String path = split.deleteFilePath().orElseThrow();
+        String sanitizedPath = sanitizeLocation(path);
         Optional<String> format = split.deleteFileFormat();
         if (format.isPresent() && !HoglakeDeletionVector.PUFFIN_DELETION_VECTOR_FORMAT.equals(format.get())) {
+            log.debug("Unsupported hoglake deletion vector format '%s' for %s", format.get(), path);
             throw new TrinoException(
                     HOGLAKE_DELETION_VECTOR_NOT_FOUND,
                     "Unsupported hoglake deletion vector format '%s' for %s (only '%s' is supported)"
-                            .formatted(format.get(), path, HoglakeDeletionVector.PUFFIN_DELETION_VECTOR_FORMAT));
+                            .formatted(format.get(), sanitizedPath, HoglakeDeletionVector.PUFFIN_DELETION_VECTOR_FORMAT));
         }
         TrinoInputFile inputFile = fileSystem.newInputFile(Location.of(path));
         long length;
@@ -99,13 +105,15 @@ final class HoglakeDeletionVectorLoader
             length = inputFile.length();
         }
         catch (IOException e) {
-            throw new TrinoException(HOGLAKE_DELETION_VECTOR_NOT_FOUND, "Failed to read hoglake deletion vector " + path, e);
+            log.debug(e, "Failed to read hoglake deletion vector %s", path);
+            throw new TrinoException(HOGLAKE_DELETION_VECTOR_NOT_FOUND, "Failed to read hoglake deletion vector " + sanitizedPath, e);
         }
         if (length < 0 || length > MAX_DELETION_VECTOR_BYTES) {
+            log.debug("hoglake deletion vector %s is %d bytes, outside limit %d", path, length, MAX_DELETION_VECTOR_BYTES);
             throw new TrinoException(
                     HOGLAKE_DELETION_VECTOR_NOT_FOUND,
                     "hoglake deletion vector %s is %d bytes, outside the 0-to-%d-byte limit this connector reads"
-                            .formatted(path, length, MAX_DELETION_VECTOR_BYTES));
+                            .formatted(sanitizedPath, length, MAX_DELETION_VECTOR_BYTES));
         }
         LocalMemoryContext inputMemory = resources.allocation().newLocalMemoryContext("hoglake_deletion_vector_input");
         inputMemory.setBytes(sizeOfByteArray(toIntExact(length)));
@@ -120,35 +128,42 @@ final class HoglakeDeletionVectorLoader
     private static HoglakeDeletionVector read(TrinoInputFile inputFile, int length, HoglakeSplitResources resources)
     {
         // This scope ends before the caller releases the input reservation.
+        String sanitizedLocation = sanitizeLocation(inputFile.location().toString());
         byte[] bytes = new byte[length];
         try (TrinoInput input = inputFile.newInput()) {
             input.readFully(0, bytes, 0, bytes.length);
         }
         catch (IOException e) {
-            throw new TrinoException(HOGLAKE_DELETION_VECTOR_NOT_FOUND, "Failed to read hoglake deletion vector " + inputFile.location(), e);
+            log.debug(e, "Failed to read hoglake deletion vector %s", inputFile.location());
+            throw new TrinoException(HOGLAKE_DELETION_VECTOR_NOT_FOUND, "Failed to read hoglake deletion vector " + sanitizedLocation, e);
         }
-        return HoglakeDeletionVector.read(bytes, inputFile.location().toString(), resources.allocation());
+        return HoglakeDeletionVector.read(bytes, sanitizedLocation, resources.allocation());
     }
 
     private static void validate(HoglakeDeletionVector deletionVector, HoglakeSplit split, long rowCount)
     {
         String path = split.deleteFilePath().orElseThrow();
+        String sanitizedPath = sanitizeLocation(path);
+        String sanitizedDataPath = sanitizeLocation(split.path());
         if (deletionVector.cardinality() != split.deleteCount()) {
-            throw invalid(path, "the catalog reports %d deleted rows but the vector deletes %d"
+            log.debug("Invalid hoglake deletion vector %s: catalog delete count %d != bitmap cardinality %d", path, split.deleteCount(), deletionVector.cardinality());
+            throw invalid(sanitizedPath, "the catalog reports %d deleted rows but the vector deletes %d"
                     .formatted(split.deleteCount(), deletionVector.cardinality()), null);
         }
         deletionVector.referencedDataFile().ifPresent(referenced -> {
             if (!referenced.equals(split.path())) {
-                throw invalid(path, "the vector references data file %s but is paired with %s"
-                        .formatted(referenced, split.path()), null);
+                log.debug("Invalid hoglake deletion vector %s: references %s instead of %s", path, referenced, split.path());
+                throw invalid(sanitizedPath, "the vector references data file %s but is paired with %s"
+                        .formatted(sanitizeLocation(referenced), sanitizedDataPath), null);
             }
         });
         // Scans supply the footer's physical row count; metadata counts
         // deliberately trust the catalog's row count.
         deletionVector.maximumDeletedPosition().ifPresent(lastDeleted -> {
             if (lastDeleted >= rowCount) {
-                throw invalid(path, "the vector deletes row %d, beyond the %d rows of data file %s"
-                        .formatted(lastDeleted, rowCount, split.path()), null);
+                log.debug("Invalid hoglake deletion vector %s: deletes row %d beyond %d rows of %s", path, lastDeleted, rowCount, split.path());
+                throw invalid(sanitizedPath, "the vector deletes row %d, beyond the %d rows of data file %s"
+                        .formatted(lastDeleted, rowCount, sanitizedDataPath), null);
             }
         });
     }

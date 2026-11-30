@@ -39,6 +39,7 @@ import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_DELETION_VECTOR_INVALID;
+import static io.trino.plugin.hoglake.HoglakeStorageRedaction.sanitizeLocation;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -219,7 +220,7 @@ public final class HoglakeDeletionVector
     {
         return new TrinoException(
                 HOGLAKE_DELETION_VECTOR_INVALID,
-                "Invalid hoglake deletion vector %s: %s".formatted(location, message),
+                "Invalid hoglake deletion vector %s: %s".formatted(sanitizeLocation(location), message),
                 cause);
     }
 

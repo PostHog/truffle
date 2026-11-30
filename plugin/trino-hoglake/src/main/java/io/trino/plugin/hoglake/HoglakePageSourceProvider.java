@@ -14,6 +14,7 @@
 package io.trino.plugin.hoglake;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
@@ -92,6 +93,7 @@ import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.plugin.hoglake.HoglakeSessionProperties.isVariantLazyResidualEnabled;
 import static io.trino.plugin.hoglake.HoglakeSessionProperties.isVariantPathAssemblyEnabled;
+import static io.trino.plugin.hoglake.HoglakeStorageRedaction.sanitizeLocation;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -126,6 +128,7 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 public class HoglakePageSourceProvider
         implements ConnectorPageSourceProvider
 {
+    private static final Logger log = Logger.get(HoglakePageSourceProvider.class);
     private static final int DOMAIN_COMPACTION_THRESHOLD = 100;
     // Parquet ends with a 4-byte footer length and the 4-byte "PAR1" magic.
     private static final int PARQUET_TRAILER_SIZE = Integer.BYTES + 4;
@@ -276,9 +279,10 @@ public class HoglakePageSourceProvider
             if (e instanceof TrinoException trinoException) {
                 throw trinoException;
             }
+            log.debug(e, "Failed to open parquet file %s for table %s", hoglakeSplit.path(), ((HoglakeTableHandle) table).schemaTableName());
             throw new TrinoException(
                     GENERIC_INTERNAL_ERROR,
-                    "Failed to open parquet file: " + hoglakeSplit.path(),
+                    "Failed to open parquet file: " + sanitizeLocation(hoglakeSplit.path()),
                     e);
         }
     }
@@ -617,11 +621,13 @@ public class HoglakePageSourceProvider
             return column.variantPathTree().map(shredding::prune).orElse(shredding);
         }
         catch (TrinoException e) {
-            throw new TrinoException(e::getErrorCode, "Cannot read column %s from data file %s: %s".formatted(column.name(), path, e.getRawMessage()), e);
+            log.debug(e, "Cannot read column %s from data file %s", column.name(), path);
+            throw new TrinoException(e::getErrorCode, "Cannot read column %s from data file %s: %s".formatted(column.name(), sanitizeLocation(path), e.getRawMessage()), e);
         }
         catch (ParquetCorruptionException e) {
             // Like an unshredded VARIANT group with an unexpected shape
-            throw new TrinoException(NOT_SUPPORTED, "Cannot read column %s from data file %s: %s".formatted(column.name(), path, e.getMessage()), e);
+            log.debug(e, "Cannot read column %s from data file %s", column.name(), path);
+            throw new TrinoException(NOT_SUPPORTED, "Cannot read column %s from data file %s: %s".formatted(column.name(), sanitizeLocation(path), e.getMessage()), e);
         }
     }
 
@@ -665,7 +671,8 @@ public class HoglakePageSourceProvider
             return HoglakeParquetFields.construct(column, physical);
         }
         catch (TrinoException e) {
-            throw new TrinoException(e::getErrorCode, "Cannot read column %s from data file %s: %s".formatted(column.name(), path, e.getRawMessage()), e);
+            log.debug(e, "Cannot read column %s from data file %s", column.name(), path);
+            throw new TrinoException(e::getErrorCode, "Cannot read column %s from data file %s: %s".formatted(column.name(), sanitizeLocation(path), e.getRawMessage()), e);
         }
     }
 
@@ -819,7 +826,8 @@ public class HoglakePageSourceProvider
                 collidingNames = collidingFieldNames(binding.get(), originalNames.children().get(index));
             }
             if (collidingNames.size() > 1) {
-                throw new TrinoException(NOT_SUPPORTED, "Cannot read column %s from data file %s: Names that differ only by case are not supported: %s".formatted(column.name(), path, String.join(", ", collidingNames)));
+                log.debug("Cannot read column %s from data file %s: case collision %s", column.name(), path, collidingNames);
+                throw new TrinoException(NOT_SUPPORTED, "Cannot read column %s from data file %s: Names that differ only by case are not supported: %s".formatted(column.name(), sanitizeLocation(path), String.join(", ", collidingNames)));
             }
         }
     }

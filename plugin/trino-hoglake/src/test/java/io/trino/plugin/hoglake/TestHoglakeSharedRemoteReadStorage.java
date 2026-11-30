@@ -16,6 +16,9 @@ package io.trino.plugin.hoglake;
 import com.google.common.collect.ImmutableMap;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
+import io.trino.plugin.hoglake.testing.ConnectorTestFixtures.FileColumn;
+import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.Connector;
@@ -25,7 +28,13 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.security.AccessDeniedException;
+import io.trino.spi.security.BasicPrincipal;
+import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.TestingConnectorContext;
+import io.trino.testing.TestingConnectorSession;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -34,15 +43,21 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Path;
 import java.security.KeyPair;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.claims;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.config;
@@ -50,6 +65,7 @@ import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.keyPair;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.session;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.token;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.writeJwks;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static io.trino.spi.transaction.IsolationLevel.READ_COMMITTED;
@@ -92,7 +108,7 @@ final class TestHoglakeSharedRemoteReadStorage
         Connector worker = new HoglakeConnectorFactory().create("synthetic-worker", properties(jwks, s3), new TestingConnectorContext());
         try {
             String jwt = token(key, KEY_ID, profileClaims(Instant.now(), "7"));
-            ConnectorSession caller = session(USER, PRINCIPAL, jwt);
+            ConnectorSession caller = sessionWithProperties(worker, jwt);
             HoglakeTableHandle team7 = table("team_7", true);
 
             // Refused before any storage request: no token, a token without the
@@ -137,6 +153,231 @@ final class TestHoglakeSharedRemoteReadStorage
         finally {
             worker.shutdown();
             s3.stop(0);
+        }
+    }
+
+    @Test
+    void testStorageDenialRedactsAllAccessDeniedExceptionTypes()
+    {
+        List<RuntimeException> failures = List.of(
+                new TrinoException(
+                        GENERIC_INTERNAL_ERROR,
+                        "Failed to open parquet file: s3://synthetic-bucket/team_7/data.parquet",
+                        new java.nio.file.AccessDeniedException("s3://synthetic-bucket/team_7/data.parquet")),
+                new TrinoException(
+                        GENERIC_INTERNAL_ERROR,
+                        "Failed to open parquet file",
+                        new AccessDeniedException("role denied for s3://synthetic-bucket/team_7/data.parquet")));
+        for (RuntimeException failure : failures) {
+            RuntimeException redacted = HoglakeSharedReadPath.storageDenial(failure);
+            assertThat(redacted)
+                    .isInstanceOfSatisfying(TrinoException.class, e ->
+                            assertThat(e.getErrorCode()).isEqualTo(PERMISSION_DENIED.toErrorCode()))
+                    .hasMessage("Shared Hoglake storage session does not allow this read")
+                    .hasNoCause();
+        }
+    }
+
+    @Test
+    void testWorkerBodylessS3ForbiddenOnDeletionVectorHeadIsRedacted()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwks = directory.resolve("worker-dv-403.jwks");
+        writeJwks(jwks, key, KEY_ID);
+        byte[] parquetBytes = sampleParquet();
+        String dataPath = "s3://synthetic-bucket/stream/team_id=7/data.parquet";
+        String deletePath = "s3://synthetic-bucket/stream/team_id=7/data.puffin";
+        HttpServer s3 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        s3.createContext("/", exchange -> {
+            if (exchange.getRequestURI().getPath().equals("/synthetic-bucket/stream/team_id=7/data.parquet")) {
+                serveBytes(exchange, parquetBytes);
+                return;
+            }
+            // Bodyless HTTP 403 on HEAD surfaces as S3Exception(403), not AccessDeniedException
+            try (exchange) {
+                exchange.sendResponseHeaders(403, -1);
+            }
+        });
+        s3.start();
+        Connector worker = new HoglakeConnectorFactory().create("synthetic-worker", properties(jwks, s3), new TestingConnectorContext());
+        try {
+            String jwt = token(key, KEY_ID, profileClaims(Instant.now(), "7"));
+            ConnectorSession caller = sessionWithProperties(worker, jwt);
+            HoglakeTableHandle team7 = table("team_7", true);
+            HoglakeSplit split = new HoglakeSplit(dataPath, parquetBytes.length, 3, Optional.of(deletePath), 1, Optional.of("puffin-dv"));
+
+            // Both 8-arg and deprecated 7-arg createPageSource overloads must redact the 403
+            for (boolean useMemoryContext : List.of(true, false)) {
+                assertRedactedStorageDenial(
+                        () -> readSplit(worker, caller, team7, split, useMemoryContext),
+                        jwt,
+                        "synthetic-bucket",
+                        "data.parquet",
+                        "data.puffin");
+            }
+        }
+        finally {
+            worker.shutdown();
+            s3.stop(0);
+        }
+    }
+
+    @Test
+    void testWorkerLazyS3ForbiddenDuringGetNextSourcePageIsRedacted()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwks = directory.resolve("worker-lazy-403.jwks");
+        writeJwks(jwks, key, KEY_ID);
+        byte[] parquetBytes = sampleParquet();
+        int footerLength = ByteBuffer.wrap(parquetBytes, parquetBytes.length - 8, Integer.BYTES)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .getInt();
+        String dataPath = "s3://synthetic-bucket/stream/team_id=7/lazy.parquet";
+        AtomicInteger getCount = new AtomicInteger();
+        HttpServer s3 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        s3.createContext("/", exchange -> {
+            // Allow the footer tail read during createPageSource, then deny column chunk reads
+            if (getCount.incrementAndGet() == 1) {
+                serveBytes(exchange, parquetBytes);
+                return;
+            }
+            try (exchange) {
+                exchange.sendResponseHeaders(403, -1);
+            }
+        });
+        s3.start();
+        Connector worker = new HoglakeConnectorFactory().create("synthetic-worker", properties(jwks, s3), new TestingConnectorContext());
+        try {
+            String jwt = token(key, KEY_ID, profileClaims(Instant.now(), "7"));
+            ConnectorSession caller = sessionWithProperties(worker, jwt);
+            HoglakeTableHandle team7 = table("team_7", true);
+            // Non-whole-file range split disables small-file whole-file buffering so column chunks read lazily
+            HoglakeSplit split = new HoglakeSplit(
+                    0,
+                    dataPath,
+                    parquetBytes.length,
+                    3,
+                    Optional.empty(),
+                    0,
+                    Optional.empty(),
+                    0,
+                    parquetBytes.length - 1,
+                    SplitWeight.standard(),
+                    OptionalLong.of(footerLength),
+                    Optional.empty());
+
+            ConnectorTransactionHandle transaction = worker.beginTransaction(READ_COMMITTED, true, true);
+            try (ConnectorPageSource source = worker.getPageSourceProvider().createPageSource(
+                    transaction, caller, split, team7, Optional.empty(), List.<ColumnHandle>of(COLUMN), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT)) {
+                assertThat(getCount.get()).isEqualTo(1);
+                assertRedactedStorageDenial(
+                        () -> {
+                            while (!source.isFinished()) {
+                                source.getNextSourcePage();
+                            }
+                        },
+                        jwt,
+                        "synthetic-bucket",
+                        "lazy.parquet");
+            }
+        }
+        finally {
+            worker.shutdown();
+            s3.stop(0);
+        }
+    }
+
+    private static ConnectorSession sessionWithProperties(Connector worker, String jwt)
+    {
+        ConnectorIdentity identity = ConnectorIdentity.forUser(USER)
+                .withPrincipal(new BasicPrincipal(PRINCIPAL))
+                .withExtraCredentials(Map.of(HoglakeSharedSessionVerifier.SESSION_TOKEN, jwt))
+                .build();
+        return TestingConnectorSession.builder()
+                .setIdentity(identity)
+                .setPropertyMetadata(worker.getSessionProperties())
+                .build();
+    }
+
+    private static byte[] sampleParquet()
+    {
+        return ConnectorTestFixtures.writeParquet(List.of(new FileColumn(
+                Types.optional(PrimitiveTypeName.INT64).id(1).named("v"),
+                BIGINT,
+                Arrays.asList(10L, 20L, 30L))));
+    }
+
+    private static void assertRedactedStorageDenial(Runnable action, String jwt, String... forbidden)
+    {
+        assertThatThrownBy(action::run)
+                .isInstanceOfSatisfying(TrinoException.class, failure ->
+                        assertThat(failure.getErrorCode()).isEqualTo(PERMISSION_DENIED.toErrorCode()))
+                .hasMessage("Shared Hoglake storage session does not allow this read")
+                .hasNoCause()
+                .satisfies(failure -> {
+                    StringWriter trace = new StringWriter();
+                    failure.printStackTrace(new PrintWriter(trace));
+                    assertThat(trace.toString()).doesNotContain(jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN);
+                    for (String token : forbidden) {
+                        assertThat(trace.toString()).doesNotContain(token);
+                    }
+                });
+    }
+
+    private static void serveBytes(HttpExchange exchange, byte[] data)
+            throws IOException
+    {
+        try (exchange) {
+            if (exchange.getRequestMethod().equals("HEAD")) {
+                exchange.getResponseHeaders().set("Content-Length", Integer.toString(data.length));
+                exchange.sendResponseHeaders(200, -1);
+                return;
+            }
+            String range = exchange.getRequestHeaders().getFirst("Range");
+            if (range != null) {
+                Matcher suffixMatcher = Pattern.compile("bytes=-(\\d+)").matcher(range);
+                if (suffixMatcher.matches()) {
+                    int suffix = Integer.parseInt(suffixMatcher.group(1));
+                    int start = Math.max(0, data.length - suffix);
+                    int end = data.length - 1;
+                    byte[] slice = Arrays.copyOfRange(data, start, end + 1);
+                    exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + data.length);
+                    exchange.sendResponseHeaders(206, slice.length);
+                    exchange.getResponseBody().write(slice);
+                    return;
+                }
+                Matcher matcher = Pattern.compile("bytes=(\\d+)-(\\d*)").matcher(range);
+                if (matcher.matches()) {
+                    int start = Integer.parseInt(matcher.group(1));
+                    int end = matcher.group(2).isEmpty() ? data.length - 1 : Math.min(Integer.parseInt(matcher.group(2)), data.length - 1);
+                    byte[] slice = Arrays.copyOfRange(data, start, end + 1);
+                    exchange.getResponseHeaders().set("Content-Range", "bytes " + start + "-" + end + "/" + data.length);
+                    exchange.sendResponseHeaders(206, slice.length);
+                    exchange.getResponseBody().write(slice);
+                    return;
+                }
+            }
+            exchange.sendResponseHeaders(200, data.length);
+            exchange.getResponseBody().write(data);
+        }
+    }
+
+    private static void readSplit(Connector worker, ConnectorSession session, HoglakeTableHandle table, HoglakeSplit split, boolean withMemoryContext)
+    {
+        ConnectorTransactionHandle transaction = worker.beginTransaction(READ_COMMITTED, true, true);
+        try (ConnectorPageSource source = withMemoryContext
+                ? worker.getPageSourceProvider().createPageSource(
+                transaction, session, split, table, Optional.empty(), List.<ColumnHandle>of(COLUMN), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT)
+                : worker.getPageSourceProvider().createPageSource(
+                transaction, session, split, table, Optional.empty(), List.<ColumnHandle>of(COLUMN), DynamicFilter.EMPTY)) {
+            while (!source.isFinished()) {
+                source.getNextSourcePage();
+            }
+        }
+        catch (IOException e) {
+            throw new AssertionError(e);
         }
     }
 

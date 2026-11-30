@@ -297,7 +297,7 @@ class TestHoglakeDeletionVector
         assertThatThrownBy(() -> HoglakeDeletionVector.read(bytes, DV_PATH))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_DELETION_VECTOR_INVALID.toErrorCode()))
-                .hasMessageContaining(DV_PATH)
+                .hasMessageContaining("data.dv")
                 .hasMessageContaining("CRC mismatch");
     }
 
@@ -622,7 +622,7 @@ class TestHoglakeDeletionVector
                 Map.of(DV_PATH, PuffinDeletionVectorFixtures.deletionVector(1L, 99L)));
 
         assertThatThrownBy(() -> load(fileSystem, split(2, Optional.of("puffin-dv")), 4, _ -> {}))
-                .hasMessageContaining("the vector deletes row 99, beyond the 4 rows of data file " + DATA_PATH);
+                .hasMessageContaining("the vector deletes row 99, beyond the 4 rows of data file data.parquet");
     }
 
     @Test
@@ -632,7 +632,8 @@ class TestHoglakeDeletionVector
                 DV_PATH, PuffinDeletionVectorFixtures.deletionVector("s3://lake/t/other.parquet", 1L)));
 
         assertThatThrownBy(() -> load(fileSystem, split(1, Optional.of("puffin-dv")), 4, _ -> {}))
-                .hasMessageContaining("the vector references data file s3://lake/t/other.parquet");
+                .hasMessageContaining("the vector references data file other.parquet")
+                .satisfies(e -> assertThat(e.getMessage()).doesNotContain("s3://").doesNotContain("lake/t"));
     }
 
     @Test
@@ -655,7 +656,7 @@ class TestHoglakeDeletionVector
         assertThatThrownBy(() -> load(fileSystem, split(1, Optional.of("puffin-dv")), 4, _ -> {}))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_DELETION_VECTOR_NOT_FOUND.toErrorCode()))
-                .hasMessageContaining("Failed to read hoglake deletion vector " + DV_PATH);
+                .hasMessageContaining("Failed to read hoglake deletion vector data.dv");
     }
 
     @Test

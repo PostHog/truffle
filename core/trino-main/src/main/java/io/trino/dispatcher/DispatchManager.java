@@ -223,18 +223,22 @@ public class DispatchManager
         boolean mayDefineCatalogProperties = mayDefineCatalogProperties(query);
         String recordedQuery = mayDefineCatalogProperties ? REDACTED_STATEMENT : query;
         try {
+            boolean preparedDefinesCatalogProperties = queryPreparer.definesCatalogProperties(sessionContext.getPreparedStatements().values());
             if (query.length() > maxQueryLength) {
                 int queryLength = query.length();
                 query = query.substring(0, maxQueryLength);
                 if (!mayDefineCatalogProperties) {
-                    recordedQuery = query;
+                    recordedQuery = preparedDefinesCatalogProperties ? REDACTED_STATEMENT : query;
                 }
                 throw new TrinoException(QUERY_TEXT_TOO_LARGE, format("Query text length (%s) exceeds the maximum length (%s)", queryLength, maxQueryLength));
             }
 
             // A prepared statement supplied by the client is recorded with the session, so one that
             // defines catalog properties is refused before the session exists
-            if (queryPreparer.definesCatalogProperties(sessionContext.getPreparedStatements().values())) {
+            if (preparedDefinesCatalogProperties) {
+                if (!mayDefineCatalogProperties) {
+                    recordedQuery = queryPreparer.redactForRejectedPreparedStatement(query);
+                }
                 throw new TrinoException(NOT_SUPPORTED, "CREATE CATALOG cannot be used in a prepared statement");
             }
 

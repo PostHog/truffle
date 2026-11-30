@@ -87,7 +87,6 @@ import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.SortItem;
-import io.trino.spi.connector.SourcePage;
 import io.trino.spi.connector.TableColumnsMetadata;
 import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.connector.TableNotFoundException;
@@ -98,7 +97,6 @@ import io.trino.spi.expression.Constant;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.security.PrincipalType;
 import io.trino.spi.security.TrinoPrincipal;
@@ -129,7 +127,6 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -340,45 +337,7 @@ final class HoglakeDedicatedReadPath
      */
     static RuntimeException storageDenial(RuntimeException failure)
     {
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            if (isStorageAccessDenied(cause)) {
-                return targetDenied();
-            }
-            if (cause.getCause() == cause) {
-                break;
-            }
-        }
-        return failure;
-    }
-
-    private static boolean isStorageAccessDenied(Throwable cause)
-    {
-        if (cause instanceof java.nio.file.AccessDeniedException
-                || cause instanceof AccessDeniedException) {
-            return true;
-        }
-        // Check AWS SDK classes by name because the SDK belongs to the filesystem dependency.
-        String name = cause.getClass().getName();
-        if (name.equals("software.amazon.awssdk.services.s3.model.AccessDeniedException")) {
-            return true;
-        }
-        return isS3ForbiddenException(cause);
-    }
-
-    private static boolean isS3ForbiddenException(Throwable cause)
-    {
-        for (Class<?> type = cause.getClass(); type != null; type = type.getSuperclass()) {
-            if (type.getName().equals("software.amazon.awssdk.services.s3.model.S3Exception")) {
-                try {
-                    Object status = type.getMethod("statusCode").invoke(cause);
-                    return Integer.valueOf(403).equals(status);
-                }
-                catch (ReflectiveOperationException _) {
-                    return false;
-                }
-            }
-        }
-        return false;
+        return HoglakeStorageRedaction.storageDenial(failure, TARGET_DENIED);
     }
 
     void end(ConnectorTransactionHandle transaction)
@@ -2222,76 +2181,11 @@ final class HoglakeDedicatedReadPath
                         columns,
                         dynamicFilter,
                         memoryContext);
-                return new RedactingPageSource(pageSource);
+                return HoglakeStorageRedaction.redactPageSource(pageSource, HoglakeDedicatedReadPath::storageDenial);
             }
             catch (RuntimeException failure) {
                 throw storageDenial(failure);
             }
-        }
-    }
-
-    private static final class RedactingPageSource
-            implements ConnectorPageSource
-    {
-        private final ConnectorPageSource delegate;
-
-        private RedactingPageSource(ConnectorPageSource delegate)
-        {
-            this.delegate = requireNonNull(delegate, "delegate is null");
-        }
-
-        @Override
-        public long getCompletedBytes()
-        {
-            return delegate.getCompletedBytes();
-        }
-
-        @Override
-        public OptionalLong getCompletedPositions()
-        {
-            return delegate.getCompletedPositions();
-        }
-
-        @Override
-        public long getReadTimeNanos()
-        {
-            return delegate.getReadTimeNanos();
-        }
-
-        @Override
-        public boolean isFinished()
-        {
-            return delegate.isFinished();
-        }
-
-        @Override
-        public SourcePage getNextSourcePage()
-        {
-            try {
-                return delegate.getNextSourcePage();
-            }
-            catch (RuntimeException failure) {
-                throw storageDenial(failure);
-            }
-        }
-
-        @Override
-        public void close()
-                throws IOException
-        {
-            delegate.close();
-        }
-
-        @Override
-        public CompletableFuture<?> isBlocked()
-        {
-            return delegate.isBlocked();
-        }
-
-        @Override
-        public Metrics getMetrics()
-        {
-            return delegate.getMetrics();
         }
     }
 

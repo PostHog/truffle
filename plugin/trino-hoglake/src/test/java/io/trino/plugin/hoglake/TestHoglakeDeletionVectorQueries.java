@@ -269,7 +269,7 @@ final class TestHoglakeDeletionVectorQueries
         // The engine wraps connector failures in QueryFailedException; the
         // connector's own error code is pinned by the unit-level tests.
         assertThatThrownBy(() -> queryRunner.execute("SELECT count(*) FROM corrupt"))
-                .hasMessageContaining(CORRUPT_DV_PATH)
+                .hasMessageContaining("corrupt.dv")
                 .hasMessageContaining("CRC mismatch");
     }
 

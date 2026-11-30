@@ -310,8 +310,7 @@ public final class HoglakeSharedConnector
             if (isReadSession(session)) {
                 return readSessions.orElseThrow().pageSourceProvider().createPageSource(transaction, session, split, table, tableCredentials, columns, dynamicFilter);
             }
-            reads(session, table);
-            return readPath.orElseThrow().pageSources().createPageSource(transaction, session, split, table, tableCredentials, columns, dynamicFilter);
+            return createPageSource(transaction, session, split, table, tableCredentials, columns, dynamicFilter, MemoryContext.NO_LIMIT);
         }
 
         @Override
@@ -329,12 +328,7 @@ public final class HoglakeSharedConnector
                 return readSessions.orElseThrow().pageSourceProvider().createPageSource(transaction, session, split, table, tableCredentials, columns, dynamicFilter, memoryContext);
             }
             reads(session, table);
-            try {
-                return readPath.orElseThrow().pageSources().createPageSource(transaction, session, split, table, tableCredentials, columns, dynamicFilter, memoryContext);
-            }
-            catch (RuntimeException failure) {
-                throw HoglakeSharedReadPath.storageDenial(failure);
-            }
+            return readPath.orElseThrow().pageSources().createPageSource(transaction, session, split, table, tableCredentials, columns, dynamicFilter, memoryContext);
         }
     }
 
