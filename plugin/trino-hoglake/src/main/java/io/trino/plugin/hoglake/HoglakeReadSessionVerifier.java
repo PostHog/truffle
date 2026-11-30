@@ -21,6 +21,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
 import io.trino.plugin.hoglake.HoglakeReadSessionContext.Placement;
 import io.trino.plugin.hoglake.HoglakeReadSessionContext.StorageGrant;
 import io.trino.plugin.hoglake.HoglakeReadSessionContext.StorageSession;
@@ -82,6 +83,7 @@ final class HoglakeReadSessionVerifier
 
     private static final String EXPERIMENTAL_PROFILE = "storage-session";
     private static final long DEFAULT_CLOCK_SKEW_SECONDS = 60;
+    private static final int MAX_TEAMS = 200;
     private static final long DEFAULT_MAX_LIFETIME_SECONDS = 900;
     private static final long RELOAD_NANOS = SECONDS.toNanos(30);
     private static final UUID NIL_UUID = new UUID(0, 0);
@@ -312,7 +314,7 @@ final class HoglakeReadSessionVerifier
             require(CATALOG.matcher(primaryCatalog).matches());
             boolean writable = parsePrimaryCatalogAccess(claims.get("cat"), primaryCatalog);
             requireSingleRead(claims.get("remote_schemas"), "team");
-            long teamId = teamId(claims.get("prd"), writable);
+            Set<Long> teamIds = teamIds(claims.get("prd"), writable);
 
             long issued = positiveSeconds(claims, "iat");
             long notBefore = positiveSeconds(claims, "nbf");
@@ -322,7 +324,7 @@ final class HoglakeReadSessionVerifier
             validateTimes(issued, notBefore, expiry, storage.expiresAt(), sessionDeadline);
 
             Placement placement = placement(claims.get("rtg"));
-            List<StorageGrant> grants = validateGrants(claims.get("grants"), primaryCatalog, placement, storage.region(), teamId, writable);
+            List<StorageGrant> grants = validateGrants(claims.get("grants"), primaryCatalog, placement, storage.region(), teamIds, writable);
             return new HoglakeReadSessionContext(
                     primaryCatalog,
                     token,
@@ -332,7 +334,7 @@ final class HoglakeReadSessionVerifier
                     sessionId,
                     generation,
                     sessionDeadline,
-                    teamId,
+                    teamIds,
                     placement,
                     storage,
                     grants,
@@ -435,20 +437,23 @@ final class HoglakeReadSessionVerifier
         require(values.build().equals(AUDIENCES));
     }
 
-    private static long teamId(JsonNode predicates, boolean writable)
+    private static Set<Long> teamIds(JsonNode predicates, boolean writable)
     {
         require(predicates != null && predicates.isObject() && predicates.size() == 1);
         JsonNode teams = predicates.get("team_id");
-        require(teams != null && teams.isObject() && teams.size() == 1);
-        Map.Entry<String, JsonNode> entry = teams.properties().iterator().next();
-        String key = entry.getKey();
-        require(POSITIVE_INTEGER.matcher(key).matches());
-        long teamId = Long.parseLong(key);
-        require(teamId > 0);
-        JsonNode permission = entry.getValue();
+        require(teams != null && teams.isObject() && teams.size() >= 1 && teams.size() <= MAX_TEAMS);
         String expected = writable ? "write" : "read";
-        require(permission != null && permission.isTextual() && permission.textValue().equals(expected));
-        return teamId;
+        ImmutableSortedSet.Builder<Long> result = ImmutableSortedSet.naturalOrder();
+        for (Map.Entry<String, JsonNode> entry : teams.properties()) {
+            String key = entry.getKey();
+            require(POSITIVE_INTEGER.matcher(key).matches());
+            long teamId = Long.parseLong(key);
+            require(teamId > 0);
+            JsonNode permission = entry.getValue();
+            require(permission != null && permission.isTextual() && permission.textValue().equals(expected));
+            result.add(teamId);
+        }
+        return result.build();
     }
 
     private StorageSession storageSession(JsonNode aws)
@@ -497,7 +502,7 @@ final class HoglakeReadSessionVerifier
         return new Placement(backendId, tenant);
     }
 
-    private List<StorageGrant> validateGrants(JsonNode grantsNode, String catalog, Placement placement, String region, long teamId, boolean writable)
+    private List<StorageGrant> validateGrants(JsonNode grantsNode, String catalog, Placement placement, String region, Set<Long> teamIds, boolean writable)
     {
         String backend = placement.backendId().toString();
         Set<String> targets = ImmutableSet.<String>builder()
@@ -509,7 +514,7 @@ final class HoglakeReadSessionVerifier
         require(grantsNode != null && grantsNode.isArray() && grantsNode.size() >= targets.size());
 
         String manifestSuffix = "/" + shard(placement.tenant()) + "/t/" + placement.tenant() + "/manifest";
-        String teamDataSuffix = "data/team_" + teamId + "/";
+        String singleTeamDataSuffix = teamIds.size() == 1 ? "data/team_" + teamIds.iterator().next() + "/" : null;
         Set<String> seen = new HashSet<>();
         ImmutableList.Builder<StorageGrant> result = ImmutableList.builder();
         String previousBucket = "";
@@ -536,7 +541,10 @@ final class HoglakeReadSessionVerifier
             require(matchesActions(actions, expectedActions));
             if (writable && target.equals(catalog)) {
                 require(prefix && !seen.contains(catalog));
-                require(key.equals(teamDataSuffix) || key.endsWith("/" + teamDataSuffix));
+                boolean orgDataPrefix = key.equals("data/") || key.endsWith("/data/");
+                boolean singleTeamPrefix = singleTeamDataSuffix != null
+                        && (key.equals(singleTeamDataSuffix) || key.endsWith("/" + singleTeamDataSuffix));
+                require(orgDataPrefix || singleTeamPrefix);
             }
 
             if (target.equals(backend)) {

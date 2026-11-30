@@ -263,7 +263,7 @@ final class TestHoglakeDedicatedLocalRead
     @Test
     void testLocalRouteGuardEnforcesCallerLocalTeamOwnership()
     {
-        HoglakeClient.RouteGuard guard = HoglakeDedicatedReadPath.createRouteGuard("", "catalog-a", true, Optional.of("local_team_4"));
+        HoglakeClient.RouteGuard guard = HoglakeDedicatedReadPath.createRouteGuard("", "catalog-a", true, Optional.of(ImmutableSet.of("local_team_4")));
         String local = "/v1/local-only/catalogs/catalog-a";
 
         // Own local_team_4 and non-protected local schemas are allowed for reads and table writes.
