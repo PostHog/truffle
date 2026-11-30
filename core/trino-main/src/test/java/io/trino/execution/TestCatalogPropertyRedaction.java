@@ -21,6 +21,7 @@ import java.util.Optional;
 
 import static io.trino.execution.CatalogPropertyRedaction.REDACTED_STATEMENT;
 import static io.trino.execution.CatalogPropertyRedaction.definesCatalogProperties;
+import static io.trino.execution.CatalogPropertyRedaction.mayBindPreparedParameters;
 import static io.trino.execution.CatalogPropertyRedaction.mayDefineCatalogProperties;
 import static io.trino.execution.CatalogPropertyRedaction.redactedSql;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -51,6 +52,16 @@ final class TestCatalogPropertyRedaction
         assertThat(mayDefineCatalogProperties("CREATE x CATALOG")).isTrue();
         assertThat(mayDefineCatalogProperties("CREATE\u00e9CATALOG")).isTrue();
         assertThat(mayDefineCatalogProperties("CREATE/**/ /*a*/--b\n\tCATALOG")).isTrue();
+    }
+
+    @Test
+    void testPreparedParameterLexicalCheck()
+    {
+        assertThat(mayBindPreparedParameters("execute s using 42")).isTrue();
+        assertThat(mayBindPreparedParameters("EXECUTE/* comment */s\nUSING 42")).isTrue();
+        assertThat(mayBindPreparedParameters("EXPLAIN EXECUTE s USING 42")).isTrue();
+        assertThat(mayBindPreparedParameters("EXECUTE s")).isFalse();
+        assertThat(mayBindPreparedParameters("SELECT execute_count, using_count FROM metrics")).isFalse();
     }
 
     @Test

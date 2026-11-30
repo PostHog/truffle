@@ -42,6 +42,7 @@ public final class CatalogPropertyRedaction
 {
     public static final String REDACTED_VALUE = "***";
     public static final String REDACTED_STATEMENT = "<statement redacted: it may define catalog properties>";
+    public static final String REDACTED_PREPARED_QUERY = "<statement redacted: it may contain prepared parameters>";
 
     private static final NodeLocation UNKNOWN_LOCATION = new NodeLocation(1, 1);
 
@@ -54,12 +55,19 @@ public final class CatalogPropertyRedaction
      */
     public static boolean mayDefineCatalogProperties(String sql)
     {
-        // The word CREATE followed anywhere later by the word CATALOG. Applied to the whole text,
-        // string literals and comments included, so that it also sees a statement executed from a
-        // string, whatever quoting or comments surround it. One linear pass, since any client can
-        // send text to this check; it errs on the side of matching
+        return containsWordsInOrder(sql, "CREATE", "CATALOG");
+    }
+
+    public static boolean mayBindPreparedParameters(String sql)
+    {
+        return containsWordsInOrder(sql, "EXECUTE", "USING");
+    }
+
+    private static boolean containsWordsInOrder(String sql, String first, String second)
+    {
+        // Scan the full text in one pass. Include strings and comments.
         int length = sql.length();
-        boolean seenCreate = false;
+        boolean seenFirst = false;
         int position = 0;
         while (position < length) {
             if (!isWordCharacter(sql.charAt(position))) {
@@ -71,10 +79,10 @@ public final class CatalogPropertyRedaction
                 position++;
             }
             int wordLength = position - start;
-            if (seenCreate && wordLength == 7 && sql.regionMatches(true, start, "CATALOG", 0, 7)) {
+            if (seenFirst && wordLength == second.length() && sql.regionMatches(true, start, second, 0, wordLength)) {
                 return true;
             }
-            seenCreate |= wordLength == 6 && sql.regionMatches(true, start, "CREATE", 0, 6);
+            seenFirst |= wordLength == first.length() && sql.regionMatches(true, start, first, 0, wordLength);
         }
         return false;
     }
