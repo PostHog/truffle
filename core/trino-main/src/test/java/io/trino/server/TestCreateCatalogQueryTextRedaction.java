@@ -43,6 +43,7 @@ import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerat
 import static io.airlift.http.client.StringResponseHandler.createStringResponseHandler;
 import static io.airlift.testing.Closeables.closeAll;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
+import static io.trino.execution.CatalogPropertyRedaction.REDACTED_PREPARED_QUERY;
 import static io.trino.execution.CatalogPropertyRedaction.REDACTED_STATEMENT;
 import static io.trino.server.TestQueryResource.QUERY_RESULTS_JSON_CODEC;
 import static io.trino.server.TestQueryResource.REQUEST_USER_HEADER;
@@ -211,6 +212,32 @@ public class TestCreateCatalogQueryTextRedaction
         assertThat(harmlessParamResults.getError()).isNull();
         assertThat(server.getDispatchManager().getQueryInfo(new QueryId(harmlessParamResults.getId())).getQuery())
                 .isEqualTo("EXECUTE harmless_param USING 'visible-value'");
+    }
+
+    @Test
+    public void testInvalidParameterForKnownQuery()
+    {
+        String literal = "99999999999999999999";
+        String query = "EXECUTE /* prepared query */ \"ordinary\" USING " + literal;
+        QueryResults results = run(query, "ordinary=" + URLEncoder.encode("SELECT 1 LIMIT ?", UTF_8));
+        assertThat(results.getError().getMessage()).endsWith("Invalid numeric literal: " + literal);
+        assertThat(server.getDispatchManager().getQueryInfo(new QueryId(results.getId())).getQuery()).isEqualTo(query);
+
+        String immediate = "EXECUTE IMMEDIATE U&'SELECT 1 LIMIT ?' UESCAPE '!' USING " + literal;
+        QueryResults immediateResults = run(immediate);
+        assertThat(immediateResults.getError().getMessage()).endsWith("Invalid numeric literal: " + literal);
+        assertThat(server.getDispatchManager().getQueryInfo(new QueryId(immediateResults.getId())).getQuery()).isEqualTo(immediate);
+    }
+
+    @Test
+    public void testInvalidParameterForUnknownQuery()
+    {
+        String literal = "12345678901234567890";
+        QueryResults results = run("EXECUTE missing USING " + literal, "ordinary=" + URLEncoder.encode("SELECT ?", UTF_8));
+        assertThat(results.getError().getMessage())
+                .endsWith("Syntax error in a statement that may contain prepared parameters")
+                .doesNotContain(literal);
+        assertThat(assertRedacted(results.getId(), literal)).isEqualTo(REDACTED_PREPARED_QUERY);
     }
 
     @Test

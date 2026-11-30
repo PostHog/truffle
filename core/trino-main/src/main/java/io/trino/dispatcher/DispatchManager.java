@@ -303,7 +303,12 @@ public class DispatchManager
                 throwable = new ParsingException("Syntax error in a statement that may define catalog properties; details are hidden", null, parsingException.getLineNumber(), parsingException.getColumnNumber());
             }
             else if (mayBindPreparedParameters && failure instanceof ParsingException parsingException) {
-                throwable = new ParsingException("Syntax error in a statement that may contain prepared parameters", null, parsingException.getLineNumber(), parsingException.getColumnNumber());
+                if (queryPreparer.hasNonCatalogExecuteTarget(query, sessionContext.getPreparedStatements())) {
+                    recordedQuery = query;
+                }
+                else {
+                    throwable = new ParsingException("Syntax error in a statement that may contain prepared parameters", null, parsingException.getLineNumber(), parsingException.getColumnNumber());
+                }
             }
             // creation must never fail, so register a failed query in this case
             if (session == null) {

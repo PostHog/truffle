@@ -114,6 +114,37 @@ public class SqlParser
         return (Statement) invokeParser("statement", sql, Optional.ofNullable(location), SqlBaseParser::singleStatement);
     }
 
+    public Optional<Statement> parseExecutePrefix(String sql)
+    {
+        // Read the target without parsing the parameter expressions.
+        SqlBaseLexer lexer = new SqlBaseLexer(CharStreams.fromString(sql));
+        lexer.removeErrorListeners();
+        lexer.addErrorListener(LEXER_ERROR_LISTENER);
+        CommonTokenStream tokens = new CommonTokenStream(lexer);
+        try {
+            if (tokens.LA(1) != SqlBaseLexer.EXECUTE) {
+                return Optional.empty();
+            }
+            int usingIndex = 3;
+            if (tokens.LA(2) == SqlBaseLexer.IMMEDIATE) {
+                if (tokens.LA(3) == SqlBaseLexer.STRING || tokens.LA(3) == SqlBaseLexer.UNICODE_STRING) {
+                    usingIndex = 4;
+                    if (tokens.LA(3) == SqlBaseLexer.UNICODE_STRING && tokens.LA(4) == SqlBaseLexer.UESCAPE) {
+                        usingIndex = 6;
+                    }
+                }
+            }
+            Token using = tokens.LT(usingIndex);
+            if (using.getType() != SqlBaseLexer.USING) {
+                return Optional.empty();
+            }
+            return Optional.of(createStatement(lexer.getInputStream().getText(Interval.of(0, using.getStartIndex() - 1))));
+        }
+        catch (ParsingException | IllegalArgumentException _) {
+            return Optional.empty();
+        }
+    }
+
     public Expression createExpression(String expression)
     {
         return (Expression) invokeParser("expression", expression, SqlBaseParser::standaloneExpression);
