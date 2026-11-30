@@ -147,6 +147,26 @@ final class TestHoglakeAddFiles
                 0,
                 0));
         catalogTables.put("other", otherTables);
+        // Stored in mixed case; the fake resolves names ignoring ASCII case, as Hoglake will
+        Map<String, HoglakeDtos.Table> mixedCaseTables = new ConcurrentHashMap<>();
+        mixedCaseTables.put("Events", new HoglakeDtos.Table(
+                "Events",
+                "Analytics",
+                UUID.randomUUID().toString(),
+                tables.get("events").columns(),
+                0,
+                0,
+                0,
+                tables.get("events").partitionSpec()));
+        mixedCaseTables.put("Other", new HoglakeDtos.Table(
+                "Other",
+                "Analytics",
+                UUID.randomUUID().toString(),
+                tables.get("plain").columns(),
+                0,
+                0,
+                0));
+        catalogTables.put("Analytics", mixedCaseTables);
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", this::handle);
         server.start();
@@ -227,26 +247,28 @@ final class TestHoglakeAddFiles
             else if (path.startsWith(namespacesPrefix)) {
                 String rest = path.substring(namespacesPrefix.length());
                 List<String> parts = Splitter.on('/').splitToList(rest);
-                String namespace = parts.get(0);
+                String namespace = resolve(catalogTables.keySet(), parts.get(0));
                 Map<String, HoglakeDtos.Table> nsTables = catalogTables.get(namespace);
                 if (nsTables == null) {
                     respond(exchange, 404, Map.of());
+                    return;
                 }
-                else if (parts.size() == 2 && parts.get(1).equals("tables")) {
+                String tableName = parts.size() < 3 ? null : resolve(nsTables.keySet(), parts.get(2));
+                if (parts.size() == 2 && parts.get(1).equals("tables")) {
                     List<HoglakeDtos.TableSummary> summaries = nsTables.values().stream()
                             .map(table -> new HoglakeDtos.TableSummary(table.name(), table.tableUuid()))
                             .toList();
                     respond(exchange, 200, summaries);
                 }
-                else if (parts.size() == 3 && parts.get(1).equals("tables") && nsTables.containsKey(parts.get(2))) {
-                    respond(exchange, 200, nsTables.get(parts.get(2)));
+                else if (parts.size() == 3 && parts.get(1).equals("tables") && nsTables.containsKey(tableName)) {
+                    respond(exchange, 200, nsTables.get(tableName));
                 }
-                else if (parts.size() == 4 && parts.get(1).equals("tables") && parts.get(3).equals("scan") && nsTables.containsKey(parts.get(2))) {
+                else if (parts.size() == 4 && parts.get(1).equals("tables") && parts.get(3).equals("scan") && nsTables.containsKey(tableName)) {
                     if (scanFailure) {
                         respond(exchange, 500, Map.of("error", "scan_failed"));
                     }
                     else {
-                        respond(exchange, 200, committedFiles.getOrDefault(new SchemaTableName(namespace, parts.get(2)), List.of()));
+                        respond(exchange, 200, committedFiles.getOrDefault(new SchemaTableName(namespace, tableName), List.of()));
                     }
                 }
                 else {
@@ -276,6 +298,19 @@ final class TestHoglakeAddFiles
                 respond(exchange, 404, Map.of());
             }
         }
+    }
+
+    /**
+     * The stored name a request means: the exact name if there is one, otherwise the one name
+     * equal to it ignoring case. The names here are ASCII.
+     */
+    private static String resolve(Set<String> stored, String requested)
+    {
+        if (stored.contains(requested)) {
+            return requested;
+        }
+        List<String> folded = stored.stream().filter(name -> name.equalsIgnoreCase(requested)).toList();
+        return folded.size() == 1 ? folded.getFirst() : requested;
     }
 
     private void recordCommittedFiles(JsonNode body)
@@ -763,6 +798,66 @@ final class TestHoglakeAddFiles
         assertThat(commits).isEmpty();
     }
 
+    // ---- names stored in mixed case ----------------------------------------
+
+    @Test
+    void testMixedCaseTableCommitsStoredNames()
+            throws IOException
+    {
+        // Trino addresses the table stored as Analytics.Events in lowercase
+        String staged = DATA_PATH + "data/Analytics/_ph_backfill/events/";
+        write(staged + "a.parquet", eventsFile(NOV_9, 2));
+
+        addFiles("analytics", "events", "location => '" + staged + "', import_id => 'mixed_append'");
+        JsonNode append = onlyCommit("/v1/catalogs/lake/commit/prepared").body().path("appends").get(0);
+        assertThat(List.of(append.path("namespace").asText(), append.path("table").asText())).containsExactly("Analytics", "Events");
+
+        commits.clear();
+        addFiles("analytics", "events", "location => '" + staged + "', import_id => 'mixed_replace', replace => true");
+        JsonNode body = onlyCommit("/v1/catalogs/lake/commit/replacements/prepared").body();
+        JsonNode replacementAppend = body.path("appends").get(0);
+        assertThat(List.of(replacementAppend.path("namespace").asText(), replacementAppend.path("table").asText())).containsExactly("Analytics", "Events");
+        JsonNode end = body.path("file_ends").get(0);
+        assertThat(List.of(end.path("namespace").asText(), end.path("table").asText())).containsExactly("Analytics", "Events");
+
+        commits.clear();
+        addFiles("analytics", "events", "location => '" + staged + "', import_id => 'mixed_range', " + range(NOV_9, NOV_10));
+        JsonNode rangeEnd = onlyCommit("/v1/catalogs/lake/commit/replacements/prepared").body().path("file_ends").get(0);
+        assertThat(List.of(rangeEnd.path("namespace").asText(), rangeEnd.path("table").asText())).containsExactly("Analytics", "Events");
+    }
+
+    @Test
+    void testDeleteOnFailureUsesTheStoredNamespace()
+            throws IOException
+    {
+        // The namespace's data path is spelled as Hoglake stores it: data/Analytics/, not data/analytics/
+        String stored = DATA_PATH + "data/Analytics/staging/";
+        write(stored + "a.parquet", eventsFile(NOV_9, 1));
+        assertThatThrownBy(() -> addFiles("analytics", "events", "location => '" + stored + "', import_id => 'stored_ns', expected_rows => 999, delete_on_failure => true"))
+                .hasMessageContaining("expected_rows is 999");
+        assertThat(fileSystem.newInputFile(Location.of(stored + "a.parquet")).exists()).isFalse();
+
+        String lowercase = DATA_PATH + "data/analytics/staging/";
+        write(lowercase + "a.parquet", eventsFile(NOV_9, 1));
+        assertThatThrownBy(() -> addFiles("analytics", "events", "location => '" + lowercase + "', import_id => 'lowercase_ns', expected_rows => 999, delete_on_failure => true"))
+                .hasMessageContaining("delete_on_failure");
+        assertThat(fileSystem.newInputFile(Location.of(lowercase + "a.parquet")).exists()).isTrue();
+        assertThat(commits).isEmpty();
+    }
+
+    @Test
+    void testDeleteOnFailurePreservesAMixedCaseSiblingTable()
+            throws IOException
+    {
+        // The sibling table Analytics.Other writes under data/Analytics/Other/, which delete_on_failure must not empty
+        String siblingDir = DATA_PATH + "data/Analytics/Other/";
+        write(siblingDir + "historical.parquet", eventsFile(NOV_9, 1));
+        assertThatThrownBy(() -> addFiles("analytics", "events", "location => '" + siblingDir + "', import_id => 'sibling_mixed', expected_rows => 999, delete_on_failure => true"))
+                .hasMessageContaining("expected_rows is 999");
+        assertThat(fileSystem.newInputFile(Location.of(siblingDir + "historical.parquet")).exists()).isTrue();
+        assertThat(commits).isEmpty();
+    }
+
     // ---- access control ----------------------------------------------------
 
     @Test
@@ -812,7 +907,12 @@ final class TestHoglakeAddFiles
 
     private MaterializedResult addFiles(String table, String properties)
     {
-        return runner.execute("ALTER TABLE hoglake.test." + table + " EXECUTE add_files(" + properties + ")");
+        return addFiles("test", table, properties);
+    }
+
+    private MaterializedResult addFiles(String schema, String table, String properties)
+    {
+        return runner.execute("ALTER TABLE hoglake." + schema + "." + table + " EXECUTE add_files(" + properties + ")");
     }
 
     private static Map<String, Long> metrics(MaterializedResult result)
