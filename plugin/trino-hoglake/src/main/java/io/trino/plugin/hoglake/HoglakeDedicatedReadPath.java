@@ -813,6 +813,22 @@ final class HoglakeDedicatedReadPath
             return lower.equals("posthog") || lower.equals("information_schema") || TEAM_SCHEMA_ANY.matcher(lower).matches();
         }
 
+        /**
+         * Whether the server's name for a namespace is the requested schema. Hoglake keeps the
+         * case a name was created with and resolves names ignoring ASCII case, so its answer may
+         * differ from Trino's lowercase name in ASCII case. A local team namespace must be spelled
+         * exactly as requested: the route guard admits only the caller's own lowercase team
+         * namespace, so another spelling is a namespace that does not exist, refused before
+         * anything is uploaded for it.
+         */
+        static boolean answersRequestedSchema(String requested, String stored)
+        {
+            if (isProtectedSchema(requested)) {
+                return requested.equals(stored);
+            }
+            return HoglakeMetadata.foldEquals(requested, stored);
+        }
+
         static boolean isProtectedSchema(String schemaName)
         {
             if (schemaName == null) {
@@ -1249,8 +1265,7 @@ final class HoglakeDedicatedReadPath
             }
             boolean isRemote = remote.orElseThrow();
             return discover(() -> reader.clientFor(session, isRemote).findNamespace(schemaName))
-                    // Hoglake answers with the stored spelling, which may differ in ASCII case only
-                    .filter(namespace -> HoglakeMetadata.foldEquals(schemaName, namespace.name()) && namespace.isRemote() == isRemote)
+                    .filter(namespace -> Scope.answersRequestedSchema(schemaName, namespace.name()) && namespace.isRemote() == isRemote)
                     .isPresent();
         }
 
@@ -1300,7 +1315,9 @@ final class HoglakeDedicatedReadPath
                 }
                 if (!scope.localWrite()
                         || !scope.supportsLocal()
-                        || !scope.isAllowedLocalSchema(requested, reader.context())) {
+                        || !scope.isAllowedLocalSchema(requested, reader.context())
+                        // The server lists a local team namespace spelled otherwise, which does not exist for this caller
+                        || (Scope.isProtectedSchema(requested) && !schemaExists(session, requested))) {
                     return ImmutableList.of();
                 }
                 return discover(() -> reader.clientFor(session, false).listLocalTables(requested)).stream()
@@ -1370,6 +1387,10 @@ final class HoglakeDedicatedReadPath
             HoglakeDtos.Table table = found.get();
             if (table.isRemote() != isRemote) {
                 throw scope.tableDenied(isRemote);
+            }
+            if (Scope.isProtectedSchema(tableName.getSchemaName()) && !Scope.answersRequestedSchema(tableName.getSchemaName(), table.namespace())) {
+                // A local team namespace spelled otherwise does not exist for this caller
+                return null;
             }
             // The handle is pinned and authorized under the requested names, so an answer for
             // another table is refused. Hoglake answers with the stored spelling, which may
@@ -1762,8 +1783,7 @@ final class HoglakeDedicatedReadPath
             }
             HoglakeClient localClient = reader.clientFor(session, false);
             HoglakeDtos.Namespace namespace = discover(() -> localClient.findNamespace(schemaName))
-                    // Hoglake answers with the stored spelling, which may differ in ASCII case only
-                    .filter(ns -> !ns.isRemote() && HoglakeMetadata.foldEquals(schemaName, ns.name()) && ns.namespaceId() != null)
+                    .filter(ns -> !ns.isRemote() && Scope.answersRequestedSchema(schemaName, ns.name()) && ns.namespaceId() != null)
                     .orElseThrow(() -> new SchemaNotFoundException(schemaName));
             discover(() -> {
                 localClient.dropLocalNamespace(schemaName, namespace.namespaceId());
@@ -1788,6 +1808,10 @@ final class HoglakeDedicatedReadPath
                 throw new TrinoException(NOT_SUPPORTED, "Hoglake local table comments are not supported");
             }
             List<HoglakeDtos.ColumnDefinition> columns = toLocalColumnDefinitions(tableMetadata.getColumns());
+            if (Scope.isProtectedSchema(tableName.getSchemaName()) && !schemaExists(session, tableName.getSchemaName())) {
+                // The server would create the table in a local team namespace spelled otherwise
+                throw new SchemaNotFoundException(tableName.getSchemaName());
+            }
             try {
                 discover(() -> reader.clientFor(session, false).createLocalTable(tableName.getSchemaName(), tableName.getTableName(), columns));
             }

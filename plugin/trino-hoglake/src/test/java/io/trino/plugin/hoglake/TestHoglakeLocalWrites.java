@@ -56,6 +56,7 @@ import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.BasicPrincipal;
+import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.security.Identity;
 import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.transaction.IsolationLevel;
@@ -293,6 +294,35 @@ final class TestHoglakeLocalWrites
                 assertThat(server.tables.get("Reports")).isEmpty();
                 runner.execute(writer, "DROP SCHEMA hoglake.reports");
                 assertThat(server.namespaces).doesNotContainKey("Reports");
+
+                // The caller's own team namespace stored in another case. The route guard admits only
+                // the lowercase name, so every statement answers that it does not exist, and nothing
+                // is uploaded or sent for it.
+                Long ownTeamNamespace = server.namespaces.remove("local_team_4");
+                Map<String, TableState> ownTeamTables = server.tables.remove("local_team_4");
+                server.seedLocalTable("Local_Team_4", "items", UUID.randomUUID().toString());
+                int writesBeforeOtherSpelling = server.writeRequests.get();
+                assertThat(runner.execute(writer, "SHOW SCHEMAS FROM hoglake").getOnlyColumnAsSet()).doesNotContain("local_team_4");
+                assertThat(runner.execute(writer, "SELECT table_name FROM hoglake.information_schema.tables WHERE table_schema = 'local_team_4'").getRowCount()).isZero();
+                for (String sql : List.of(
+                        "SHOW TABLES FROM hoglake.local_team_4",
+                        "SELECT * FROM hoglake.local_team_4.items",
+                        "INSERT INTO hoglake.local_team_4.items VALUES (1, 'alpha')",
+                        "DELETE FROM hoglake.local_team_4.items WHERE id = 1",
+                        "DROP TABLE hoglake.local_team_4.items",
+                        "CREATE TABLE hoglake.local_team_4.created (id BIGINT)")) {
+                    assertThatThrownBy(() -> runner.execute(writer, sql))
+                            .as(sql)
+                            .hasMessageMatching(".*(Schema 'local_team_4' does not exist|Table 'hoglake.local_team_4.items' does not exist|Schema local_team_4 not found).*");
+                }
+                assertThat(server.writeRequests.get()).isEqualTo(writesBeforeOtherSpelling);
+                assertThat(server.tables.get("Local_Team_4").keySet()).containsExactly("items");
+                assertThat(server.tables.get("Local_Team_4").get("items").files).isEmpty();
+                assertThat(storedObjects(memoryFs)).noneMatch(object -> object.contains("/Local_Team_4/"));
+                server.namespaces.remove("Local_Team_4");
+                server.tables.remove("Local_Team_4");
+                server.namespaces.put("local_team_4", ownTeamNamespace);
+                server.tables.put("local_team_4", ownTeamTables);
 
                 // Clean DROP TABLE + DROP SCHEMA
                 runner.execute(writer, "DROP TABLE hoglake.scratch.items");
@@ -607,6 +637,17 @@ final class TestHoglakeLocalWrites
                 .setIdentity(identity)
                 .setOriginalIdentity(identity)
                 .build();
+    }
+
+    private static List<String> storedObjects(MemoryFileSystemFactory storage)
+            throws IOException
+    {
+        List<String> paths = new ArrayList<>();
+        FileIterator files = storage.create(ConnectorIdentity.ofUser("test")).listFiles(Location.of("memory:///"));
+        while (files.hasNext()) {
+            paths.add(files.next().location().toString());
+        }
+        return paths;
     }
 
     private static StandaloneQueryRunner createRunner(HoglakeDedicatedReadPath path)
