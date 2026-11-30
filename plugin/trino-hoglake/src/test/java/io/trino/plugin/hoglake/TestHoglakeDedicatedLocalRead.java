@@ -1357,7 +1357,7 @@ final class TestHoglakeDedicatedLocalRead
                 }
             }
 
-            // Coordinator refuses mismatched pinned snapshot or table_uuid during getSplits.
+            // Coordinator refuses mismatched pinned snapshot, table_uuid or stored names during getSplits.
             ConnectorTransactionHandle pinTx = new HoglakeTransactionHandle(UUID.randomUUID());
             try {
                 ConnectorMetadata metadata = readPath.metadata(aliceSession, pinTx);
@@ -1366,6 +1366,8 @@ final class TestHoglakeDedicatedLocalRead
 
                 HoglakeTableHandle wrongSnapshot = localHandle("reports", "valid_tbl", 6L, ALICE_TABLE_UUID);
                 HoglakeTableHandle wrongUuid = localHandle("reports", "valid_tbl", 5L, BOB_TABLE_UUID);
+                // The server stored the table in lowercase: writes would name another spelling than the one pinned
+                HoglakeTableHandle wrongStoredNames = localHandle("reports", "valid_tbl", 5L, ALICE_TABLE_UUID).withStoredNames("Reports", "Valid_Tbl");
                 HoglakeTableHandle remoteHandle = new HoglakeTableHandle(
                         "reports",
                         "valid_tbl",
@@ -1379,7 +1381,7 @@ final class TestHoglakeDedicatedLocalRead
                         OptionalLong.empty(),
                         true);
 
-                for (ConnectorTableHandle badHandle : List.of(wrongSnapshot, wrongUuid, remoteHandle)) {
+                for (ConnectorTableHandle badHandle : List.of(wrongSnapshot, wrongUuid, wrongStoredNames, remoteHandle)) {
                     assertRedactedDenial(
                             () -> readPath.splitManager().getSplits(pinTx, aliceSession, badHandle, Set.of(), Constraint.alwaysTrue()),
                             LOCAL_TABLE_DENIED,

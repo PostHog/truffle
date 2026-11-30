@@ -24,6 +24,7 @@ import io.trino.spi.connector.ConnectorOutputTableHandle;
 import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 
@@ -82,6 +83,8 @@ public record HoglakeWriteHandle(
         // A handle from a coordinator one build older carries no stored names; it wrote with Trino's
         storedNamespace = requireNonNullElse(storedNamespace, namespace);
         storedTableName = requireNonNullElse(storedTableName, table);
+        // Authorization uses the Trino names and writes use the stored ones, so they must name one table
+        checkArgument(HoglakeMetadata.foldEquals(namespace, storedNamespace) && HoglakeMetadata.foldEquals(table, storedTableName), "Stored names do not match the table's names");
         requireNonNull(tableUuid, "tableUuid is null");
         requireNonNull(dataPath, "dataPath is null");
         requireNonNull(insertOperation, "insertOperation is null");

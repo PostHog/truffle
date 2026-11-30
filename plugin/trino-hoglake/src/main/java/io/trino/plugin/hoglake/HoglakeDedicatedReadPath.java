@@ -741,7 +741,9 @@ final class HoglakeDedicatedReadPath
         HoglakeTableHandle pinned = reader.pinnedTables().get(handle.schemaTableName());
         if (pinned != null && (pinned.snapshotId() != handle.snapshotId()
                 || !pinned.tableUuid().equals(handle.tableUuid())
-                || pinned.remote() != handle.remote())) {
+                || pinned.remote() != handle.remote()
+                || !pinned.storedNamespace().equals(handle.storedNamespace())
+                || !pinned.storedTableName().equals(handle.storedTableName()))) {
             throw reader.scope().tableDenied(handle.remote());
         }
         return handle;

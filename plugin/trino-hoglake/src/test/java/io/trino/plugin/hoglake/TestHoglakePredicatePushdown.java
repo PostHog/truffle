@@ -76,6 +76,7 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 import static org.apache.parquet.schema.Types.optional;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestHoglakePredicatePushdown
 {
@@ -148,6 +149,17 @@ class TestHoglakePredicatePushdown
         assertThat(older).isEqualTo(TABLE);
         HoglakeWriteHandle olderWrite = writeCodec.fromJson(withoutStoredNames(writeCodec.toJson(write)));
         assertThat(List.of(olderWrite.storedNamespace(), olderWrite.storedTableName())).containsExactly("test", "events");
+
+        // Authorization uses Trino's names and writes the stored ones, so stored names for another
+        // table are refused, whether the handle is built here or read from a coordinator
+        assertThatThrownBy(() -> TABLE.withStoredNames("Other", "Events")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TABLE.withStoredNames("Test", "Events_v2")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new HoglakeWriteHandle("test", "events", "test-table", 7, "memory:///warehouse/data/Other/Events/", TABLE.columns(), TABLE.columns(), Optional.empty(), Optional.empty(), List.of(), List.of(), false, "Other", "Events"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> codec.fromJson(codec.toJson(stored).replace("\"Events\"", "\"Other\"")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> writeCodec.fromJson(writeCodec.toJson(write).replace("\"Test\"", "\"Other\"")))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static String withoutStoredNames(String json)

@@ -23,6 +23,7 @@ import io.trino.spi.predicate.TupleDomain;
 import java.util.List;
 import java.util.OptionalLong;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 
@@ -84,6 +85,8 @@ public record HoglakeTableHandle(
         // A handle from a coordinator one build older carries no stored names; it wrote with Trino's
         storedNamespace = requireNonNullElse(storedNamespace, schemaName);
         storedTableName = requireNonNullElse(storedTableName, tableName);
+        // Authorization uses the Trino names and writes use the stored ones, so they must name one table
+        checkArgument(HoglakeMetadata.foldEquals(schemaName, storedNamespace) && HoglakeMetadata.foldEquals(tableName, storedTableName), "Stored names do not match the table's names");
         requireNonNull(constraint, "constraint is null");
         columns = List.copyOf(requireNonNull(columns, "columns is null"));
         stagedFiles = stagedFiles == null ? List.of() : List.copyOf(stagedFiles);
