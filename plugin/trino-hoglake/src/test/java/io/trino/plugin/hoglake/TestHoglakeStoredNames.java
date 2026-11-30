@@ -28,6 +28,7 @@ import io.trino.spi.connector.SchemaTableName;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -106,13 +107,39 @@ final class TestHoglakeStoredNames
     @Test
     void testAnswerForAnotherTableIsRefused()
     {
-        // A response whose names differ from the request by more than ASCII case names another table
-        for (Catalog client : List.of(new Catalog("analytic", "events"), new Catalog("analytics", "events_v2"))) {
-            HoglakeMetadata metadata = new HoglakeMetadata(client);
-            client.resolveAnything = true;
-            assertThatThrownBy(() -> metadata.getTableHandle(ConnectorTestFixtures.session(), TRINO_NAME, Optional.empty(), Optional.empty()))
-                    .isInstanceOfSatisfying(TrinoException.class, failure -> assertThat(failure.getErrorCode()).isEqualTo(HOGLAKE_INVALID_RESPONSE.toErrorCode()));
+        // A response whose names differ from the request by more than ASCII case names another
+        // table: another name, one equal only under a fold wider than ASCII (the Kelvin sign
+        // U+212A is not K), or no name. A local table and a table of a remote schema alike.
+        List<List<String>> answers = List.of(
+                Arrays.asList("events", "analytic", "events"),
+                Arrays.asList("events", "analytics", "events_v2"),
+                Arrays.asList("kpis", "analytics", "\u212Apis"),
+                Arrays.asList("events", null, "events"),
+                Arrays.asList("events", "analytics", null));
+        for (boolean remote : List.of(false, true)) {
+            for (List<String> answer : answers) {
+                Catalog client = new Catalog(answer.get(1), answer.get(2));
+                client.resolveAnything = true;
+                client.remote = remote;
+                HoglakeMetadata metadata = new HoglakeMetadata(client);
+                SchemaTableName requested = new SchemaTableName("analytics", answer.get(0));
+                assertThatThrownBy(() -> metadata.getTableHandle(ConnectorTestFixtures.session(), requested, Optional.empty(), Optional.empty()))
+                        .as("remote %s, answer %s", remote, answer)
+                        .isInstanceOfSatisfying(TrinoException.class, failure -> assertThat(failure.getErrorCode()).isEqualTo(HOGLAKE_INVALID_RESPONSE.toErrorCode()));
+            }
         }
+    }
+
+    @Test
+    void testRemoteTableKeepsStoredNames()
+    {
+        // A mount relays the host's stored spelling, which is equal to the request after folding ASCII case
+        Catalog client = new Catalog("Analytics", "Events");
+        client.remote = true;
+        HoglakeTableHandle table = (HoglakeTableHandle) new HoglakeMetadata(client).getTableHandle(ConnectorTestFixtures.session(), TRINO_NAME, Optional.empty(), Optional.empty());
+        assertThat(table.remote()).isTrue();
+        assertThat(table.schemaTableName()).isEqualTo(TRINO_NAME);
+        assertThat(List.of(table.storedNamespace(), table.storedTableName())).containsExactly("Analytics", "Events");
     }
 
     private static Slice fragment(String path)
@@ -132,6 +159,7 @@ final class TestHoglakeStoredNames
         private final String name;
         private final List<HoglakeDtos.Commit> commits = new ArrayList<>();
         private boolean resolveAnything;
+        private boolean remote;
 
         private Catalog(String namespace, String name)
         {
@@ -153,7 +181,7 @@ final class TestHoglakeStoredNames
         @Override
         public Optional<HoglakeDtos.Namespace> findNamespace(String namespace)
         {
-            return Optional.of(new HoglakeDtos.Namespace(this.namespace, 1L));
+            return Optional.of(new HoglakeDtos.Namespace(this.namespace, 1L, remote));
         }
 
         @Override
@@ -163,7 +191,14 @@ final class TestHoglakeStoredNames
             if (!resolveAnything && (!namespace.toLowerCase(ENGLISH).equals(this.namespace.toLowerCase(ENGLISH)) || !table.toLowerCase(ENGLISH).equals(name.toLowerCase(ENGLISH)))) {
                 return Optional.empty();
             }
-            return Optional.of(new HoglakeDtos.Table(name, this.namespace, "synthetic-table", List.of(new HoglakeDtos.Column(1, 0, "id", "long", null, true)), 0, 0, 0, null, null));
+            // A remote table is read at its own catalog's snapshot
+            return Optional.of(new HoglakeDtos.Table(name, this.namespace, "synthetic-table", List.of(new HoglakeDtos.Column(1, 0, "id", "long", null, true)), 0L, 0L, 0L, null, null, null, Map.of(), null, remote ? 9001L : null, remote));
+        }
+
+        @Override
+        public Optional<HoglakeDtos.Table> getTable(String namespace, String table)
+        {
+            return getTable(namespace, table, 0);
         }
 
         @Override

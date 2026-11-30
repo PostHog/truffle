@@ -458,6 +458,10 @@ public class HoglakeMetadata
             return null;
         }
         HoglakeDtos.Table table = found.get();
+        // A mount answers with the local namespace name or the host's stored spelling, both
+        // equal to the request after folding ASCII case; anything else is another table
+        String storedNamespace = storedNamespace(tableName, table);
+        String storedTableName = storedTableName(tableName, table);
         Long readSnapshot = table.readSnapshotId();
         if (readSnapshot == null) {
             throw new TrinoException(HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE, "Hoglake remote table '%s' has no read snapshot".formatted(tableName));
@@ -474,7 +478,8 @@ public class HoglakeMetadata
                 table.tableUuid(),
                 table.columns().stream().map(HoglakeMetadata::toColumnHandle).toList())
                 .withRecordCount(table.exactRecordCount(pin))
-                .withRemote();
+                .withRemote()
+                .withStoredNames(storedNamespace, storedTableName);
     }
 
     @Override
