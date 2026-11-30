@@ -14,6 +14,7 @@
 package io.trino.plugin.hoglake;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.log.Logger;
@@ -34,7 +35,6 @@ import io.trino.plugin.hoglake.rest.HoglakeDtos;
 import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
-import io.trino.spi.connector.SchemaTableName;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.schema.GroupType;
@@ -306,7 +306,7 @@ final class HoglakeAddFiles
      */
     private static void checkDeleteOnFailureLocation(String dataPath, HoglakeTableHandle table, String location)
     {
-        String namespaceDataPath = HoglakeMetadata.namespaceDataPath(dataPath, table.schemaName());
+        String namespaceDataPath = HoglakeMetadata.namespaceDataPath(dataPath, table.storedNamespace());
         if (!location.startsWith(namespaceDataPath) || location.contains("/./") || location.endsWith("/.")) {
             throw argument("Location for delete_on_failure must be a subdirectory inside the table's namespace data path: " + location);
         }
@@ -353,7 +353,7 @@ final class HoglakeAddFiles
         }
 
         List<HoglakeDtos.FileRegistration> files = registrations.stream().sorted(comparing(HoglakeDtos.FileRegistration::path)).toList();
-        List<HoglakeDtos.Append> appends = files.isEmpty() ? List.of() : List.of(new HoglakeDtos.Append(table.schemaName(), table.tableName(), table.tableUuid(), files));
+        List<HoglakeDtos.Append> appends = files.isEmpty() ? List.of() : List.of(new HoglakeDtos.Append(table.storedNamespace(), table.storedTableName(), table.tableUuid(), files));
         if (!handle.replacement()) {
             if (files.isEmpty()) {
                 return metrics(0, 0);
@@ -365,8 +365,8 @@ final class HoglakeAddFiles
             throw new TrinoException(NOT_SUPPORTED, "Hoglake requires a nonblank user for add_files");
         }
         HoglakeDtos.FileEnd end = handle.range()
-                .map(range -> new HoglakeDtos.FileEnd(table.schemaName(), table.tableName(), table.tableUuid(), range.partitionValues().stream().map(List::of).toList(), false))
-                .orElseGet(() -> new HoglakeDtos.FileEnd(table.schemaName(), table.tableName(), table.tableUuid(), null, true));
+                .map(range -> new HoglakeDtos.FileEnd(table.storedNamespace(), table.storedTableName(), table.tableUuid(), range.partitionValues().stream().map(List::of).toList(), false))
+                .orElseGet(() -> new HoglakeDtos.FileEnd(table.storedNamespace(), table.storedTableName(), table.tableUuid(), null, true));
         OptionalLong ended = client.commitReplacement(new HoglakeDtos.ReplacementCommit(
                 table.snapshotId(),
                 appends,
@@ -434,7 +434,7 @@ final class HoglakeAddFiles
             return;
         }
         try {
-            ProtectedFiles protectedFiles = protectedFiles(client, handle.table().schemaTableName());
+            ProtectedFiles protectedFiles = protectedFiles(client, handle.table());
             List<Location> deletable = listed.stream()
                     .map(ListedFile::location)
                     .filter(location -> !protectedFiles.isProtected(location))
@@ -476,15 +476,16 @@ final class HoglakeAddFiles
      * directories of all local tables other than the target table. Any failure propagates so
      * {@link #deleteQuietly} fails closed and deletes nothing.
      */
-    private static ProtectedFiles protectedFiles(HoglakeClient client, SchemaTableName targetTable)
+    private static ProtectedFiles protectedFiles(HoglakeClient client, HoglakeTableHandle targetTable)
     {
-        List<SchemaTableName> tables = new ArrayList<>();
+        // Listed names keep Hoglake's spelling, which the write paths use; SchemaTableName would lowercase them
+        ImmutableListMultimap.Builder<String, String> tables = ImmutableListMultimap.builder();
         for (HoglakeDtos.Namespace namespace : client.listNamespaces()) {
             if (namespace.isRemote()) {
                 continue;
             }
             for (HoglakeDtos.TableSummary table : client.listTables(namespace.name())) {
-                tables.add(new SchemaTableName(namespace.name(), table.name()));
+                tables.put(namespace.name(), table.name());
             }
         }
         HoglakeDtos.Catalog catalog = client.getCatalog();
@@ -492,11 +493,11 @@ final class HoglakeAddFiles
         String dataPath = catalog.dataPath();
         ImmutableSet.Builder<String> registered = ImmutableSet.builder();
         ImmutableList.Builder<String> otherTableWritePaths = ImmutableList.builder();
-        for (SchemaTableName table : tables) {
-            if (!table.equals(targetTable)) {
-                otherTableWritePaths.add(canonicalDirectory(HoglakeMetadata.tableWritePath(dataPath, table.getSchemaName(), table.getTableName())));
+        for (Map.Entry<String, String> table : tables.build().entries()) {
+            if (!table.getKey().equals(targetTable.storedNamespace()) || !table.getValue().equals(targetTable.storedTableName())) {
+                otherTableWritePaths.add(canonicalDirectory(HoglakeMetadata.tableWritePath(dataPath, table.getKey(), table.getValue())));
             }
-            for (HoglakeDtos.ScanFile file : client.scan(table.getSchemaName(), table.getTableName(), snapshot)) {
+            for (HoglakeDtos.ScanFile file : client.scan(table.getKey(), table.getValue(), snapshot)) {
                 if (file.dataFile() != null && file.dataFile().path() != null) {
                     registered.add(canonical(file.dataFile().path()));
                 }

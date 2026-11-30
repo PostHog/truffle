@@ -134,7 +134,8 @@ final class TestHoglakeDeletionVectorQueries
                         corruptVector.length);
             }
             else {
-                String table = path.contains("/corrupt/") ? "corrupt" : "queries";
+                // The table the request names, as Hoglake answers it
+                String table = path.substring(path.lastIndexOf('/') + 1);
                 body =
                         """
                         {"name":"%s", "namespace":"test", "table_uuid":"synthetic-table",

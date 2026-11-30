@@ -430,7 +430,8 @@ public class HoglakeMetadata
                         snapshot,
                         table.tableUuid(),
                         table.columns().stream().map(HoglakeMetadata::toColumnHandle).toList())
-                        .withRecordCount(table.exactRecordCount(snapshot)))
+                        .withRecordCount(table.exactRecordCount(snapshot))
+                        .withStoredNames(storedNamespace(tableName, table), storedTableName(tableName, table)))
                 .map(handle -> (ConnectorTableHandle) (transaction == null ? handle : transaction.overlay(handle)))
                 .orElse(null);
     }
@@ -834,7 +835,7 @@ public class HoglakeMetadata
         if (catalog.capabilities() != null && catalog.capabilities().contains("idempotent-append-v1")) {
             operation = Optional.of(transaction == null ? UUID.randomUUID().toString() : transaction.operation());
         }
-        return new HoglakeWriteHandle(handle.schemaName(), handle.tableName(), handle.tableUuid(), handle.snapshotId(), tableWritePath(catalog.dataPath(), handle.schemaName(), handle.tableName()), handle.columns(), inputs, Optional.empty(), operation, partitionFields, sortFields, catalog.capabilities() != null && catalog.capabilities().contains("claimed-uploads-v1"));
+        return new HoglakeWriteHandle(handle.schemaName(), handle.tableName(), handle.tableUuid(), handle.snapshotId(), tableWritePath(catalog.dataPath(), handle.storedNamespace(), handle.storedTableName()), handle.columns(), inputs, Optional.empty(), operation, partitionFields, sortFields, catalog.capabilities() != null && catalog.capabilities().contains("claimed-uploads-v1"), handle.storedNamespace(), handle.storedTableName());
     }
 
     /**
@@ -986,7 +987,7 @@ public class HoglakeMetadata
         if (catalog.capabilities() == null || !catalog.capabilities().contains("idempotent-mutation-v1")) {
             throw new TrinoException(NOT_SUPPORTED, "Hoglake server does not support idempotent-mutation-v1 required for DELETE, UPDATE and MERGE");
         }
-        return new HoglakeDeleteHandle(handle, tableWritePath(catalog.dataPath(), handle.schemaName(), handle.tableName()), transaction == null ? UUID.randomUUID().toString() : transaction.operation(), insertFailure, insertFailure.isPresent() ? List.of() : partitionFields, insertFailure.isPresent() ? List.of() : sortFields, catalog.capabilities().contains("claimed-uploads-v1"));
+        return new HoglakeDeleteHandle(handle, tableWritePath(catalog.dataPath(), handle.storedNamespace(), handle.storedTableName()), transaction == null ? UUID.randomUUID().toString() : transaction.operation(), insertFailure, insertFailure.isPresent() ? List.of() : partitionFields, insertFailure.isPresent() ? List.of() : sortFields, catalog.capabilities().contains("claimed-uploads-v1"));
     }
 
     @Override
@@ -1030,7 +1031,7 @@ public class HoglakeMetadata
                         .thenComparingLong(HoglakeDtos.FileRegistration::footerSize))
                 .toList();
         if (!files.isEmpty()) {
-            HoglakeDtos.Commit request = new HoglakeDtos.Commit(handle.snapshot(), List.of(new HoglakeDtos.Append(handle.namespace(), handle.table(), handle.tableUuid(), files)), handle.insertOperation().orElse(null));
+            HoglakeDtos.Commit request = new HoglakeDtos.Commit(handle.snapshot(), List.of(new HoglakeDtos.Append(handle.storedNamespace(), handle.storedTableName(), handle.tableUuid(), files)), handle.insertOperation().orElse(null));
             if (transaction != null) {
                 transaction.stage(request);
             }
@@ -1062,6 +1063,56 @@ public class HoglakeMetadata
     static String tableWritePath(String catalogDataPath, String namespace, String table)
     {
         return namespaceDataPath(catalogDataPath, namespace) + table + "/";
+    }
+
+    /**
+     * The namespace as Hoglake stores it. Hoglake keeps the case a name was created with and
+     * answers a lookup in any ASCII case, so its answer may spell the name Trino lowercased
+     * differently; a name that is not the same after folding ASCII case is another table.
+     */
+    static String storedNamespace(SchemaTableName requested, HoglakeDtos.Table table)
+    {
+        if (!foldEquals(requested.getSchemaName(), table.namespace())) {
+            throw new TrinoException(HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE, "Hoglake answered table '%s' with namespace '%s'".formatted(requested, table.namespace()));
+        }
+        return table.namespace();
+    }
+
+    /**
+     * The table name as Hoglake stores it; see {@link #storedNamespace}.
+     */
+    static String storedTableName(SchemaTableName requested, HoglakeDtos.Table table)
+    {
+        if (!foldEquals(requested.getTableName(), table.name())) {
+            throw new TrinoException(HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE, "Hoglake answered table '%s' with name '%s'".formatted(requested, table.name()));
+        }
+        return table.name();
+    }
+
+    /**
+     * Hoglake's identifier comparison: equal after mapping ASCII {@code A}-{@code Z} to
+     * {@code a}-{@code z}, and nothing else. {@code toLowerCase} would also fold non-ASCII
+     * letters, such as the Kelvin sign to {@code k}.
+     */
+    static boolean foldEquals(String left, String right)
+    {
+        if (left == null || right == null || left.length() != right.length()) {
+            return false;
+        }
+        for (int i = 0; i < left.length(); i++) {
+            if (foldAscii(left.charAt(i)) != foldAscii(right.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static char foldAscii(char value)
+    {
+        if (value >= 'A' && value <= 'Z') {
+            return (char) (value + ('a' - 'A'));
+        }
+        return value;
     }
 
     private static List<HoglakeDtos.FileRegistration> decodeFragments(Collection<Slice> fragments)

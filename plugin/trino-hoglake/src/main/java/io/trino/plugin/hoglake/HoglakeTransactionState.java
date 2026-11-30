@@ -119,10 +119,10 @@ final class HoglakeTransactionState
             if (retainedBytes > 64L * 1024 * 1024 || tables.size() >= 10000) {
                 throw new TrinoException(NOT_SUPPORTED, "Hoglake transaction exceeds metadata or table limit");
             }
-            table = new TableChanges(uuid);
+            table = new TableChanges(namespace, name, uuid);
             tables.put(key, table);
         }
-        if (!table.uuid.equals(uuid)) {
+        if (!table.uuid.equals(uuid) || !table.namespace.equals(namespace) || !table.name.equals(name)) {
             throw new IllegalStateException("Transaction table identity changed");
         }
         return table;
@@ -146,7 +146,7 @@ final class HoglakeTransactionState
         List<HoglakeDtos.Deletes> deletes = new ArrayList<>();
         tables.forEach((name, changes) -> {
             if (!changes.appends.isEmpty()) {
-                appends.add(new HoglakeDtos.Append(name.getSchemaName(), name.getTableName(), changes.uuid, List.copyOf(changes.appends.values())));
+                appends.add(new HoglakeDtos.Append(changes.namespace, changes.name, changes.uuid, List.copyOf(changes.appends.values())));
             }
             List<HoglakeDtos.DeleteRegistration> vectors = changes.deletes.values().stream().map(file -> {
                 if (file.dataFileId() >= 0) {
@@ -159,7 +159,7 @@ final class HoglakeTransactionState
                 return new HoglakeDtos.DeleteRegistration(0, file.path(), file.deleteCount(), file.fileSizeBytes(), pending.path());
             }).toList();
             // Empty vectors still guard zero-row writes against concurrent changes.
-            deletes.add(new HoglakeDtos.Deletes(name.getSchemaName(), name.getTableName(), changes.uuid, vectors));
+            deletes.add(new HoglakeDtos.Deletes(changes.namespace, changes.name, changes.uuid, vectors));
         });
         client.get().renewUploads(operation);
         publicationStarted = true;
@@ -173,15 +173,23 @@ final class HoglakeTransactionState
         }
     }
 
+    /**
+     * The changes staged for one table, keyed by Trino's lowercased name. {@code namespace}
+     * and {@code name} keep the spelling the staged commits used, which is Hoglake's.
+     */
     private static final class TableChanges
     {
+        private final String namespace;
+        private final String name;
         private final String uuid;
         private final Map<String, Long> paths = new LinkedHashMap<>();
         private final Map<Long, HoglakeDtos.FileRegistration> appends = new LinkedHashMap<>();
         private final Map<Long, HoglakeDtos.DeleteRegistration> deletes = new LinkedHashMap<>();
 
-        private TableChanges(String uuid)
+        private TableChanges(String namespace, String name, String uuid)
         {
+            this.namespace = namespace;
+            this.name = name;
             this.uuid = uuid;
         }
     }

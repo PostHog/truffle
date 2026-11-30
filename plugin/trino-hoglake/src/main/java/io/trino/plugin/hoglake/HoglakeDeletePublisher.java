@@ -194,8 +194,8 @@ final class HoglakeDeletePublisher
             publicationStarted = true;
             HoglakeDtos.Commit request = new HoglakeDtos.Commit(
                     table.snapshotId(),
-                    appends.isEmpty() ? List.of() : List.of(new HoglakeDtos.Append(table.schemaName(), table.tableName(), table.tableUuid(), List.copyOf(appends.values()))),
-                    List.of(new HoglakeDtos.Deletes(table.schemaName(), table.tableName(), table.tableUuid(), registrations)),
+                    appends.isEmpty() ? List.of() : List.of(new HoglakeDtos.Append(table.storedNamespace(), table.storedTableName(), table.tableUuid(), List.copyOf(appends.values()))),
+                    List.of(new HoglakeDtos.Deletes(table.storedNamespace(), table.storedTableName(), table.tableUuid(), registrations)),
                     handle.operationId());
             publication.accept(request);
         }
