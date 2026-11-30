@@ -1762,7 +1762,8 @@ final class HoglakeDedicatedReadPath
             }
             HoglakeClient localClient = reader.clientFor(session, false);
             HoglakeDtos.Namespace namespace = discover(() -> localClient.findNamespace(schemaName))
-                    .filter(ns -> !ns.isRemote() && schemaName.equals(ns.name()) && ns.namespaceId() != null)
+                    // Hoglake answers with the stored spelling, which may differ in ASCII case only
+                    .filter(ns -> !ns.isRemote() && HoglakeMetadata.foldEquals(schemaName, ns.name()) && ns.namespaceId() != null)
                     .orElseThrow(() -> new SchemaNotFoundException(schemaName));
             discover(() -> {
                 localClient.dropLocalNamespace(schemaName, namespace.namespaceId());

@@ -288,6 +288,12 @@ final class TestHoglakeLocalWrites
                         .hasSize(2)
                         .allMatch(request -> request.startsWith("POST ") && request.endsWith("/namespaces/Reports/tables/Items/commit"));
 
+                // DROP TABLE and DROP SCHEMA reach the table and namespace stored in mixed case
+                runner.execute(writer, "DROP TABLE hoglake.reports.items");
+                assertThat(server.tables.get("Reports")).isEmpty();
+                runner.execute(writer, "DROP SCHEMA hoglake.reports");
+                assertThat(server.namespaces).doesNotContainKey("Reports");
+
                 // Clean DROP TABLE + DROP SCHEMA
                 runner.execute(writer, "DROP TABLE hoglake.scratch.items");
                 assertThat(runner.execute(writer, "SHOW TABLES FROM hoglake.scratch").getOnlyColumnAsSet())
