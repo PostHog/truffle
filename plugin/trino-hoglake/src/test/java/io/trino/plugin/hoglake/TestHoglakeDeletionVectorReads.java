@@ -209,7 +209,7 @@ class TestHoglakeDeletionVectorReads
         assertThatThrownBy(() -> countRows(withoutVector, wholeFile.withRange(0, cut, SplitWeight.standard())))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_DELETION_VECTOR_NOT_FOUND.toErrorCode()))
-                .hasMessageContaining(DV_PATH);
+                .hasMessageContaining("reads.dv");
         // A later range reads neither the vector nor the data file.
         TrinoFileSystemFactory empty = ConnectorTestFixtures.memoryFileSystem(Map.of());
         assertThat(countRows(empty, wholeFile.withRange(cut, file.length - cut, SplitWeight.standard()))).isZero();
@@ -474,7 +474,7 @@ class TestHoglakeDeletionVectorReads
         assertThatThrownBy(() -> open(parquet(), List.of(value()), Optional.of(corrupt), Optional.empty(), 10))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_DELETION_VECTOR_INVALID.toErrorCode()))
-                .hasMessageContaining(DV_PATH);
+                .hasMessageContaining("reads.dv");
     }
 
     @Test
@@ -485,7 +485,7 @@ class TestHoglakeDeletionVectorReads
         assertThatThrownBy(() -> open(fileSystem, List.of(value()), split(2)))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_DELETION_VECTOR_NOT_FOUND.toErrorCode()))
-                .hasMessageContaining(DV_PATH);
+                .hasMessageContaining("reads.dv");
     }
 
     @Test

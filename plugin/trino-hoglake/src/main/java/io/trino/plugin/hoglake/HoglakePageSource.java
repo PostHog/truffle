@@ -42,6 +42,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.plugin.hoglake.HoglakeStorageRedaction.sanitizeLocation;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.block.RowBlock.getRowFieldsFromBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -659,9 +660,10 @@ public class HoglakePageSource
         if (exception instanceof TrinoException trinoException) {
             return trinoException;
         }
+        String sanitizedId = sanitizeLocation(dataSourceId.toString());
         if (exception instanceof ParquetCorruptionException) {
-            return new TrinoException(GENERIC_INTERNAL_ERROR, "Corrupt parquet data: " + dataSourceId, exception);
+            return new TrinoException(GENERIC_INTERNAL_ERROR, "Corrupt parquet data: " + sanitizedId, exception);
         }
-        return new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to read parquet file: " + dataSourceId, exception);
+        return new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to read parquet file: " + sanitizedId, exception);
     }
 }

@@ -22,6 +22,8 @@ import io.trino.parquet.ParquetReaderOptions;
 
 import java.io.IOException;
 
+import static io.trino.plugin.hoglake.HoglakeStorageRedaction.sanitizeLocation;
+
 /**
  * ParquetDataSource over a TrinoInputFile — the same shim every bundled
  * connector carries (trino-hive's TrinoParquetDataSource, minus its
@@ -36,7 +38,7 @@ public class HoglakeParquetDataSource
     public HoglakeParquetDataSource(TrinoInputFile file, long fileSize, ParquetReaderOptions options)
             throws IOException
     {
-        super(new ParquetDataSourceId(file.location().toString()), fileSize, options);
+        super(new ParquetDataSourceId(sanitizeLocation(file.location().toString())), fileSize, options);
         this.input = file.newInput();
     }
 

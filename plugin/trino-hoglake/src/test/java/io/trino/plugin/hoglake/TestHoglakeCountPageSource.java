@@ -126,7 +126,7 @@ final class TestHoglakeCountPageSource
         assertThatThrownBy(() -> createPageSource(provider, 17, Optional.of("memory:///counts.dv"), 0, List.of()))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_DELETION_VECTOR_NOT_FOUND.toErrorCode()))
-                .hasMessageContaining("memory:///counts.dv");
+                .hasMessageContaining("counts.dv");
     }
 
     @Test

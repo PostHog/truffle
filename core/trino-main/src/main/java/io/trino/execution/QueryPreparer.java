@@ -102,7 +102,16 @@ public class QueryPreparer
      */
     public String recordedQueryText(PreparedQuery preparedQuery, String query)
     {
-        return CatalogPropertyRedaction.redactedSql(preparedQuery.getWrappedStatement(), sqlParser).orElse(query);
+        return CatalogPropertyRedaction.redactedSql(preparedQuery.getWrappedStatement(), preparedQuery.getPrepareSql(), sqlParser).orElse(query);
+    }
+
+    /**
+     * The text to record for a query rejected because the client supplied a prepared statement
+     * defining catalog properties.
+     */
+    public String redactForRejectedPreparedStatement(String query)
+    {
+        return CatalogPropertyRedaction.redactForRejectedPreparedStatement(query, sqlParser);
     }
 
     /**

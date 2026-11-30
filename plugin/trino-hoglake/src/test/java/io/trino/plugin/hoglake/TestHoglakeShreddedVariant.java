@@ -80,6 +80,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TestHoglakeShreddedVariant
 {
     private static final String PATH = "memory:///shredded-variant.parquet";
+    private static final String FILE_NAME = "shredded-variant.parquet";
     private static final String DELETION_VECTOR_PATH = "memory:///shredded-variant.dv";
     private static final String DUCKDB_CREATED_BY = "DuckDB version v1.5.5 (build d8cdaa33fd)";
     private static final HoglakeColumnHandle COLUMN = new HoglakeColumnHandle("v", 1, VARIANT, true);
@@ -275,7 +276,7 @@ class TestHoglakeShreddedVariant
                         .forEach(element -> element.setRepetition_type(FieldRepetitionType.REPEATED)));
         assertThatThrownBy(() -> readVariantBytes(repeated, 1))
                 .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessageStartingWith("Cannot read column v from data file %s: ".formatted(PATH))
+                .hasMessageStartingWith("Cannot read column v from data file %s: ".formatted(FILE_NAME))
                 .hasMessageContaining("Shredded VARIANT group v is repeated");
 
         // A VARIANT group has only metadata, value, and typed_value fields
@@ -606,7 +607,7 @@ class TestHoglakeShreddedVariant
                 Optional.empty());
         assertThatThrownBy(() -> readVariantBytes(file, 1))
                 .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(GENERIC_INTERNAL_ERROR.toErrorCode()))
-                .hasMessage("Corrupt parquet data: " + PATH)
+                .hasMessage("Corrupt parquet data: " + FILE_NAME)
                 .hasStackTraceContaining("Shredded VARIANT value that is not an object has both value and typed_value");
     }
 
@@ -647,7 +648,7 @@ class TestHoglakeShreddedVariant
 
             assertThatThrownBy(() -> readVariantBytes(file, 1))
                     .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                    .hasMessage("Cannot read column v from data file %s: Shredded VARIANT object fields that differ only by case are not supported: plan in v.typed_value".formatted(PATH));
+                    .hasMessage("Cannot read column v from data file %s: Shredded VARIANT object fields that differ only by case are not supported: plan in v.typed_value".formatted(FILE_NAME));
         }
     }
 

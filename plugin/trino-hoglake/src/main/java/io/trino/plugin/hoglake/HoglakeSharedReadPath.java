@@ -53,6 +53,7 @@ final class HoglakeSharedReadPath
 {
     // The requests a read sends: the namespace, one of its tables, and that table's scan
     private static final Pattern ROUTE = Pattern.compile("/namespaces/([^/]+)(/tables/[^/]+(/scan)?)?");
+    private static final String STORAGE_DENIED = "Shared Hoglake storage session does not allow this read";
 
     private final HoglakeSharedSessionVerifier verifier;
     private final String baseUri;
@@ -76,7 +77,9 @@ final class HoglakeSharedReadPath
                 .build();
         sessionFileSystems = new SessionFileSystemFactory(verifier, requireNonNull(fileSystemFactory, "fileSystemFactory is null"));
         // No footer cache and no data cache: nothing read for one caller is kept for another
-        pageSources = new HoglakePageSourceProvider(sessionFileSystems);
+        pageSources = HoglakeStorageRedaction.redactPageSourceProvider(
+                new HoglakePageSourceProvider(sessionFileSystems),
+                HoglakeSharedReadPath::storageDenial);
     }
 
     /**
@@ -126,16 +129,7 @@ final class HoglakeSharedReadPath
      */
     static RuntimeException storageDenial(RuntimeException failure)
     {
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            // By name: the AWS SDK is the file system's dependency, not this plugin's
-            if (cause.getClass().getName().equals("software.amazon.awssdk.services.s3.model.AccessDeniedException")) {
-                return new TrinoException(PERMISSION_DENIED, "Shared Hoglake storage session does not allow this read");
-            }
-            if (cause.getCause() == cause) {
-                break;
-            }
-        }
-        return failure;
+        return HoglakeStorageRedaction.storageDenial(failure, STORAGE_DENIED);
     }
 
     TrinoFileSystemFactory sessionFileSystems()

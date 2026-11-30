@@ -13,7 +13,15 @@
  */
 package io.trino.plugin.hoglake;
 
+import io.trino.filesystem.FileIterator;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInput;
+import io.trino.filesystem.TrinoInputFile;
+import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.TrinoOutputFile;
+import io.trino.filesystem.memory.MemoryFileSystem;
 import io.trino.parquet.GroupField;
 import io.trino.parquet.PrimitiveField;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
@@ -38,7 +46,9 @@ import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -49,6 +59,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.IntStream;
 
 import static io.airlift.slice.Slices.utf8Slice;
@@ -75,6 +86,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TestHoglakeParquetBinding
 {
     private static final String PATH = "memory:///binding-test.parquet";
+    private static final String FILE_NAME = "binding-test.parquet";
     private static final HoglakeColumnHandle ID = new HoglakeColumnHandle("id", 1, BIGINT, true);
     private static final RowType X_ROW = RowType.from(List.of(RowType.field("x", BIGINT)));
 
@@ -267,7 +279,7 @@ class TestHoglakeParquetBinding
             assertThatThrownBy(() -> read(file, columns, 2))
                     .isInstanceOfSatisfying(TrinoException.class, e ->
                             assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                    .hasMessage("Cannot read column %s from data file %s: Names that differ only by case are not supported: A, a".formatted(columns.getFirst().name(), PATH));
+                    .hasMessage("Cannot read column %s from data file %s: Names that differ only by case are not supported: A, a".formatted(columns.getFirst().name(), FILE_NAME));
         }
     }
 
@@ -289,7 +301,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(file, List.of(row), 2))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column r from data file %s: Names that differ only by case are not supported: r.A, r.a".formatted(PATH));
+                .hasMessage("Cannot read column r from data file %s: Names that differ only by case are not supported: r.A, r.a".formatted(FILE_NAME));
     }
 
     @Test
@@ -564,7 +576,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(file, List.of(column), 2))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column v from data file %s: Hoglake supports only unshredded native VARIANT files: v".formatted(PATH));
+                .hasMessage("Cannot read column v from data file %s: Hoglake supports only unshredded native VARIANT files: v".formatted(FILE_NAME));
     }
 
     // ---- repeated and mismatched fields -------------------------------------
@@ -591,7 +603,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(file, List.of(ID, new HoglakeColumnHandle("v", 2, VARIANT, true)), 4))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column v from data file %s: Unsupported Parquet field v for column v of type variant: the field is repeated".formatted(PATH));
+                .hasMessage("Cannot read column v from data file %s: Unsupported Parquet field v for column v of type variant: the field is repeated".formatted(FILE_NAME));
     }
 
     @Test
@@ -608,7 +620,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(file, List.of(ID, xRow("r", 2)), 4))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column r from data file %s: Unsupported Parquet field r for column r of type row(\"x\" bigint): the field is repeated".formatted(PATH));
+                .hasMessage("Cannot read column r from data file %s: Unsupported Parquet field r for column r of type row(\"x\" bigint): the field is repeated".formatted(FILE_NAME));
     }
 
     @Test
@@ -625,7 +637,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(file, List.of(ID, xRow("r", 2)), 4))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column r from data file %s: Unsupported Parquet field r.x for column x of type bigint: the field is repeated".formatted(PATH));
+                .hasMessage("Cannot read column r from data file %s: Unsupported Parquet field r.x for column x of type bigint: the field is repeated".formatted(FILE_NAME));
     }
 
     @Test
@@ -646,7 +658,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(file, List.of(ID, column), 4))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column r from data file %s: Unsupported Parquet field r.s for column s of type row(\"x\" bigint): the field is repeated".formatted(PATH));
+                .hasMessage("Cannot read column r from data file %s: Unsupported Parquet field r.s for column s of type row(\"x\" bigint): the field is repeated".formatted(FILE_NAME));
     }
 
     @Test
@@ -778,16 +790,16 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(primitive, List.of(xRow("n", 1)), 2))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type row(\"x\" bigint): the field is a primitive".formatted(PATH));
+                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type row(\"x\" bigint): the field is a primitive".formatted(FILE_NAME));
         HoglakeColumnHandle list = new HoglakeColumnHandle("n", 1, new ArrayType(BIGINT), true, List.of(new HoglakeColumnHandle("element", 2, BIGINT, true)), "list");
         assertThatThrownBy(() -> read(primitive, List.of(list), 2))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type array(bigint): the field is a primitive".formatted(PATH));
+                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type array(bigint): the field is a primitive".formatted(FILE_NAME));
         assertThatThrownBy(() -> read(primitive, List.of(mapColumn("n", 1)), 2))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type map(varchar, bigint): the field is a primitive".formatted(PATH));
+                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type map(varchar, bigint): the field is a primitive".formatted(FILE_NAME));
 
         byte[] group = ConnectorTestFixtures.writeParquet(List.of(new FileColumn(
                 Types.optionalGroup().optional(PrimitiveTypeName.INT64).id(2).named("x").id(1).named("n"),
@@ -797,7 +809,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(group, List.of(new HoglakeColumnHandle("n", 1, BIGINT, true)), 2))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type bigint: the field is a group".formatted(PATH));
+                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type bigint: the field is a group".formatted(FILE_NAME));
     }
 
     @Test
@@ -814,7 +826,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(file, List.of(list), 2))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type array(bigint): the field is not a list".formatted(PATH));
+                .hasMessage("Cannot read column n from data file %s: Unsupported Parquet field n for column n of type array(bigint): the field is not a list".formatted(FILE_NAME));
     }
 
     @Test
@@ -835,7 +847,7 @@ class TestHoglakeParquetBinding
         assertThatThrownBy(() -> read(file, List.of(mapColumn("m", 1)), 2))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Cannot read column m from data file %s: Unsupported Parquet field m for column m of type map(varchar, bigint): the field is not a map".formatted(PATH));
+                .hasMessage("Cannot read column m from data file %s: Unsupported Parquet field m for column m of type map(varchar, bigint): the field is not a map".formatted(FILE_NAME));
     }
 
     @Test
@@ -1084,6 +1096,239 @@ class TestHoglakeParquetBinding
         catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    @Test
+    void nonAccessDeniedErrorsDoNotLeakRawStorageUri()
+    {
+        String secretUri = "s3://synthetic-internal-bucket/tenant-42/team_7/events/part-0001.parquet";
+        String secretDeleteUri = "s3://synthetic-internal-bucket/tenant-42/team_7/events/part-0001.puffin";
+        HoglakeColumnHandle column = new HoglakeColumnHandle("a", 1, BIGINT, true);
+
+        // Missing file / I/O error on open must not leak the raw S3 bucket or key prefix
+        HoglakePageSourceProvider emptyProvider = new HoglakePageSourceProvider(inMemoryS3FileSystem(Map.of()));
+        HoglakeSplit missingSplit = new HoglakeSplit(secretUri, 4096, 10, Optional.empty(), 0);
+        assertThatThrownBy(() -> emptyProvider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                missingSplit,
+                new HoglakeTableHandle("analytics", "binding_test", 1, "uuid-binding-test", List.of()),
+                Optional.empty(),
+                List.of(column),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT))
+                .isInstanceOf(TrinoException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .doesNotContain("s3://")
+                        .doesNotContain("synthetic-internal-bucket")
+                        .doesNotContain("tenant-42")
+                        .doesNotContain("team_7"));
+
+        // Schema/column binding error must not leak the raw S3 bucket or key prefix
+        byte[] colliding = caseCollidingFile();
+        HoglakePageSourceProvider collidingProvider = new HoglakePageSourceProvider(inMemoryS3FileSystem(Map.of(secretUri, colliding)));
+        HoglakeSplit collidingSplit = new HoglakeSplit(secretUri, colliding.length, 2, Optional.empty(), 0);
+        assertThatThrownBy(() -> collidingProvider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                collidingSplit,
+                new HoglakeTableHandle("analytics", "binding_test", 1, "uuid-binding-test", List.of()),
+                Optional.empty(),
+                List.of(column),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT))
+                .isInstanceOf(TrinoException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .doesNotContain("s3://")
+                        .doesNotContain("synthetic-internal-bucket")
+                        .doesNotContain("tenant-42")
+                        .doesNotContain("team_7"));
+
+        // Missing deletion vector must not leak the raw S3 bucket or key prefix
+        byte[] validFile = ConnectorTestFixtures.writeParquet(List.of(
+                new FileColumn(Types.optional(PrimitiveTypeName.INT64).id(1).named("a"), BIGINT, Arrays.asList(1L, 2L))));
+        HoglakePageSourceProvider dvProvider = new HoglakePageSourceProvider(inMemoryS3FileSystem(Map.of(secretUri, validFile)));
+        HoglakeSplit dvSplit = new HoglakeSplit(secretUri, validFile.length, 2, Optional.of(secretDeleteUri), 1, Optional.of("puffin-dv"));
+        assertThatThrownBy(() -> dvProvider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                dvSplit,
+                new HoglakeTableHandle("analytics", "binding_test", 1, "uuid-binding-test", List.of()),
+                Optional.empty(),
+                List.of(column),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT))
+                .isInstanceOf(TrinoException.class)
+                .satisfies(e -> assertThat(e.getMessage())
+                        .doesNotContain("s3://")
+                        .doesNotContain("synthetic-internal-bucket")
+                        .doesNotContain("tenant-42")
+                        .doesNotContain("team_7"));
+    }
+
+    @Test
+    void sanitizeLocationStripsSchemeBucketAndPrefixes()
+    {
+        assertThat(HoglakeStorageRedaction.sanitizeLocation("s3://synthetic-bucket/tenant-42/team_7/events/part-0001.parquet"))
+                .isEqualTo("part-0001.parquet");
+        assertThat(HoglakeStorageRedaction.sanitizeLocation("s3://synthetic-bucket/part-0001.parquet?versionId=1#frag"))
+                .isEqualTo("part-0001.parquet");
+        assertThat(HoglakeStorageRedaction.sanitizeLocation("s3://synthetic-bucket"))
+                .isEqualTo("<unknown>");
+        assertThat(HoglakeStorageRedaction.sanitizeLocation("s3://synthetic-bucket/"))
+                .isEqualTo("<unknown>");
+        assertThat(HoglakeStorageRedaction.sanitizeLocation("memory:///binding-test.parquet"))
+                .isEqualTo("binding-test.parquet");
+        assertThat(HoglakeStorageRedaction.sanitizeLocation(null))
+                .isEqualTo("<unknown>");
+        assertThat(HoglakeStorageRedaction.sanitizeLocation(""))
+                .isEqualTo("<unknown>");
+    }
+
+    private static TrinoFileSystemFactory inMemoryS3FileSystem(Map<String, byte[]> files)
+    {
+        MemoryFileSystem memory = new MemoryFileSystem();
+        for (Map.Entry<String, byte[]> entry : files.entrySet()) {
+            Location mapped = mapToMemory(Location.of(entry.getKey()));
+            try (OutputStream out = memory.newOutputFile(mapped).create()) {
+                out.write(entry.getValue());
+            }
+            catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+        return _ -> new TrinoFileSystem()
+        {
+            @Override
+            public TrinoInputFile newInputFile(Location location)
+            {
+                return wrapInputFile(location, memory.newInputFile(mapToMemory(location)));
+            }
+
+            @Override
+            public TrinoInputFile newInputFile(Location location, long length)
+            {
+                return wrapInputFile(location, memory.newInputFile(mapToMemory(location), length));
+            }
+
+            @Override
+            public TrinoInputFile newInputFile(Location location, long length, Instant lastModified)
+            {
+                return wrapInputFile(location, memory.newInputFile(mapToMemory(location), length, lastModified));
+            }
+
+            @Override
+            public TrinoOutputFile newOutputFile(Location location)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void deleteFile(Location location)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void deleteDirectory(Location location)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void renameFile(Location source, Location target)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public FileIterator listFiles(Location location)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Optional<Boolean> directoryExists(Location location)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void createDirectory(Location location)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void renameDirectory(Location source, Location target)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Set<Location> listDirectories(Location location)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Optional<Location> createTemporaryDirectory(Location targetPath, String temporaryPrefix, String relativePrefix)
+            {
+                throw new UnsupportedOperationException();
+            }
+        };
+    }
+
+    private static Location mapToMemory(Location location)
+    {
+        return Location.of("memory:///" + location.toString().replace("://", "/"));
+    }
+
+    private static TrinoInputFile wrapInputFile(Location original, TrinoInputFile delegate)
+    {
+        return new TrinoInputFile()
+        {
+            @Override
+            public TrinoInput newInput()
+                    throws IOException
+            {
+                return delegate.newInput();
+            }
+
+            @Override
+            public TrinoInputStream newStream()
+                    throws IOException
+            {
+                return delegate.newStream();
+            }
+
+            @Override
+            public long length()
+                    throws IOException
+            {
+                return delegate.length();
+            }
+
+            @Override
+            public Instant lastModified()
+                    throws IOException
+            {
+                return delegate.lastModified();
+            }
+
+            @Override
+            public boolean exists()
+                    throws IOException
+            {
+                return delegate.exists();
+            }
+
+            @Override
+            public Location location()
+            {
+                return original;
+            }
+        };
     }
 
     private static ConnectorPageSource open(byte[] file, List<HoglakeColumnHandle> columns, long recordCount)

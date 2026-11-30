@@ -109,6 +109,27 @@ final class TestCatalogPropertyRedaction
     }
 
     @Test
+    void testExecuteStatementRedaction()
+    {
+        assertThat(redact("EXECUTE stmt USING 'secret-password'"))
+                .hasValue("EXECUTE stmt USING '***'");
+        assertThat(redact("EXECUTE stmt USING 'secret-1', 42, concat('se', 'cret')"))
+                .hasValue("EXECUTE stmt USING '***', '***', '***'");
+        assertThat(redact("EXPLAIN EXECUTE stmt USING 'secret-password'").orElseThrow())
+                .startsWith("EXPLAIN")
+                .contains("EXECUTE stmt USING '***'")
+                .doesNotContain("secret-password");
+        // An EXECUTE without USING parameters carries no parameter literals to mask
+        assertThat(redact("EXECUTE stmt")).isEmpty();
+        assertThat(definesCatalogProperties(PARSER.createStatement("EXECUTE stmt USING 'secret-password'"), PARSER)).isFalse();
+        // When the resolved prepared SQL is known, only catalog-defining prepared statements mask USING parameters
+        assertThat(redactedSql(PARSER.createStatement("EXECUTE stmt USING 'visible-value'"), Optional.of("SELECT ?"), PARSER))
+                .isEmpty();
+        assertThat(redactedSql(PARSER.createStatement("EXECUTE stmt USING 'secret-password'"), Optional.of("CREATE CATALOG c USING x WITH (p = ?)"), PARSER))
+                .hasValue("EXECUTE stmt USING '***'");
+    }
+
+    @Test
     void testOtherStatementsAreNotRedacted()
     {
         assertThat(redact("SELECT 'CREATE CATALOG c USING x WITH (p = ''secret'')'")).isEmpty();
