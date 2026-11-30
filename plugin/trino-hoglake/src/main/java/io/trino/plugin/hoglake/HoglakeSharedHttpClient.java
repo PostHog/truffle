@@ -121,10 +121,15 @@ public final class HoglakeSharedHttpClient
         httpClient.close();
     }
 
+    /**
+     * Whether the server has the namespace. Hoglake resolves names ignoring ASCII case and
+     * answers with the stored spelling, so a name equal to the requested one after folding
+     * ASCII case is the namespace; any other name is a response for something else.
+     */
     public boolean namespaceExists(ConnectorSession session, String namespace)
     {
         if (!namespacePointLookupEnabled) {
-            return listNamespaces(session).stream().anyMatch(candidate -> candidate.name().equals(namespace));
+            return listNamespaces(session).stream().anyMatch(candidate -> HoglakeMetadata.foldEquals(namespace, candidate.name()));
         }
         HoglakeSharedSessionContext context = verify(session);
         RequestBudget budget = new RequestBudget(ticker, requestTimeout.toNanos());
@@ -137,7 +142,7 @@ public final class HoglakeSharedHttpClient
         requireObject(value);
         requireText(value, "name");
         optionalInteger(value, "namespace_id");
-        if (!namespace.equals(value.path("name").textValue())) {
+        if (!HoglakeMetadata.foldEquals(namespace, value.path("name").textValue())) {
             throw invalidResponse();
         }
         budget.check();
