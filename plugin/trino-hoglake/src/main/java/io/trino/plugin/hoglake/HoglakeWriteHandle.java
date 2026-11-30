@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
+import static java.util.Objects.requireNonNullElse;
 
 /**
  * {@code namespace} and {@code table} are Trino's lowercased names, which access checks use.
@@ -78,8 +79,9 @@ public record HoglakeWriteHandle(
     {
         requireNonNull(namespace, "namespace is null");
         requireNonNull(table, "table is null");
-        requireNonNull(storedNamespace, "storedNamespace is null");
-        requireNonNull(storedTableName, "storedTableName is null");
+        // A handle from a coordinator one build older carries no stored names; it wrote with Trino's
+        storedNamespace = requireNonNullElse(storedNamespace, namespace);
+        storedTableName = requireNonNullElse(storedTableName, table);
         requireNonNull(tableUuid, "tableUuid is null");
         requireNonNull(dataPath, "dataPath is null");
         requireNonNull(insertOperation, "insertOperation is null");

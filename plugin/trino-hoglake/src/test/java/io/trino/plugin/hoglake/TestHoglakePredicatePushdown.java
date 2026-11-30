@@ -13,6 +13,9 @@
  */
 package io.trino.plugin.hoglake;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
@@ -43,6 +46,7 @@ import org.apache.parquet.schema.MessageType;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
@@ -129,6 +133,34 @@ class TestHoglakePredicatePushdown
                 HoglakeDeleteHandle merge = new HoglakeDeleteHandle(handle, "memory:///warehouse/", "synthetic", insertFailure);
                 assertThat(mergeCodec.fromJson(mergeCodec.toJson(merge))).isEqualTo(merge);
             }
+        }
+
+        // The names Hoglake stores survive the trip to a worker
+        HoglakeTableHandle stored = TABLE.withStoredNames("Test", "Events");
+        assertThat(codec.fromJson(codec.toJson(stored))).isEqualTo(stored);
+        JsonCodec<HoglakeWriteHandle> writeCodec = codecFactory.jsonCodec(HoglakeWriteHandle.class);
+        HoglakeWriteHandle write = new HoglakeWriteHandle("test", "events", "test-table", 7, "memory:///warehouse/data/Test/Events/", TABLE.columns(), TABLE.columns(), Optional.empty(), Optional.empty(), List.of(), List.of(), false, "Test", "Events");
+        assertThat(writeCodec.fromJson(writeCodec.toJson(write))).isEqualTo(write);
+
+        // A coordinator one build older sends no stored names, and wrote with Trino's
+        HoglakeTableHandle older = codec.fromJson(withoutStoredNames(codec.toJson(stored)));
+        assertThat(List.of(older.storedNamespace(), older.storedTableName())).containsExactly("test", "events");
+        assertThat(older).isEqualTo(TABLE);
+        HoglakeWriteHandle olderWrite = writeCodec.fromJson(withoutStoredNames(writeCodec.toJson(write)));
+        assertThat(List.of(olderWrite.storedNamespace(), olderWrite.storedTableName())).containsExactly("test", "events");
+    }
+
+    private static String withoutStoredNames(String json)
+    {
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            ObjectNode node = (ObjectNode) mapper.readTree(json);
+            assertThat(node.has("storedNamespace") && node.has("storedTableName")).isTrue();
+            node.remove(List.of("storedNamespace", "storedTableName"));
+            return mapper.writeValueAsString(node);
+        }
+        catch (JsonProcessingException e) {
+            throw new UncheckedIOException(e);
         }
     }
 

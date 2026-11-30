@@ -81,8 +81,9 @@ public record HoglakeTableHandle(
         requireNonNull(schemaName, "schemaName is null");
         requireNonNull(tableName, "tableName is null");
         requireNonNull(tableUuid, "tableUuid is null");
-        requireNonNull(storedNamespace, "storedNamespace is null");
-        requireNonNull(storedTableName, "storedTableName is null");
+        // A handle from a coordinator one build older carries no stored names; it wrote with Trino's
+        storedNamespace = requireNonNullElse(storedNamespace, schemaName);
+        storedTableName = requireNonNullElse(storedTableName, tableName);
         requireNonNull(constraint, "constraint is null");
         columns = List.copyOf(requireNonNull(columns, "columns is null"));
         stagedFiles = stagedFiles == null ? List.of() : List.copyOf(stagedFiles);
