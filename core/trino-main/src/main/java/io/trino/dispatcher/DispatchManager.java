@@ -62,7 +62,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.execution.CatalogPropertyRedaction.REDACTED_PREPARED_QUERY;
 import static io.trino.execution.CatalogPropertyRedaction.REDACTED_STATEMENT;
+import static io.trino.execution.CatalogPropertyRedaction.mayBindPreparedParameters;
 import static io.trino.execution.CatalogPropertyRedaction.mayDefineCatalogProperties;
 import static io.trino.execution.QueryState.FINISHING;
 import static io.trino.execution.QueryState.QUEUED;
@@ -218,16 +220,22 @@ public class DispatchManager
     {
         Session session = null;
         PreparedQuery preparedQuery = null;
-        // The text kept about the query: query info, query listings and events. Until the query is
-        // parsed, anything that may define catalog properties is replaced as a whole
+        // Keep the recorded text redacted until query preparation identifies the statement.
         boolean mayDefineCatalogProperties = mayDefineCatalogProperties(query);
-        String recordedQuery = mayDefineCatalogProperties ? REDACTED_STATEMENT : query;
+        boolean mayBindPreparedParameters = mayBindPreparedParameters(query);
+        String recordedQuery = query;
+        if (mayDefineCatalogProperties) {
+            recordedQuery = REDACTED_STATEMENT;
+        }
+        else if (mayBindPreparedParameters) {
+            recordedQuery = REDACTED_PREPARED_QUERY;
+        }
         try {
             boolean preparedDefinesCatalogProperties = queryPreparer.definesCatalogProperties(sessionContext.getPreparedStatements().values());
             if (query.length() > maxQueryLength) {
                 int queryLength = query.length();
                 query = query.substring(0, maxQueryLength);
-                if (!mayDefineCatalogProperties) {
+                if (!mayDefineCatalogProperties && !mayBindPreparedParameters) {
                     recordedQuery = preparedDefinesCatalogProperties ? REDACTED_STATEMENT : query;
                 }
                 throw new TrinoException(QUERY_TEXT_TOO_LARGE, format("Query text length (%s) exceeds the maximum length (%s)", queryLength, maxQueryLength));
@@ -293,6 +301,14 @@ public class DispatchManager
             Throwable throwable = failure;
             if (mayDefineCatalogProperties && failure instanceof ParsingException parsingException) {
                 throwable = new ParsingException("Syntax error in a statement that may define catalog properties; details are hidden", null, parsingException.getLineNumber(), parsingException.getColumnNumber());
+            }
+            else if (mayBindPreparedParameters && failure instanceof ParsingException parsingException) {
+                if (queryPreparer.hasNonCatalogExecuteTarget(query, sessionContext.getPreparedStatements())) {
+                    recordedQuery = query;
+                }
+                else {
+                    throwable = new ParsingException("Syntax error in a statement that may contain prepared parameters", null, parsingException.getLineNumber(), parsingException.getColumnNumber());
+                }
             }
             // creation must never fail, so register a failed query in this case
             if (session == null) {

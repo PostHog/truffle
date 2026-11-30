@@ -29,6 +29,7 @@ import io.trino.sql.tree.Prepare;
 import io.trino.sql.tree.Statement;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static io.trino.execution.ParameterExtractor.getParameterCount;
@@ -112,6 +113,26 @@ public class QueryPreparer
     public String redactForRejectedPreparedStatement(String query)
     {
         return CatalogPropertyRedaction.redactForRejectedPreparedStatement(query, sqlParser);
+    }
+
+    public boolean hasNonCatalogExecuteTarget(String query, Map<String, String> preparedStatements)
+    {
+        Optional<String> targetSql = sqlParser.parseExecutePrefix(query).flatMap(prefix -> switch (prefix) {
+            case Execute execute -> Optional.ofNullable(preparedStatements.get(execute.getName().getValue()));
+            case ExecuteImmediate execute -> Optional.of(execute.getStatement().getValue());
+            default -> Optional.empty();
+        });
+        if (targetSql.isEmpty()) {
+            return false;
+        }
+        try {
+            Statement target = sqlParser.createStatement(targetSql.orElseThrow());
+            return !(target instanceof Execute || target instanceof ExecuteImmediate)
+                    && !CatalogPropertyRedaction.definesCatalogProperties(target, sqlParser);
+        }
+        catch (ParsingException | IllegalArgumentException _) {
+            return false;
+        }
     }
 
     /**
