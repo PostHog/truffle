@@ -127,7 +127,7 @@ final class TestHoglakeReadSessionVerifier
         Set<String> targets = targetsBuilder.build();
 
         JsonNode vectors = root.get("vectors");
-        assertThat(vectors.size()).isEqualTo(14);
+        assertThat(vectors.size()).isEqualTo(30);
         ImmutableList.Builder<DynamicTest> tests = ImmutableList.builder();
         for (JsonNode vector : vectors) {
             String name = vector.get("name").textValue();
@@ -156,12 +156,21 @@ final class TestHoglakeReadSessionVerifier
                     assertThat(context.sessionId()).isEqualTo("session-a");
                     assertThat(context.generation()).isEqualTo(1L);
                     assertThat(context.sessionDeadline()).isEqualTo(2_000_000_120L);
-                    assertThat(context.teamId()).isEqualTo(42L);
+                    boolean isMultiTeam = vector.get("name").textValue().contains("multi-team");
+                    if (isMultiTeam) {
+                        assertThat(context.teamIds()).containsExactly(42L, 43L);
+                        assertThat(context.grants()).hasSize(6);
+                        assertThat(context.allowsStorageTarget("remote:events", "example-remote", REGION, "events/team_id=43/part.parquet")).isTrue();
+                        assertThat(context.allowsStorageTarget("remote:imports", "example-remote", REGION, "imports/team_id=43/part.parquet")).isTrue();
+                    }
+                    else {
+                        assertThat(context.teamId()).isEqualTo(42L);
+                        assertThat(context.grants()).hasSize(4);
+                    }
                     assertThat(context.placement().backendId()).isEqualTo(backendId);
                     assertThat(context.placement().tenant()).isEqualTo("fixture_3");
                     assertThat(context.storage().accessKeyId()).isEqualTo("fictional-key");
                     assertThat(context.storage().region()).isEqualTo(REGION);
-                    assertThat(context.grants()).hasSize(4);
                     assertThat(context.allowsStorageTarget("example-owner", REGION, "root/2c/t/fixture_3/manifest")).isTrue();
                     assertThat(context.allowsStorageTarget("example-owner", REGION, "root/2c/t/fixture_3/manifest.json")).isFalse();
                     assertThat(context.allowsStorageTarget("remote:events", "example-remote", REGION, "events/team_id=42/part.parquet")).isTrue();
@@ -449,7 +458,8 @@ final class TestHoglakeReadSessionVerifier
         denyMutation(claims -> claims.put("remote_schemas", Map.of("team_4", List.of("read"))));
         denyMutation(claims -> claims.put("prd", Map.of("team_id", Map.of("*", "read"))));
         denyMutation(claims -> claims.put("prd", Map.of("team_id", Map.of("4", "write"))));
-        denyMutation(claims -> claims.put("prd", Map.of("team_id", Map.of("4", "read", "5", "read"))));
+        denyMutation(claims -> claims.put("prd", Map.of("team_id", Map.of("4", "read", "5", "write"))));
+        denyMutation(claims -> claims.put("prd", Map.of("team_id", Map.of())));
         denyMutation(claims -> claims.put("prd", Map.of("team_id", Map.of("04", "read"))));
         denyMutation(claims -> claims.put("prd", Map.of("team_id", Map.of("0", "read"))));
         denyMutation(claims -> claims.put("prd", Map.of("team_id", Map.of("9223372036854775808", "read"))));

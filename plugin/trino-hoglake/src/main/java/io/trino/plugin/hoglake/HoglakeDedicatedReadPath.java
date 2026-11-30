@@ -375,7 +375,7 @@ final class HoglakeDedicatedReadPath
                 requestTimeout,
                 new HoglakeTokenSource.Fixed(context.token()),
                 httpClient,
-                createRemoteRouteGuard(basePath, context.catalog(), scope.teamSchema(context)),
+                createRemoteRouteGuard(basePath, context.catalog(), scope.teamSchemas(context)),
                 false))
                 : Optional.empty();
         // Local-only routes: Hoglake reads only the caller's own local warehouse and never relays a
@@ -388,7 +388,7 @@ final class HoglakeDedicatedReadPath
                 requestTimeout,
                 new HoglakeTokenSource.Fixed(context.token()),
                 httpClient,
-                createRouteGuard(basePath, context.catalog(), allowWrites, Optional.of(scope.localTeamSchema(context))),
+                createRouteGuard(basePath, context.catalog(), allowWrites, Optional.of(scope.localTeamSchemas(context))),
                 true))
                 : Optional.empty();
         return new Reader(context.token(), context, remoteClient, localClient, new ConcurrentHashMap<>(), scope);
@@ -400,9 +400,14 @@ final class HoglakeDedicatedReadPath
      */
     static HoglakeClient.RouteGuard createRemoteRouteGuard(String basePath, String verifiedCatalog, String teamSchema)
     {
+        return createRemoteRouteGuard(basePath, verifiedCatalog, ImmutableSet.of(requireNonNull(teamSchema, "teamSchema is null")));
+    }
+
+    static HoglakeClient.RouteGuard createRemoteRouteGuard(String basePath, String verifiedCatalog, Set<String> teamSchemas)
+    {
         requireNonNull(basePath, "basePath is null");
         requireNonNull(verifiedCatalog, "verifiedCatalog is null");
-        requireNonNull(teamSchema, "teamSchema is null");
+        Set<String> allowedTeamSchemas = ImmutableSet.copyOf(requireNonNull(teamSchemas, "teamSchemas is null"));
         String catalogPath = basePath + "/v1/catalogs/" + verifiedCatalog;
         return (method, uri) -> {
             if (!"GET".equals(method) || uri == null || uri.getRawFragment() != null) {
@@ -421,19 +426,19 @@ final class HoglakeDedicatedReadPath
             Matcher scanMatch = SCAN_ROUTE.matcher(suffix);
             if (namespaceMatch.matches() || tablesMatch.matches()) {
                 Matcher match = namespaceMatch.matches() ? namespaceMatch : tablesMatch;
-                if (!teamSchema.equals(match.group(1)) || rawQuery != null) {
+                if (!allowedTeamSchemas.contains(match.group(1)) || rawQuery != null) {
                     throw requestDenied();
                 }
                 return;
             }
             if (tableMatch.matches()) {
-                if (!teamSchema.equals(tableMatch.group(1)) || !isValidSegment(tableMatch.group(2)) || rawQuery != null) {
+                if (!allowedTeamSchemas.contains(tableMatch.group(1)) || !isValidSegment(tableMatch.group(2)) || rawQuery != null) {
                     throw requestDenied();
                 }
                 return;
             }
             if (scanMatch.matches()) {
-                if (!teamSchema.equals(scanMatch.group(1)) || !isValidSegment(scanMatch.group(2)) || !isValidPinnedScanQuery(rawQuery)) {
+                if (!allowedTeamSchemas.contains(scanMatch.group(1)) || !isValidSegment(scanMatch.group(2)) || !isValidPinnedScanQuery(rawQuery)) {
                     throw requestDenied();
                 }
                 return;
@@ -456,11 +461,12 @@ final class HoglakeDedicatedReadPath
             String basePath,
             String verifiedCatalog,
             boolean allowWrites,
-            Optional<String> allowedLocalTeamSchema)
+            Optional<Set<String>> allowedLocalTeamSchemas)
     {
         requireNonNull(basePath, "basePath is null");
         requireNonNull(verifiedCatalog, "verifiedCatalog is null");
-        requireNonNull(allowedLocalTeamSchema, "allowedLocalTeamSchema is null");
+        requireNonNull(allowedLocalTeamSchemas, "allowedLocalTeamSchemas is null");
+        Optional<Set<String>> allowedLocalTeamSchema = allowedLocalTeamSchemas.map(ImmutableSet::copyOf);
         // Only the local-only routes. An ordinary route, which a remote schema can relay, is denied.
         String catalogPath = basePath + HoglakeClient.LOCAL_ONLY_PREFIX + "/catalogs/" + verifiedCatalog;
         return (method, uri) -> {
@@ -569,7 +575,7 @@ final class HoglakeDedicatedReadPath
         };
     }
 
-    private static boolean isAllowedLocalNamespaceSegment(String segment, Optional<String> allowedLocalTeamSchema)
+    private static boolean isAllowedLocalNamespaceSegment(String segment, Optional<Set<String>> allowedLocalTeamSchema)
     {
         if (!isValidSegment(segment)) {
             return false;
@@ -581,7 +587,7 @@ final class HoglakeDedicatedReadPath
         if (decoded == null) {
             return false;
         }
-        return !Scope.isProtectedSchema(decoded) || allowedLocalTeamSchema.orElseThrow().equals(segment);
+        return !Scope.isProtectedSchema(decoded) || allowedLocalTeamSchema.orElseThrow().contains(segment);
     }
 
     private static String decodePercentEncoded(String segment)
@@ -780,14 +786,22 @@ final class HoglakeDedicatedReadPath
             return mode != Mode.LOCAL_ONLY;
         }
 
-        String teamSchema(HoglakeReadSessionContext context)
+        Set<String> teamSchemas(HoglakeReadSessionContext context)
         {
-            return "team_" + context.teamId();
+            ImmutableSet.Builder<String> schemas = ImmutableSet.builder();
+            for (Long teamId : context.teamIds()) {
+                schemas.add("team_" + teamId);
+            }
+            return schemas.build();
         }
 
-        String localTeamSchema(HoglakeReadSessionContext context)
+        Set<String> localTeamSchemas(HoglakeReadSessionContext context)
         {
-            return "local_team_" + context.teamId();
+            ImmutableSet.Builder<String> schemas = ImmutableSet.builder();
+            for (Long teamId : context.teamIds()) {
+                schemas.add("local_team_" + teamId);
+            }
+            return schemas.build();
         }
 
         static boolean isReservedSchema(String schemaName)
@@ -809,7 +823,7 @@ final class HoglakeDedicatedReadPath
 
         boolean isForeignLocalTeamSchema(String schemaName, HoglakeReadSessionContext context)
         {
-            return isProtectedSchema(schemaName) && !localTeamSchema(context).equals(schemaName);
+            return isProtectedSchema(schemaName) && !localTeamSchemas(context).contains(schemaName);
         }
 
         boolean isAllowedLocalSchema(String schemaName, HoglakeReadSessionContext context)
@@ -851,9 +865,9 @@ final class HoglakeDedicatedReadPath
             }
             return switch (mode) {
                 case LOCAL_ONLY -> isForeignLocalTeamSchema(schemaName, context) ? Optional.empty() : Optional.of(false);
-                case REMOTE_ONLY -> schemaName.equals(teamSchema(context)) ? Optional.of(true) : Optional.empty();
+                case REMOTE_ONLY -> teamSchemas(context).contains(schemaName) ? Optional.of(true) : Optional.empty();
                 case COMBINED -> {
-                    if (schemaName.equals(teamSchema(context))) {
+                    if (teamSchemas(context).contains(schemaName)) {
                         yield Optional.of(true);
                     }
                     if (isReservedSchema(schemaName) || isForeignLocalTeamSchema(schemaName, context)) {
@@ -919,7 +933,7 @@ final class HoglakeDedicatedReadPath
                 throw tableDenied(mode == Mode.REMOTE_ONLY);
             }
             boolean validMode = handle.remote()
-                    ? supportsRemote() && teamSchema(context).equals(handle.schemaName())
+                    ? supportsRemote() && teamSchemas(context).contains(handle.schemaName())
                     : supportsLocal() && isAllowedLocalSchema(handle.schemaName(), context);
             if (!validMode
                     || handle.snapshotId() < 0
@@ -1245,9 +1259,10 @@ final class HoglakeDedicatedReadPath
                 throw scope.listingDenied();
             }
             Set<String> schemas = new LinkedHashSet<>();
-            String teamSchema = scope.teamSchema(reader.context());
-            if (schemaExists(session, teamSchema)) {
-                schemas.add(teamSchema);
+            for (String teamSchema : scope.teamSchemas(reader.context())) {
+                if (schemaExists(session, teamSchema)) {
+                    schemas.add(teamSchema);
+                }
             }
             if (scope.localWrite() && scope.supportsLocal()) {
                 for (HoglakeDtos.Namespace namespace : discover(() -> reader.clientFor(session, false).listLocalNamespaces())) {
@@ -1268,16 +1283,16 @@ final class HoglakeDedicatedReadPath
             if (!scope.supportsRemote()) {
                 throw scope.listingDenied();
             }
-            String teamSchema = scope.teamSchema(reader.context());
+            Set<String> teamSchemas = scope.teamSchemas(reader.context());
             if (schemaName.isPresent()) {
                 String requested = schemaName.get();
-                if (requested.equals(teamSchema)) {
-                    if (!schemaExists(session, teamSchema)) {
+                if (teamSchemas.contains(requested)) {
+                    if (!schemaExists(session, requested)) {
                         return ImmutableList.of();
                     }
-                    return discover(() -> reader.clientFor(session, true).listTables(teamSchema)).stream()
+                    return discover(() -> reader.clientFor(session, true).listTables(requested)).stream()
                             .filter(table -> table != null && table.name() != null && !table.name().isBlank())
-                            .map(table -> new SchemaTableName(teamSchema, table.name()))
+                            .map(table -> new SchemaTableName(requested, table.name()))
                             .collect(toImmutableList());
                 }
                 if (!scope.localWrite()
@@ -1291,11 +1306,13 @@ final class HoglakeDedicatedReadPath
                         .collect(toImmutableList());
             }
             ImmutableList.Builder<SchemaTableName> tables = ImmutableList.builder();
-            if (schemaExists(session, teamSchema)) {
-                discover(() -> reader.clientFor(session, true).listTables(teamSchema)).stream()
-                        .filter(table -> table != null && table.name() != null && !table.name().isBlank())
-                        .map(table -> new SchemaTableName(teamSchema, table.name()))
-                        .forEach(tables::add);
+            for (String teamSchema : teamSchemas) {
+                if (schemaExists(session, teamSchema)) {
+                    discover(() -> reader.clientFor(session, true).listTables(teamSchema)).stream()
+                            .filter(table -> table != null && table.name() != null && !table.name().isBlank())
+                            .map(table -> new SchemaTableName(teamSchema, table.name()))
+                            .forEach(tables::add);
+                }
             }
             if (scope.localWrite() && scope.supportsLocal()) {
                 for (HoglakeDtos.Namespace namespace : discover(() -> reader.clientFor(session, false).listLocalNamespaces())) {
@@ -1576,7 +1593,7 @@ final class HoglakeDedicatedReadPath
             Set<SchemaTableName> tables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
             ImmutableList.Builder<RelationColumnsMetadata> relations = ImmutableList.builder();
             for (SchemaTableName name : tables) {
-                boolean allowed = name.getSchemaName().equals(scope.teamSchema(reader.context()))
+                boolean allowed = scope.teamSchemas(reader.context()).contains(name.getSchemaName())
                         || (scope.localWrite() && scope.supportsLocal()
                         && scope.isAllowedLocalSchema(name.getSchemaName(), reader.context()));
                 if (!allowed) {

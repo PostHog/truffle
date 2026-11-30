@@ -14,13 +14,16 @@
 package io.trino.plugin.hoglake;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSortedSet;
 import io.trino.spi.TrinoException;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
@@ -45,7 +48,7 @@ final class HoglakeReadSessionContext
     private final String sessionId;
     private final long generation;
     private final long sessionDeadline;
-    private final long teamId;
+    private final Set<Long> teamIds;
     private final Placement placement;
     private final StorageSession storage;
     private final List<StorageGrant> grants;
@@ -65,7 +68,7 @@ final class HoglakeReadSessionContext
             StorageSession storage,
             List<StorageGrant> grants)
     {
-        this(catalog, token, principal, user, organization, sessionId, generation, sessionDeadline, teamId, placement, storage, grants, false);
+        this(catalog, token, principal, user, organization, sessionId, generation, sessionDeadline, ImmutableSortedSet.of(teamId), placement, storage, grants, false);
     }
 
     HoglakeReadSessionContext(
@@ -77,7 +80,7 @@ final class HoglakeReadSessionContext
             String sessionId,
             long generation,
             long sessionDeadline,
-            long teamId,
+            Set<Long> teamIds,
             Placement placement,
             StorageSession storage,
             List<StorageGrant> grants,
@@ -91,7 +94,8 @@ final class HoglakeReadSessionContext
         this.sessionId = requireNonNull(sessionId, "sessionId is null");
         this.generation = generation;
         this.sessionDeadline = sessionDeadline;
-        this.teamId = teamId;
+        this.teamIds = ImmutableSortedSet.copyOf(requireNonNull(teamIds, "teamIds is null"));
+        checkArgument(!this.teamIds.isEmpty(), "teamIds is empty");
         this.placement = requireNonNull(placement, "placement is null");
         this.storage = requireNonNull(storage, "storage is null");
         this.grants = ImmutableList.copyOf(grants);
@@ -138,9 +142,15 @@ final class HoglakeReadSessionContext
         return sessionDeadline;
     }
 
+    public Set<Long> teamIds()
+    {
+        return teamIds;
+    }
+
     public long teamId()
     {
-        return teamId;
+        checkArgument(teamIds.size() == 1, "session holds %s teams, not 1", teamIds.size());
+        return teamIds.iterator().next();
     }
 
     public Placement placement()
