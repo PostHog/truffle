@@ -1390,8 +1390,11 @@ final class HoglakeDedicatedReadPath
             if (table.isRemote() != isRemote) {
                 throw scope.tableDenied(isRemote);
             }
-            if (Scope.isProtectedSchema(tableName.getSchemaName()) && !Scope.answersRequestedSchema(tableName.getSchemaName(), table.namespace())) {
-                // A local team namespace spelled otherwise does not exist for this caller
+            if (Scope.isProtectedSchema(tableName.getSchemaName())
+                    && HoglakeMetadata.foldEquals(tableName.getSchemaName(), table.namespace())
+                    && !Scope.answersRequestedSchema(tableName.getSchemaName(), table.namespace())) {
+                // A local team namespace spelled otherwise does not exist for this caller; an
+                // answer for any other namespace falls through to the refusal below
                 return null;
             }
             // The handle is pinned and authorized under the requested names, so an answer for

@@ -469,6 +469,46 @@ final class TestHoglakeDedicatedLocalRead
     }
 
     @Test
+    void testOwnLocalTeamSchemaAnsweredWithAnotherNamespaceIsDenied()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("local-team-other-jwks.json");
+        writeJwks(jwksFile, key, KID);
+
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
+        byte[] localBytes = writeMetricsParquet(List.of(1L, 2L), List.of("alpha", "beta"));
+        String localPath = alice.tableFile("metrics/part-0.parquet");
+        CredentialCheckingFileSystemFactory fileSystems = new CredentialCheckingFileSystemFactory(
+                Map.of(alice.credentials(), Map.of(localPath, localBytes)));
+
+        // An answer for a namespace that is not the requested team namespace in any spelling
+        // is an answer for another table, so it is refused rather than read as absent.
+        List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
+        try (DedicatedTestServer server = DedicatedTestServer.start(requests, request -> {
+            Response response = routeLocalTable(request, "catalog-a", "local_team_4", "metrics", BOB_TABLE_UUID, 8L, localPath, localBytes.length, 2L, null);
+            if (response.status() != 200 || !response.contentType().contains("json")) {
+                return response;
+            }
+            return new Response(response.status(), response.contentType(), new String(response.body(), UTF_8).replace("\"local_team_4\"", "\"other\"").getBytes(UTF_8), response.headers());
+        });
+                HoglakeDedicatedReadPath readPath = new HoglakeDedicatedReadPath(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), fileSystems)) {
+            Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "local_team_4");
+            ConnectorSession connectorSession = session.toConnectorSession(CATALOG_HANDLE);
+            ConnectorTransactionHandle tx = new HoglakeTransactionHandle(UUID.randomUUID());
+            try {
+                ConnectorMetadata metadata = readPath.metadata(connectorSession, tx);
+                assertRedactedDenial(
+                        () -> metadata.getTableHandle(connectorSession, new SchemaTableName("local_team_4", "metrics"), Optional.empty(), Optional.empty()),
+                        LOCAL_TABLE_DENIED);
+            }
+            finally {
+                readPath.end(tx);
+            }
+        }
+    }
+
+    @Test
     void testRemoteRouteGuardAllowsOnlyTheFourRoutesOfTheTeamSchema()
     {
         HoglakeClient.RouteGuard guard = HoglakeDedicatedReadPath.createRemoteRouteGuard("", "catalog-a", "team_4");
