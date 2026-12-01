@@ -741,7 +741,9 @@ final class HoglakeDedicatedReadPath
         HoglakeTableHandle pinned = reader.pinnedTables().get(handle.schemaTableName());
         if (pinned != null && (pinned.snapshotId() != handle.snapshotId()
                 || !pinned.tableUuid().equals(handle.tableUuid())
-                || pinned.remote() != handle.remote())) {
+                || pinned.remote() != handle.remote()
+                || !pinned.storedNamespace().equals(handle.storedNamespace())
+                || !pinned.storedTableName().equals(handle.storedTableName()))) {
             throw reader.scope().tableDenied(handle.remote());
         }
         return handle;
@@ -811,6 +813,22 @@ final class HoglakeDedicatedReadPath
             }
             String lower = schemaName.toLowerCase(ENGLISH);
             return lower.equals("posthog") || lower.equals("information_schema") || TEAM_SCHEMA_ANY.matcher(lower).matches();
+        }
+
+        /**
+         * Whether the server's name for a namespace is the requested schema. Hoglake keeps the
+         * case a name was created with and resolves names ignoring ASCII case, so its answer may
+         * differ from Trino's lowercase name in ASCII case. A local team namespace must be spelled
+         * exactly as requested: the route guard admits only the caller's own lowercase team
+         * namespace, so another spelling is a namespace that does not exist, refused before
+         * anything is uploaded for it.
+         */
+        static boolean answersRequestedSchema(String requested, String stored)
+        {
+            if (isProtectedSchema(requested)) {
+                return requested.equals(stored);
+            }
+            return HoglakeMetadata.foldEquals(requested, stored);
         }
 
         static boolean isProtectedSchema(String schemaName)
@@ -1023,7 +1041,9 @@ final class HoglakeDedicatedReadPath
                 ImmutableList.of(),
                 false,
                 OptionalLong.empty(),
-                handle.remote());
+                handle.remote(),
+                handle.storedNamespace(),
+                handle.storedTableName());
     }
 
     private static HoglakeColumnHandle toColumnHandle(HoglakeDtos.Column column)
@@ -1247,7 +1267,7 @@ final class HoglakeDedicatedReadPath
             }
             boolean isRemote = remote.orElseThrow();
             return discover(() -> reader.clientFor(session, isRemote).findNamespace(schemaName))
-                    .filter(namespace -> schemaName.equals(namespace.name()) && namespace.isRemote() == isRemote)
+                    .filter(namespace -> Scope.answersRequestedSchema(schemaName, namespace.name()) && namespace.isRemote() == isRemote)
                     .isPresent();
         }
 
@@ -1297,7 +1317,9 @@ final class HoglakeDedicatedReadPath
                 }
                 if (!scope.localWrite()
                         || !scope.supportsLocal()
-                        || !scope.isAllowedLocalSchema(requested, reader.context())) {
+                        || !scope.isAllowedLocalSchema(requested, reader.context())
+                        // The server lists a local team namespace spelled otherwise, which does not exist for this caller
+                        || (Scope.isProtectedSchema(requested) && !schemaExists(session, requested))) {
                     return ImmutableList.of();
                 }
                 return discover(() -> reader.clientFor(session, false).listLocalTables(requested)).stream()
@@ -1368,8 +1390,18 @@ final class HoglakeDedicatedReadPath
             if (table.isRemote() != isRemote) {
                 throw scope.tableDenied(isRemote);
             }
-            if (!tableName.getSchemaName().equals(table.namespace())
-                    || !tableName.getTableName().equals(table.name())
+            if (Scope.isProtectedSchema(tableName.getSchemaName())
+                    && HoglakeMetadata.foldEquals(tableName.getSchemaName(), table.namespace())
+                    && !Scope.answersRequestedSchema(tableName.getSchemaName(), table.namespace())) {
+                // A local team namespace spelled otherwise does not exist for this caller; an
+                // answer for any other namespace falls through to the refusal below
+                return null;
+            }
+            // The handle is pinned and authorized under the requested names, so an answer for
+            // another table is refused. Hoglake answers with the stored spelling, which may
+            // differ from Trino's lowercased name in ASCII case only.
+            if (!HoglakeMetadata.foldEquals(tableName.getSchemaName(), table.namespace())
+                    || !HoglakeMetadata.foldEquals(tableName.getTableName(), table.name())
                     || !isCanonicalUuid(table.tableUuid())
                     || table.readSnapshotId() == null
                     || table.readSnapshotId() < 0
@@ -1396,7 +1428,9 @@ final class HoglakeDedicatedReadPath
                     ImmutableList.of(),
                     false,
                     OptionalLong.empty(),
-                    isRemote);
+                    isRemote,
+                    table.namespace(),
+                    table.name());
             HoglakeTableHandle existing = reader.pinnedTables().putIfAbsent(tableName, handle);
             return existing != null ? existing : handle;
         }
@@ -1754,7 +1788,7 @@ final class HoglakeDedicatedReadPath
             }
             HoglakeClient localClient = reader.clientFor(session, false);
             HoglakeDtos.Namespace namespace = discover(() -> localClient.findNamespace(schemaName))
-                    .filter(ns -> !ns.isRemote() && schemaName.equals(ns.name()) && ns.namespaceId() != null)
+                    .filter(ns -> !ns.isRemote() && Scope.answersRequestedSchema(schemaName, ns.name()) && ns.namespaceId() != null)
                     .orElseThrow(() -> new SchemaNotFoundException(schemaName));
             discover(() -> {
                 localClient.dropLocalNamespace(schemaName, namespace.namespaceId());
@@ -1779,6 +1813,10 @@ final class HoglakeDedicatedReadPath
                 throw new TrinoException(NOT_SUPPORTED, "Hoglake local table comments are not supported");
             }
             List<HoglakeDtos.ColumnDefinition> columns = toLocalColumnDefinitions(tableMetadata.getColumns());
+            if (Scope.isProtectedSchema(tableName.getSchemaName()) && !schemaExists(session, tableName.getSchemaName())) {
+                // The server would create the table in a local team namespace spelled otherwise
+                throw new SchemaNotFoundException(tableName.getSchemaName());
+            }
             try {
                 discover(() -> reader.clientFor(session, false).createLocalTable(tableName.getSchemaName(), tableName.getTableName(), columns));
             }
@@ -1880,7 +1918,7 @@ final class HoglakeDedicatedReadPath
                     throw new TrinoException(CONSTRAINT_VIOLATION, "Missing required column: " + column.name());
                 }
             }
-            String dataPath = tableWritePath(grant, handle.schemaName(), handle.tableName());
+            String dataPath = tableWritePath(grant, handle.storedNamespace(), handle.storedTableName());
             reader.context().requirePrimaryWriteLocation(dataPath + "/probe.parquet", reader.context().storage().region());
             return new HoglakeWriteHandle(
                     handle.schemaName(),
@@ -1894,7 +1932,9 @@ final class HoglakeDedicatedReadPath
                     Optional.empty(),
                     List.of(),
                     List.of(),
-                    false);
+                    false,
+                    handle.storedNamespace(),
+                    handle.storedTableName());
         }
 
         @Override
@@ -1993,7 +2033,7 @@ final class HoglakeDedicatedReadPath
                 HoglakeVariantShredding.checkWritable(handle.columns());
             }
             handle.columns().forEach(column -> HoglakeTypes.toHoglakeType(column.type()));
-            String dataPath = tableWritePath(grant, handle.schemaName(), handle.tableName());
+            String dataPath = tableWritePath(grant, handle.storedNamespace(), handle.storedTableName());
             reader.context().requirePrimaryWriteLocation(dataPath + "/probe.parquet", reader.context().storage().region());
             return new HoglakeDeleteHandle(
                     handle,
@@ -2049,8 +2089,8 @@ final class HoglakeDedicatedReadPath
                             .toList();
                     if (!addFiles.isEmpty() || !addDvs.isEmpty()) {
                         localClient.commitLocalTable(
-                                handle.schemaName(),
-                                handle.tableName(),
+                                handle.storedNamespace(),
+                                handle.storedTableName(),
                                 new HoglakeDtos.LocalCommitRequest(
                                         handle.tableUuid(),
                                         handle.snapshotId(),
@@ -2078,8 +2118,8 @@ final class HoglakeDedicatedReadPath
             }
             discover(() -> {
                 reader.clientFor(session, false).commitLocalTable(
-                        handle.namespace(),
-                        handle.table(),
+                        handle.storedNamespace(),
+                        handle.storedTableName(),
                         new HoglakeDtos.LocalCommitRequest(
                                 handle.tableUuid(),
                                 handle.snapshot(),

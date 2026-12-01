@@ -13,6 +13,9 @@
  */
 package io.trino.plugin.hoglake;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
@@ -43,6 +46,7 @@ import org.apache.parquet.schema.MessageType;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
@@ -72,6 +76,7 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 import static org.apache.parquet.schema.Types.optional;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestHoglakePredicatePushdown
 {
@@ -129,6 +134,45 @@ class TestHoglakePredicatePushdown
                 HoglakeDeleteHandle merge = new HoglakeDeleteHandle(handle, "memory:///warehouse/", "synthetic", insertFailure);
                 assertThat(mergeCodec.fromJson(mergeCodec.toJson(merge))).isEqualTo(merge);
             }
+        }
+
+        // The names Hoglake stores survive the trip to a worker
+        HoglakeTableHandle stored = TABLE.withStoredNames("Test", "Events");
+        assertThat(codec.fromJson(codec.toJson(stored))).isEqualTo(stored);
+        JsonCodec<HoglakeWriteHandle> writeCodec = codecFactory.jsonCodec(HoglakeWriteHandle.class);
+        HoglakeWriteHandle write = new HoglakeWriteHandle("test", "events", "test-table", 7, "memory:///warehouse/data/Test/Events/", TABLE.columns(), TABLE.columns(), Optional.empty(), Optional.empty(), List.of(), List.of(), false, "Test", "Events");
+        assertThat(writeCodec.fromJson(writeCodec.toJson(write))).isEqualTo(write);
+
+        // A coordinator one build older sends no stored names, and wrote with Trino's
+        HoglakeTableHandle older = codec.fromJson(withoutStoredNames(codec.toJson(stored)));
+        assertThat(List.of(older.storedNamespace(), older.storedTableName())).containsExactly("test", "events");
+        assertThat(older).isEqualTo(TABLE);
+        HoglakeWriteHandle olderWrite = writeCodec.fromJson(withoutStoredNames(writeCodec.toJson(write)));
+        assertThat(List.of(olderWrite.storedNamespace(), olderWrite.storedTableName())).containsExactly("test", "events");
+
+        // Authorization uses Trino's names and writes the stored ones, so stored names for another
+        // table are refused, whether the handle is built here or read from a coordinator
+        assertThatThrownBy(() -> TABLE.withStoredNames("Other", "Events")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TABLE.withStoredNames("Test", "Events_v2")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new HoglakeWriteHandle("test", "events", "test-table", 7, "memory:///warehouse/data/Other/Events/", TABLE.columns(), TABLE.columns(), Optional.empty(), Optional.empty(), List.of(), List.of(), false, "Other", "Events"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> codec.fromJson(codec.toJson(stored).replace("\"Events\"", "\"Other\"")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> writeCodec.fromJson(writeCodec.toJson(write).replace("\"Test\"", "\"Other\"")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static String withoutStoredNames(String json)
+    {
+        try {
+            ObjectMapper mapper = new ObjectMapper();
+            ObjectNode node = (ObjectNode) mapper.readTree(json);
+            assertThat(node.has("storedNamespace") && node.has("storedTableName")).isTrue();
+            node.remove(List.of("storedNamespace", "storedTableName"));
+            return mapper.writeValueAsString(node);
+        }
+        catch (JsonProcessingException e) {
+            throw new UncheckedIOException(e);
         }
     }
 

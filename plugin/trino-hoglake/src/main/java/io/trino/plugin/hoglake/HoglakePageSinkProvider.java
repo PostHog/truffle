@@ -69,7 +69,7 @@ public class HoglakePageSinkProvider
     {
         HoglakeDeleteHandle merge = (HoglakeDeleteHandle) handle;
         HoglakeTableHandle table = merge.table();
-        HoglakeWriteHandle write = new HoglakeWriteHandle(table.schemaName(), table.tableName(), table.tableUuid(), table.snapshotId(), merge.dataPath(), table.columns(), table.columns(), Optional.empty(), Optional.of(merge.operationId()), merge.partitionFields(), merge.sortFields(), merge.claimUploads());
+        HoglakeWriteHandle write = new HoglakeWriteHandle(table.schemaName(), table.tableName(), table.tableUuid(), table.snapshotId(), merge.dataPath(), table.columns(), table.columns(), Optional.empty(), Optional.of(merge.operationId()), merge.partitionFields(), merge.sortFields(), merge.claimUploads(), table.storedNamespace(), table.storedTableName());
         return new HoglakeMergeSink(new HoglakePageSink(fileSystemFactory.create(session), write, trinoVersion, pageSorter, client(session)), memoryContext, merge.insertFailure());
     }
 

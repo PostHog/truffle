@@ -56,6 +56,7 @@ import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.BasicPrincipal;
+import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.security.Identity;
 import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.transaction.IsolationLevel;
@@ -273,6 +274,55 @@ final class TestHoglakeLocalWrites
                             .hasMessageMatching(".*(read-only|cannot be created or dropped).*");
                 }
                 assertThat(server.writeRequests.get()).isEqualTo(writesBeforeReserved);
+
+                // A table stored in mixed case, which Hoglake resolves ignoring ASCII case: Trino
+                // addresses it in lowercase, and writes use the stored spelling for paths and commits
+                server.seedLocalTable("Reports", "Items", UUID.randomUUID().toString());
+                int requestsBeforeMixedCase = server.requestedPaths.size();
+                runner.execute(writer, "INSERT INTO hoglake.reports.items VALUES (1, 'alpha'), (2, 'beta')");
+                runner.execute(writer, "DELETE FROM hoglake.reports.items WHERE id = 1");
+                assertThat(runner.execute(reader, "SELECT name FROM hoglake.reports.items").getOnlyColumnAsSet()).containsExactly("beta");
+                TableState mixedCase = server.tables.get("Reports").get("Items");
+                assertThat(mixedCase.files).extracting(file -> file.path).singleElement().asString().contains("/Reports/Items/");
+                assertThat(mixedCase.files.getFirst().dv.get("path")).asString().contains("/Reports/Items/");
+                assertThat(server.requestedPaths.subList(requestsBeforeMixedCase, server.requestedPaths.size()).stream().filter(request -> request.endsWith("/commit")))
+                        .hasSize(2)
+                        .allMatch(request -> request.startsWith("POST ") && request.endsWith("/namespaces/Reports/tables/Items/commit"));
+
+                // DROP TABLE and DROP SCHEMA reach the table and namespace stored in mixed case
+                runner.execute(writer, "DROP TABLE hoglake.reports.items");
+                assertThat(server.tables.get("Reports")).isEmpty();
+                runner.execute(writer, "DROP SCHEMA hoglake.reports");
+                assertThat(server.namespaces).doesNotContainKey("Reports");
+
+                // The caller's own team namespace stored in another case. The route guard admits only
+                // the lowercase name, so every statement answers that it does not exist, and nothing
+                // is uploaded or sent for it.
+                Long ownTeamNamespace = server.namespaces.remove("local_team_4");
+                Map<String, TableState> ownTeamTables = server.tables.remove("local_team_4");
+                server.seedLocalTable("Local_Team_4", "items", UUID.randomUUID().toString());
+                int writesBeforeOtherSpelling = server.writeRequests.get();
+                assertThat(runner.execute(writer, "SHOW SCHEMAS FROM hoglake").getOnlyColumnAsSet()).doesNotContain("local_team_4");
+                assertThat(runner.execute(writer, "SELECT table_name FROM hoglake.information_schema.tables WHERE table_schema = 'local_team_4'").getRowCount()).isZero();
+                for (String sql : List.of(
+                        "SHOW TABLES FROM hoglake.local_team_4",
+                        "SELECT * FROM hoglake.local_team_4.items",
+                        "INSERT INTO hoglake.local_team_4.items VALUES (1, 'alpha')",
+                        "DELETE FROM hoglake.local_team_4.items WHERE id = 1",
+                        "DROP TABLE hoglake.local_team_4.items",
+                        "CREATE TABLE hoglake.local_team_4.created (id BIGINT)")) {
+                    assertThatThrownBy(() -> runner.execute(writer, sql))
+                            .as(sql)
+                            .hasMessageMatching(".*(Schema 'local_team_4' does not exist|Table 'hoglake.local_team_4.items' does not exist|Schema local_team_4 not found).*");
+                }
+                assertThat(server.writeRequests.get()).isEqualTo(writesBeforeOtherSpelling);
+                assertThat(server.tables.get("Local_Team_4").keySet()).containsExactly("items");
+                assertThat(server.tables.get("Local_Team_4").get("items").files).isEmpty();
+                assertThat(storedObjects(memoryFs)).noneMatch(object -> object.contains("/Local_Team_4/"));
+                server.namespaces.remove("Local_Team_4");
+                server.tables.remove("Local_Team_4");
+                server.namespaces.put("local_team_4", ownTeamNamespace);
+                server.tables.put("local_team_4", ownTeamTables);
 
                 // Clean DROP TABLE + DROP SCHEMA
                 runner.execute(writer, "DROP TABLE hoglake.scratch.items");
@@ -589,6 +639,17 @@ final class TestHoglakeLocalWrites
                 .build();
     }
 
+    private static List<String> storedObjects(MemoryFileSystemFactory storage)
+            throws IOException
+    {
+        List<String> paths = new ArrayList<>();
+        FileIterator files = storage.create(ConnectorIdentity.ofUser("test")).listFiles(Location.of("memory:///"));
+        while (files.hasNext()) {
+            paths.add(files.next().location().toString());
+        }
+        return paths;
+    }
+
     private static StandaloneQueryRunner createRunner(HoglakeDedicatedReadPath path)
     {
         Session base = testSessionBuilder().setCatalog("hoglake").setSchema("local_team_4").build();
@@ -771,8 +832,8 @@ final class TestHoglakeLocalWrites
             namespaces.computeIfAbsent(namespace, _ -> nextId.incrementAndGet());
             Map<String, TableState> nsTables = tables.computeIfAbsent(namespace, _ -> new ConcurrentHashMap<>());
             List<Map<String, Object>> cols = List.of(
-                    Map.of("field_id", 1, "name", "id", "type", "int64", "nullable", true),
-                    Map.of("field_id", 2, "name", "name", "type", "varchar", "nullable", true));
+                    Map.of("field_id", 1, "name", "id", "type", "long", "nullable", true),
+                    Map.of("field_id", 2, "name", "name", "type", "string", "nullable", true));
             nsTables.put(tableName, new TableState(namespace, tableName, tableUuid, snapshot.incrementAndGet(), cols));
         }
 
@@ -851,7 +912,7 @@ final class TestHoglakeLocalWrites
             String[] parts = suffix.split("/");
             // ["", "namespaces", ns]
             if (parts.length == 3 && parts[1].equals("namespaces")) {
-                String ns = parts[2];
+                String ns = resolve(namespaces.keySet(), parts[2]);
                 Long nsId = namespaces.get(ns);
                 if (nsId == null) {
                     reply(exchange, 404, true, Map.of("error", "not_found"));
@@ -879,7 +940,7 @@ final class TestHoglakeLocalWrites
 
             // ["", "namespaces", ns, "tables"]
             if (parts.length == 4 && parts[1].equals("namespaces") && parts[3].equals("tables")) {
-                String ns = parts[2];
+                String ns = resolve(tables.keySet(), parts[2]);
                 Map<String, TableState> nsTables = tables.get(ns);
                 if (nsTables == null) {
                     reply(exchange, 404, true, Map.of("error", "not_found"));
@@ -918,9 +979,9 @@ final class TestHoglakeLocalWrites
 
             // ["", "namespaces", ns, "tables", table]
             if (parts.length == 5 && parts[1].equals("namespaces") && parts[3].equals("tables")) {
-                String ns = parts[2];
-                String tbl = parts[4];
+                String ns = resolve(tables.keySet(), parts[2]);
                 Map<String, TableState> nsTables = tables.get(ns);
+                String tbl = nsTables == null ? parts[4] : resolve(nsTables.keySet(), parts[4]);
                 TableState state = nsTables == null ? null : nsTables.get(tbl);
                 if (state == null) {
                     reply(exchange, 404, true, Map.of("error", "not_found"));
@@ -947,10 +1008,10 @@ final class TestHoglakeLocalWrites
 
             // ["", "namespaces", ns, "tables", table, "scan"|"commit"]
             if (parts.length == 6 && parts[1].equals("namespaces") && parts[3].equals("tables")) {
-                String ns = parts[2];
-                String tbl = parts[4];
-                String op = parts[5];
+                String ns = resolve(tables.keySet(), parts[2]);
                 Map<String, TableState> nsTables = tables.get(ns);
+                String tbl = nsTables == null ? parts[4] : resolve(nsTables.keySet(), parts[4]);
+                String op = parts[5];
                 TableState state = nsTables == null ? null : nsTables.get(tbl);
                 if (state == null) {
                     reply(exchange, 404, true, Map.of("error", "not_found"));
@@ -1033,6 +1094,19 @@ final class TestHoglakeLocalWrites
             }
 
             reply(exchange, 404, true, Map.of("error", "not_found"));
+        }
+
+        /**
+         * The stored name a request means, as Hoglake resolves it: the exact name if there is
+         * one, otherwise the one name equal after folding ASCII case. The names here are ASCII.
+         */
+        private static String resolve(Set<String> stored, String requested)
+        {
+            if (stored.contains(requested)) {
+                return requested;
+            }
+            List<String> folded = stored.stream().filter(name -> name.equalsIgnoreCase(requested)).toList();
+            return folded.size() == 1 ? folded.getFirst() : requested;
         }
 
         private static void reply(HttpExchange exchange, int status, boolean localMarker, Object payload)

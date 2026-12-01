@@ -24,8 +24,15 @@ import io.trino.spi.connector.ConnectorOutputTableHandle;
 import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
+import static java.util.Objects.requireNonNullElse;
 
+/**
+ * {@code namespace} and {@code table} are Trino's lowercased names, which access checks use.
+ * {@code storedNamespace} and {@code storedTableName} spell the table as Hoglake stores it,
+ * and the commit names the table with them.
+ */
 public record HoglakeWriteHandle(
         @JsonProperty("namespace") String namespace,
         @JsonProperty("table") String table,
@@ -38,7 +45,9 @@ public record HoglakeWriteHandle(
         @JsonProperty("insertOperation") Optional<String> insertOperation,
         @JsonProperty("partitionFields") List<PartitionField> partitionFields,
         @JsonProperty("sortFields") List<SortField> sortFields,
-        @JsonProperty("claimUploads") boolean claimUploads)
+        @JsonProperty("claimUploads") boolean claimUploads,
+        @JsonProperty("storedNamespace") String storedNamespace,
+        @JsonProperty("storedTableName") String storedTableName)
         implements ConnectorInsertTableHandle, ConnectorOutputTableHandle
 {
     public HoglakeWriteHandle(String namespace, String table, String tableUuid, long snapshot, String dataPath, List<HoglakeColumnHandle> columns, List<HoglakeColumnHandle> inputColumns, Optional<String> creationOperation)
@@ -61,11 +70,21 @@ public record HoglakeWriteHandle(
         this(namespace, table, tableUuid, snapshot, dataPath, columns, inputColumns, creationOperation, insertOperation, partitionFields, sortFields, false);
     }
 
+    public HoglakeWriteHandle(String namespace, String table, String tableUuid, long snapshot, String dataPath, List<HoglakeColumnHandle> columns, List<HoglakeColumnHandle> inputColumns, Optional<String> creationOperation, Optional<String> insertOperation, List<PartitionField> partitionFields, List<SortField> sortFields, boolean claimUploads)
+    {
+        this(namespace, table, tableUuid, snapshot, dataPath, columns, inputColumns, creationOperation, insertOperation, partitionFields, sortFields, claimUploads, namespace, table);
+    }
+
     @JsonCreator
     public HoglakeWriteHandle
     {
         requireNonNull(namespace, "namespace is null");
         requireNonNull(table, "table is null");
+        // A handle from a coordinator one build older carries no stored names; it wrote with Trino's
+        storedNamespace = requireNonNullElse(storedNamespace, namespace);
+        storedTableName = requireNonNullElse(storedTableName, table);
+        // Authorization uses the Trino names and writes use the stored ones, so they must name one table
+        checkArgument(HoglakeMetadata.foldEquals(namespace, storedNamespace) && HoglakeMetadata.foldEquals(table, storedTableName), "Stored names do not match the table's names");
         requireNonNull(tableUuid, "tableUuid is null");
         requireNonNull(dataPath, "dataPath is null");
         requireNonNull(insertOperation, "insertOperation is null");

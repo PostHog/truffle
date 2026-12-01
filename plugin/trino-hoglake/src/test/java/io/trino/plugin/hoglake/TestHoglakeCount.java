@@ -189,12 +189,13 @@ final class TestHoglakeCount
                         """;
             }
             else {
+                // The table the request names, as Hoglake answers it
                 body =
                         """
-                        {"name":"counts", "namespace":"test", "table_uuid":"synthetic-table",
+                        {"name":"%s", "namespace":"test", "table_uuid":"synthetic-table",
                          "columns":[{"field_id":1, "ordinal":0, "name":"value", "type":"long", "nullable":true}],
                          "record_count":0, "file_count":0, "file_size_bytes":0}
-                        """;
+                        """.formatted(path.substring(path.lastIndexOf('/') + 1));
             }
             byte[] bytes = body.getBytes(UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");

@@ -123,6 +123,52 @@ class TestHoglakeSharedHttpClient
     }
 
     @Test
+    void testNamespaceListingIgnoresAsciiCase()
+            throws Exception
+    {
+        assertNamespaceExistsIgnoresAsciiCase(false);
+    }
+
+    @Test
+    void testNamespacePointLookupIgnoresAsciiCase()
+            throws Exception
+    {
+        assertNamespaceExistsIgnoresAsciiCase(true);
+    }
+
+    /**
+     * Hoglake resolves a namespace ignoring ASCII case and answers with the stored spelling,
+     * whether the client asks for it by name or lists the namespaces.
+     */
+    private void assertNamespaceExistsIgnoresAsciiCase(boolean pointLookup)
+            throws Exception
+    {
+        try (Fixture fixture = new Fixture(directory, new Duration(10, SECONDS), Clock.systemUTC(), System::nanoTime, pointLookup)) {
+            ConnectorSession session = fixture.session();
+            fixture.handler = exchange -> {
+                switch (exchange.getRequestURI().getRawPath()) {
+                    case "/v1/catalogs/catalog-a/namespaces" -> respond(exchange, 200, "[{\"name\":\"Analytics\",\"namespace_id\":3},{\"name\":\"\\u212Aelvin\",\"namespace_id\":4}]");
+                    case "/v1/catalogs/catalog-a/namespaces/analytics" -> respond(exchange, 200, "{\"name\":\"Analytics\",\"namespace_id\":3}");
+                    case "/v1/catalogs/catalog-a/namespaces/kelvin" -> respond(exchange, 200, "{\"name\":\"\\u212Aelvin\",\"namespace_id\":4}");
+                    case "/v1/catalogs/catalog-a/namespaces/other" -> respond(exchange, 200, "{\"name\":\"Analytics\",\"namespace_id\":3}");
+                    default -> respond(exchange, 404, "{}");
+                }
+            };
+            assertThat(fixture.client.namespaceExists(session, "analytics")).isTrue();
+            assertThat(fixture.client.namespaceExists(session, "missing")).isFalse();
+            if (pointLookup) {
+                // An answer naming another namespace, or one equal only under a fold wider than ASCII
+                assertFailure(() -> fixture.client.namespaceExists(session, "other"), HOGLAKE_INVALID_RESPONSE, BODY_MARKER);
+                assertFailure(() -> fixture.client.namespaceExists(session, "kelvin"), HOGLAKE_INVALID_RESPONSE, BODY_MARKER);
+            }
+            else {
+                // The Kelvin sign is not an ASCII capital, so its name is not "kelvin" folded
+                assertThat(fixture.client.namespaceExists(session, "kelvin")).isFalse();
+            }
+        }
+    }
+
+    @Test
     void testEncodedSegmentsDoNotChangeTheRoute()
             throws Exception
     {
@@ -654,6 +700,12 @@ class TestHoglakeSharedHttpClient
         private Fixture(Path directory, Duration timeout, Clock clock, LongSupplier ticker)
                 throws Exception
         {
+            this(directory, timeout, clock, ticker, false);
+        }
+
+        private Fixture(Path directory, Duration timeout, Clock clock, LongSupplier ticker, boolean namespacePointLookup)
+                throws Exception
+        {
             KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
             generator.initialize(new ECGenParameterSpec("secp256r1"));
             keyPair = generator.generateKeyPair();
@@ -664,7 +716,8 @@ class TestHoglakeSharedHttpClient
             endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
             config = config(jwks, endpoint)
                     .setIssuer(endpoint + "/issuer")
-                    .setRequestTimeout(timeout);
+                    .setRequestTimeout(timeout)
+                    .setNamespacePointLookupEnabled(namespacePointLookup);
             client = new HoglakeSharedHttpClient(config, new HoglakeSharedSessionVerifier(config, clock, System::nanoTime), ticker);
             server.createContext("/", exchange -> {
                 requests.incrementAndGet();
