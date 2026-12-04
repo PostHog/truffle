@@ -333,6 +333,55 @@ public class TestHttpRemoteTask
 
     @Test
     @Timeout(30)
+    public void testCallerTokenNotDispatchedToWorkers()
+            throws Exception
+    {
+        String accessToken = "synthetic.HeAdEr_Access.Access-Signature_01";
+        String sessionJwt = "synthetic.HeAdEr_Session.Session-Signature_01";
+        Identity identity = Identity.forUser("caller")
+                .withExtraCredentials(ImmutableMap.of(
+                        "internal$caller_token", accessToken,
+                        "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt",
+                        "internal$hoglake_session_jwt", sessionJwt,
+                        "ordinary", "client-value"))
+                .build();
+        Session session = testSessionBuilder()
+                .setIdentity(identity)
+                .setOriginalIdentity(identity)
+                .build();
+        // Workers still receive every other credential, the caller's Hoglake JWT included
+        Map<String, String> expectedCredentials = ImmutableMap.of(
+                "internal$hoglake_session_jwt", sessionJwt,
+                "ordinary", "client-value");
+
+        TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session);
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            try {
+                remoteTask.start();
+                remoteTask.addSplits(ImmutableMultimap.of(TABLE_SCAN_NODE_ID, new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit())));
+                poll(() -> testingTaskResource.getTaskUpdateRequests().stream().anyMatch(request -> !request.splitAssignments().isEmpty()));
+                assertThat(testingTaskResource.getTaskUpdateRequests()).isNotEmpty();
+                for (TaskUpdateRequest request : testingTaskResource.getTaskUpdateRequests()) {
+                    assertThat(request.extraCredentials()).isEqualTo(expectedCredentials);
+                }
+                // The coordinator's own session keeps it
+                assertThat(session.getIdentity().getExtraCredentials()).containsEntry("internal$caller_token", accessToken);
+            }
+            finally {
+                remoteTask.cancel();
+                poll(() -> remoteTask.getTaskStatus().state().isDone());
+            }
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
     public void testTaskStuckTerminatingIsFailedAfterTerminationTimeout()
             throws Exception
     {

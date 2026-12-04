@@ -13,6 +13,7 @@
  */
 package io.trino.server.security.oauth2;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.server.security.AbstractBearerAuthenticator;
@@ -25,12 +26,16 @@ import io.trino.spi.security.Identity;
 import jakarta.ws.rs.container.ContainerRequestContext;
 
 import java.net.URI;
-import java.sql.Date;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.Date;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static io.trino.server.security.ProtectedCredentials.ACCESS_TOKEN_TYPE;
+import static io.trino.server.security.ProtectedCredentials.callerToken;
 import static io.trino.server.security.UserMapping.createUserMapping;
 import static io.trino.server.security.oauth2.OAuth2TokenExchangeResource.getInitiateUri;
 import static io.trino.server.security.oauth2.OAuth2TokenExchangeResource.getTokenUri;
@@ -41,6 +46,8 @@ public class OAuth2Authenticator
         extends AbstractBearerAuthenticator
 {
     private static final Logger log = Logger.get(OAuth2Authenticator.class);
+    private static final String EXPIRATION_CLAIM = "exp";
+
     private final OAuth2Client client;
     private final String principalField;
     private final String scopes;
@@ -48,9 +55,18 @@ public class OAuth2Authenticator
     private final TokenPairSerializer tokenPairSerializer;
     private final TokenRefresher tokenRefresher;
     private final OAuth2ServerConfigProvider serverConfigProvider;
+    private final boolean forwardAccessToken;
+    private final Duration minRemainingLifetime;
+    private final Clock clock;
 
     @Inject
     public OAuth2Authenticator(OAuth2Client client, OAuth2Config config, TokenRefresher tokenRefresher, TokenPairSerializer tokenPairSerializer, OAuth2ServerConfigProvider serverConfigProvider)
+    {
+        this(client, config, tokenRefresher, tokenPairSerializer, serverConfigProvider, Clock.systemUTC());
+    }
+
+    @VisibleForTesting
+    OAuth2Authenticator(OAuth2Client client, OAuth2Config config, TokenRefresher tokenRefresher, TokenPairSerializer tokenPairSerializer, OAuth2ServerConfigProvider serverConfigProvider, Clock clock)
     {
         this.client = requireNonNull(client, "service is null");
         this.principalField = config.getPrincipalField();
@@ -59,6 +75,9 @@ public class OAuth2Authenticator
         this.tokenPairSerializer = requireNonNull(tokenPairSerializer, "tokenPairSerializer is null");
         this.serverConfigProvider = requireNonNull(serverConfigProvider, "serverConfigProvider is null");
         userMapping = createUserMapping(config.getUserMappingPattern(), config.getUserMappingFile());
+        this.forwardAccessToken = config.isForwardAccessToken();
+        this.minRemainingLifetime = Duration.ofMillis(config.getMinRemainingLifetime().toMillis());
+        this.clock = requireNonNull(clock, "clock is null");
     }
 
     @Override
@@ -71,11 +90,18 @@ public class OAuth2Authenticator
         }
 
         TokenPair tokenPair = deserializeToken.get();
-        if (tokenPair.expiration().before(Date.from(Instant.now()))) {
+        Instant now = clock.instant();
+        if (tokenPair.expiration().before(Date.from(now))) {
             return Optional.empty();
         }
         Optional<Map<String, Object>> claims = client.getAccessTokenClaims(tokenPair.accessToken());
         if (claims.isEmpty()) {
+            return Optional.empty();
+        }
+        // Refused like an expired token, so a client with a refresh token gets a new
+        // access token before it starts a query that may outlive this one.
+        if (expiresWithin(tokenPair, claims.get(), now, minRemainingLifetime)) {
+            log.debug("Refusing an access token that expires within %s", minRemainingLifetime);
             return Optional.empty();
         }
         Optional<String> principal = Optional.ofNullable((String) claims.get().get(principalField));
@@ -84,7 +110,41 @@ public class OAuth2Authenticator
         }
         Identity.Builder builder = Identity.forUser(userMapping.mapUser(principal.get()));
         builder.withPrincipal(new BasicPrincipal(principal.get()));
+        if (forwardAccessToken) {
+            builder.withAdditionalExtraCredentials(callerToken(tokenPair.accessToken(), ACCESS_TOKEN_TYPE));
+        }
         return Optional.of(builder.build());
+    }
+
+    /**
+     * Whether the access token expires before {@code now + minRemainingLifetime}. The
+     * expiry is the earlier of the one stored with the token pair (from {@code expires_in}
+     * when refresh tokens are enabled) and the token's {@code exp} claim. A token with
+     * neither is not refused here.
+     */
+    @VisibleForTesting
+    static boolean expiresWithin(TokenPair tokenPair, Map<String, Object> claims, Instant now, Duration minRemainingLifetime)
+    {
+        if (minRemainingLifetime.isZero()) {
+            return false;
+        }
+        // A pair holding only an access token has no stored expiry (the maximum date)
+        Instant expiration = tokenPair.expiration().toInstant();
+        Optional<Instant> claimExpiration = expirationClaim(claims.get(EXPIRATION_CLAIM));
+        if (claimExpiration.isPresent() && claimExpiration.get().isBefore(expiration)) {
+            expiration = claimExpiration.get();
+        }
+        return expiration.isBefore(now.plus(minRemainingLifetime));
+    }
+
+    private static Optional<Instant> expirationClaim(Object value)
+    {
+        return switch (value) {
+            case Date date -> Optional.of(date.toInstant());
+            case Instant instant -> Optional.of(instant);
+            case Number seconds -> Optional.of(Instant.ofEpochSecond(seconds.longValue()));
+            case null, default -> Optional.empty();
+        };
     }
 
     private Optional<TokenPair> deserializeToken(String token)

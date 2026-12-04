@@ -207,7 +207,36 @@ The following configuration properties are available:
   - The URL of the endpoint on the authentication server to which the user's
     browser is redirected to so that End-User is logged out from the
     authentication server when logging out from Trino.
+* - `http-server.authentication.oauth2.forward-access-token`
+  - Attach the caller's access token to the session, so a connector can act
+    as the caller. See [](trino-oauth2-forward-access-token). Defaults to
+    `false`.
+* - `http-server.authentication.oauth2.min-remaining-lifetime`
+  - Refuse an access token that expires in less than this duration, as if it
+    had expired. Defaults to `0s`, which disables the check.
 :::
+
+(trino-oauth2-forward-access-token)=
+### Forwarding the access token
+
+With `http-server.authentication.oauth2.forward-access-token=true`, the
+coordinator attaches the access token of each request it authenticates to the
+session as the extra credential `internal$caller_token`, with the type
+`urn:ietf:params:oauth:token-type:access_token` as
+`internal$caller_token_type`. With refresh tokens, this is the access token
+issued by the IdP, not the token Trino issued to the client. The protections
+are those described in [](security-forward-caller-token): clients cannot set
+the credential, it is removed on impersonation, and workers never receive it.
+Web UI sessions do not forward the token.
+
+`http-server.authentication.oauth2.min-remaining-lifetime` compares the earlier
+of the access token's `exp` claim and the expiry the IdP returned with it
+against the current time. A refused token is answered like an expired one: a
+client holding a refresh token is sent to refresh it, and other clients to
+authenticate again. Set the duration below the lifetime of the access tokens
+the IdP issues, or every new token is refused. A token without either expiry,
+such as one validated only through the userinfo endpoint without refresh
+tokens, is not refused.
 
 (trino-oauth2-refresh-tokens)=
 ### Refresh tokens

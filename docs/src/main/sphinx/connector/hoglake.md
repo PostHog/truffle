@@ -79,7 +79,7 @@ They retain the generic metadata behavior.
 The `usr` claim must equal `Principal.getName()`.
 Approved user mapping can change the effective user.
 The mapping must preserve the qualified database prefix.
-Both core connector projections remove only `internal$hoglake_session_jwt` when the original user differs from the effective user.
+Both core connector projections remove only `internal$hoglake_session_jwt`, `internal$caller_token`, and `internal$caller_token_type` when the original user differs from the effective user.
 They preserve other credentials.
 
 ### Supported metadata routes
@@ -280,9 +280,10 @@ the catalog's files.
 | `hoglake.auth.token-uri` | OAuth 2.0 token endpoint that mints Hoglake access tokens with the client-credentials grant. Unset means no token is sent. See [](hoglake-authentication). | None |
 | `hoglake.auth.client-id` | Client id for the token endpoint; required with `hoglake.auth.token-uri`. | None |
 | `hoglake.auth.client-secret` | Client secret for the token endpoint; required with `hoglake.auth.token-uri`. Use Trino's [secrets support](/security/secrets). | None |
-| `hoglake.auth.audience` | Audience requested from the token endpoint. | `hoglake` |
+| `hoglake.auth.audience` | Audience requested from the token endpoint or the token exchange endpoint. | `hoglake` |
 | `hoglake.auth.token` | A bearer token to send as-is, for a Hoglake server with no token endpoint (one that signs its own tokens). Mutually exclusive with `hoglake.auth.token-uri` and `hoglake.auth.token-file`. Use Trino's [secrets support](/security/secrets). | None |
 | `hoglake.auth.token-file` | Path of a file holding one bearer token, re-read whenever the file changes, so the token is rotated by rewriting the file. Mutually exclusive with `hoglake.auth.token-uri` and `hoglake.auth.token`. | None |
+| `hoglake.auth.caller-exchange-uri` | OAuth 2.0 token exchange endpoint (RFC 8693) that trades the query user's forwarded token for a Hoglake token. Mutually exclusive with the other authentication properties. See [](hoglake-caller-exchange). | None |
 | `hoglake.client.request-timeout` | Positive request timeout, with `ms`, `s`, `m`, `h`, or `d` suffix. | `2m` |
 | `hoglake.max-split-size` | Largest byte range of one Parquet file assigned to a single split; at least `1MB`. See [](hoglake-split-planning). Use the `max_split_size` catalog session property to change it for a session. | `256MB` |
 | `hoglake.parquet-footer-cache.max-size` | Serialized size of the parsed Parquet footers each worker keeps for the catalog; `0B` disables the cache. See [](hoglake-split-planning). | `64MB` |
@@ -326,8 +327,8 @@ rotation is a rewrite of the file, not a catalog restart. A `401` drops the cach
 file content and the one retry re-reads it, so a rotation that kept the
 modification time is picked up too. A fixed token is never refreshed: when it
 expires, the catalog fails until the token is replaced. The three ways of getting a
-token are mutually exclusive, and with none of them configured no `Authorization`
-header is sent, which is what a server with `HOGLAKE_AUTH_MODE=off` expects.
+token, and the caller exchange below, are mutually exclusive, and with none of them
+configured no `Authorization` header is sent, which is what a server with `HOGLAKE_AUTH_MODE=off` expects.
 
 ```text
 connector.name=hoglake
@@ -338,6 +339,64 @@ hoglake.auth.token-file=/etc/trino/hoglake.token
 
 with the file written from the server's own key, for example
 `hoglake-server token mint --catalog lake --scope write --ttl 720h > /etc/trino/hoglake.token`.
+
+(hoglake-caller-exchange)=
+#### Acting as the query's user
+
+With `hoglake.auth.caller-exchange-uri` set, the catalog has no credential of
+its own. Each query presents a Hoglake token issued for the Trino user who runs
+it, so the issuer decides what that user may read.
+
+The coordinator must forward the token the user authenticated with:
+`http-server.authentication.oauth2.forward-access-token=true` for
+{doc}`OAuth 2.0 </security/oauth2>`, `http-server.authentication.jwt.forward-token=true`
+for {doc}`JWT </security/jwt>`, or both. The token travels in the session's
+`internal$caller_token` extra credential, with its type in
+`internal$caller_token_type`; see [](security-forward-caller-token).
+
+For each query, the connector posts an RFC 8693 token exchange to the
+endpoint, without client authentication:
+
+| Field | Value |
+| --- | --- |
+| `grant_type` | `urn:ietf:params:oauth:grant-type:token-exchange` |
+| `subject_token` | The forwarded token. |
+| `subject_token_type` | `urn:ietf:params:oauth:token-type:access_token` for OAuth 2.0, `urn:ietf:params:oauth:token-type:jwt` for JWT. |
+| `audience` | `hoglake.auth.audience` |
+
+The answer must hold `access_token` and a positive `expires_in`. The connector
+keeps each exchanged token in memory, keyed by a SHA-256 hash of the forwarded
+token, for up to 1,000 tokens, and reuses it for later queries of the same
+token until 60 seconds before it expires, or a fifth of its lifetime before
+that for a token shorter than five minutes: a 60-second token is reused for 48
+seconds. A `401` from Hoglake drops the token, and the request is sent once
+more with a newly exchanged one.
+
+The connector fails closed. A query whose session carries no forwarded token,
+because the user authenticated another way, the coordinator does not forward
+tokens, or the session user is not the authenticated user, fails with
+`HOGLAKE_CALLER_TOKEN_MISSING` before any request is sent. A request outside
+every query, such as the commit of an explicit transaction, fails the same way.
+A `400`, `401`, or `403` from the exchange endpoint fails the query with
+`HOGLAKE_CALLER_TOKEN_REFUSED`, which reports the `error` code of the answer
+and nothing else of it. Other failures of the endpoint are
+`HOGLAKE_CATALOG_UNAVAILABLE`. No error or log message contains a token.
+
+Every request of a query, including those that read a view's tables, uses the
+token of the query's user. Only the coordinator holds the forwarded token, so
+requests made on workers fail closed: these are the upload claims of a write to
+a server advertising `claimed-uploads-v1`. The connector exchanges a token
+whenever its cached one runs out, including late in a long query, such as at
+commit; set the authenticator's `min-remaining-lifetime` so that the forwarded
+token outlives the query's last exchange.
+
+```text
+connector.name=hoglake
+hoglake.uri=https://<hoglake-host>
+hoglake.catalog=lake
+hoglake.auth.caller-exchange-uri=https://<issuer-host>/oauth/token-exchange
+hoglake.auth.audience=hoglake
+```
 
 Existing catalogs can continue using these aliases:
 
