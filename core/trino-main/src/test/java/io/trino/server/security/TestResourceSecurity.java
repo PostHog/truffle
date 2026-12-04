@@ -672,6 +672,36 @@ public class TestResourceSecurity
     }
 
     @Test
+    public void testJwtAuthenticatorRefusesTokenWithinMinRemainingLifetime()
+            throws Exception
+    {
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("http-server.authentication.type", "jwt")
+                        .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                        .put("http-server.authentication.jwt.min-remaining-lifetime", "4m")
+                        .buildOrThrow())
+                .setSystemAccessControl(TestSystemAccessControl.NO_IMPERSONATION)
+                .build()) {
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            SecretKey hmac = hmacShaKeyFor(Base64.getDecoder().decode(Files.readString(Path.of(HMAC_KEY)).trim()));
+            for (int minutes : List.of(3, 60)) {
+                String token = newJwtBuilder()
+                        .signWith(hmac)
+                        .subject(TEST_USER)
+                        .expiration(Date.from(ZonedDateTime.now().plusMinutes(minutes).toInstant()))
+                        .compact();
+                assertResponseCode(
+                        client,
+                        getAuthorizedUserLocation(baseUri),
+                        minutes < 4 ? SC_UNAUTHORIZED : SC_OK,
+                        Headers.of(AUTHORIZATION, "Bearer " + token));
+            }
+        }
+    }
+
+    @Test
     public void testJwtWithJwkAuthenticator()
             throws Exception
     {
@@ -1156,6 +1186,47 @@ public class TestResourceSecurity
                 assertThat(challenge).doesNotContain("x_redirect_server");
                 assertThat(challenge).doesNotContain("x_token_endpoint");
                 assertThat(challenge).doesNotContain("scope=");
+            }
+        }
+    }
+
+    @Test
+    public void testOAuth2AuthenticatorRefusesTokenWithinMinRemainingLifetime()
+            throws Exception
+    {
+        // The access tokens the token server issues expire in five minutes
+        try (TokenServer tokenServer = new TokenServer(Optional.empty(), true);
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(SECURE_PROPERTIES)
+                                .put("http-server.authentication.type", "oauth2")
+                                .putAll(getOAuth2Properties(tokenServer))
+                                .put("http-server.authentication.oauth2.refresh-tokens", "true")
+                                .put("http-server.authentication.oauth2.min-remaining-lifetime", "4m")
+                                .buildOrThrow())
+                        .setAdditionalModule(oauth2Module(tokenServer))
+                        .setSystemAccessControl(TestSystemAccessControl.NO_IMPERSONATION)
+                        .build()) {
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            TokenPairSerializer serializer = server.getInstance(Key.get(TokenPairSerializer.class));
+
+            String livingToken = serializer.serialize(TokenPair.withAccessAndRefreshTokens(
+                    tokenServer.getAccessToken(), Date.from(Instant.now().plus(1, ChronoUnit.HOURS)), tokenServer.getRefreshToken()));
+            assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_OK, Headers.of(AUTHORIZATION, "Bearer " + livingToken));
+
+            // Valid, but expiring within the minimum: refused like an expired token, so the
+            // client is sent to refresh it rather than to log in again
+            String expiringToken = serializer.serialize(TokenPair.withAccessAndRefreshTokens(
+                    tokenServer.getAccessToken(), Date.from(Instant.now().plus(3, ChronoUnit.MINUTES)), tokenServer.getRefreshToken()));
+            try (Response response = client.newCall(new Request.Builder()
+                            .url(getAuthorizedUserLocation(baseUri))
+                            .header(AUTHORIZATION, "Bearer " + expiringToken)
+                            .build())
+                    .execute()) {
+                assertThat(response.code()).isEqualTo(SC_UNAUTHORIZED);
+                String challenge = response.header(WWW_AUTHENTICATE);
+                assertThat(challenge).contains("x_token_server=");
+                assertThat(challenge).doesNotContain("x_redirect_server");
             }
         }
     }

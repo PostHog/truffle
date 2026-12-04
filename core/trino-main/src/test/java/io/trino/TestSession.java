@@ -50,6 +50,9 @@ public class TestSession
     private static final String CALLER_JWT_CREDENTIAL = "internal$hoglake_session_jwt";
     private static final String FIRST_CALLER_JWT = "synthetic-header-a.synthetic-payload-a.synthetic-signature-a";
     private static final String SECOND_CALLER_JWT = "synthetic-header-b.synthetic-payload-b.synthetic-signature-b";
+    private static final String CALLER_TOKEN_CREDENTIAL = "internal$caller_token";
+    private static final String CALLER_TOKEN_TYPE_CREDENTIAL = "internal$caller_token_type";
+    private static final String CALLER_ACCESS_TOKEN = "synthetic-header-c.synthetic-payload-c.synthetic-signature-c";
     private static final String FIRST_ORDINARY_CREDENTIAL = "synthetic-storage-secret-a";
     private static final String SECOND_ORDINARY_CREDENTIAL = "synthetic-storage-secret-b";
 
@@ -109,6 +112,9 @@ public class TestSession
             String json = codec.toJson(representation);
             assertThat(json).doesNotContain(
                     CALLER_JWT_CREDENTIAL,
+                    CALLER_TOKEN_CREDENTIAL,
+                    CALLER_TOKEN_TYPE_CREDENTIAL,
+                    CALLER_ACCESS_TOKEN,
                     FIRST_CALLER_JWT,
                     SECOND_CALLER_JWT,
                     FIRST_ORDINARY_CREDENTIAL,
@@ -118,6 +124,7 @@ public class TestSession
                     session.getIdentity().toString(),
                     session.getIdentity().toConnectorIdentity().toString()))
                     .allSatisfy(value -> assertThat(value).doesNotContain(
+                            CALLER_ACCESS_TOKEN,
                             FIRST_CALLER_JWT,
                             SECOND_CALLER_JWT,
                             FIRST_ORDINARY_CREDENTIAL,
@@ -300,6 +307,8 @@ public class TestSession
                 .withConnectorRole("hoglake", new SelectedRole(SelectedRole.Type.ROLE, Optional.of("catalog_role")))
                 .withExtraCredentials(ImmutableMap.of(
                         CALLER_JWT_CREDENTIAL, FIRST_CALLER_JWT,
+                        CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
+                        CALLER_TOKEN_TYPE_CREDENTIAL, "urn:ietf:params:oauth:token-type:access_token",
                         "internal$unrelated", "synthetic-internal-secret",
                         "storage_token", FIRST_ORDINARY_CREDENTIAL))
                 .build();
@@ -343,6 +352,8 @@ public class TestSession
     {
         Session firstCaller = callerCredentialSession("example.alice", ImmutableMap.of(
                 CALLER_JWT_CREDENTIAL, FIRST_CALLER_JWT,
+                CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
+                CALLER_TOKEN_TYPE_CREDENTIAL, "urn:ietf:params:oauth:token-type:jwt",
                 "storage_token", FIRST_ORDINARY_CREDENTIAL));
         Session secondCaller = callerCredentialSession("example.bob", ImmutableMap.of(
                 CALLER_JWT_CREDENTIAL, SECOND_CALLER_JWT,

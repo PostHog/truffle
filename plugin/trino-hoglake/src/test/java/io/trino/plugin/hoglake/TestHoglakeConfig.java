@@ -51,7 +51,8 @@ class TestHoglakeConfig
                 .setAuthClientSecret(null)
                 .setAuthAudience("hoglake")
                 .setAuthToken(null)
-                .setAuthTokenFile(null));
+                .setAuthTokenFile(null)
+                .setAuthCallerExchangeUri(null));
     }
 
     @Test
@@ -73,6 +74,7 @@ class TestHoglakeConfig
                         .put("hoglake.auth.audience", "hoglake-dev")
                         .put("hoglake.auth.token", "eyJhbGciOiJFUzI1NiJ9.e30.sig")
                         .put("hoglake.auth.token-file", "/etc/trino/hoglake.token")
+                        .put("hoglake.auth.caller-exchange-uri", "https://issuer.example/oauth/token-exchange")
                         .buildOrThrow(),
                 new HoglakeConfig()
                         .setUri("http://localhost:8080")
@@ -89,7 +91,8 @@ class TestHoglakeConfig
                         .setAuthClientSecret("s3cret")
                         .setAuthAudience("hoglake-dev")
                         .setAuthToken("eyJhbGciOiJFUzI1NiJ9.e30.sig")
-                        .setAuthTokenFile("/etc/trino/hoglake.token"));
+                        .setAuthTokenFile("/etc/trino/hoglake.token")
+                        .setAuthCallerExchangeUri("https://issuer.example/oauth/token-exchange"));
     }
 
     @Test
@@ -146,6 +149,44 @@ class TestHoglakeConfig
                 .isInstanceOf(HoglakeTokenSource.TokenFile.class);
         assertThat(HoglakeModule.createTokenSource(parse(Map.of("hoglake.uri", "http://h:1"))))
                 .isSameAs(HoglakeTokenSource.NONE);
+    }
+
+    @Test
+    void callerExchangeIsExclusiveWithEveryOtherAuthSource()
+    {
+        String exchangeUri = "https://issuer.example/oauth/token-exchange";
+        for (Map<String, String> other : List.of(
+                Map.of("hoglake.auth.token", "t1"),
+                Map.of("hoglake.auth.token-file", "/tmp/t"),
+                Map.of(
+                        "hoglake.auth.token-uri", "https://issuer.example/oauth/token",
+                        "hoglake.auth.client-id", "hlc_0123",
+                        "hoglake.auth.client-secret", "s3cret"))) {
+            HoglakeConfig config = parse(ImmutableMap.<String, String>builder()
+                    .put("hoglake.uri", "http://h:1")
+                    .put("hoglake.auth.caller-exchange-uri", exchangeUri)
+                    .putAll(other)
+                    .buildOrThrow());
+            assertThat(config.configuredAuthSources()).isEqualTo(2);
+            assertThatThrownBy(() -> HoglakeModule.createTokenSource(config))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("mutually exclusive")
+                    .hasMessageContaining("hoglake.auth.caller-exchange-uri");
+        }
+
+        // On its own: no catalog credential, and an exchange for each session's caller
+        HoglakeConfig config = parse(Map.of(
+                "hoglake.uri", "http://h:1",
+                "hoglake.auth.caller-exchange-uri", exchangeUri,
+                "hoglake.auth.audience", "hoglake-test"));
+        assertThat(config.configuredAuthSources()).isEqualTo(1);
+        assertThat(HoglakeModule.createTokenSource(config)).isInstanceOf(HoglakeTokenSource.Refusing.class);
+        assertThat(HoglakeModule.createCallerTokenExchange(config)).isPresent();
+        assertThat(HoglakeModule.createCallerTokenExchange(parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.token", "t1")))).isEmpty();
+
+        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "file:///tmp/exchange")))
+                .isInstanceOf(RuntimeException.class)
+                .hasStackTraceContaining("Invalid hoglake.auth.caller-exchange-uri");
     }
 
     @Test

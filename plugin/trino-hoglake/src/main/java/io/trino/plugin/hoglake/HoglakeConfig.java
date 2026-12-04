@@ -57,6 +57,7 @@ public class HoglakeConfig
     private String authAudience = "hoglake";
     private String authToken;
     private String authTokenFile;
+    private String authCallerExchangeUri;
 
     @NotNull
     public String getUri()
@@ -194,7 +195,7 @@ public class HoglakeConfig
     @ConfigDescription("OAuth2 token endpoint that mints Hoglake access tokens (client credentials grant)")
     public HoglakeConfig setAuthTokenUri(String authTokenUri)
     {
-        this.authTokenUri = authTokenUri == null || authTokenUri.isBlank() ? null : validateTokenUri(authTokenUri.trim());
+        this.authTokenUri = authTokenUri == null || authTokenUri.isBlank() ? null : validateHttpUri("hoglake.auth.token-uri", authTokenUri.trim());
         return this;
     }
 
@@ -232,7 +233,7 @@ public class HoglakeConfig
     }
 
     @Config("hoglake.auth.audience")
-    @ConfigDescription("Audience requested from the token endpoint")
+    @ConfigDescription("Audience requested from the token endpoint or the token exchange endpoint")
     public HoglakeConfig setAuthAudience(String authAudience)
     {
         this.authAudience = authAudience;
@@ -266,6 +267,19 @@ public class HoglakeConfig
         return this;
     }
 
+    public Optional<String> getAuthCallerExchangeUri()
+    {
+        return Optional.ofNullable(authCallerExchangeUri);
+    }
+
+    @Config("hoglake.auth.caller-exchange-uri")
+    @ConfigDescription("Token exchange endpoint (RFC 8693) that trades the query user's forwarded token for a Hoglake token, instead of a catalog credential")
+    public HoglakeConfig setAuthCallerExchangeUri(String authCallerExchangeUri)
+    {
+        this.authCallerExchangeUri = authCallerExchangeUri == null || authCallerExchangeUri.isBlank() ? null : validateHttpUri("hoglake.auth.caller-exchange-uri", authCallerExchangeUri.trim());
+        return this;
+    }
+
     // All three or none: a catalog with a token endpoint and no secret would
     // otherwise register fine and then fail every query.
     @AssertTrue(message = "hoglake.auth.token-uri, hoglake.auth.client-id and hoglake.auth.client-secret must be set together")
@@ -284,20 +298,21 @@ public class HoglakeConfig
     {
         return (authTokenUri == null && authClientId == null && authClientSecret == null ? 0 : 1)
                 + (authToken == null ? 0 : 1)
-                + (authTokenFile == null ? 0 : 1);
+                + (authTokenFile == null ? 0 : 1)
+                + (authCallerExchangeUri == null ? 0 : 1);
     }
 
-    private static String validateTokenUri(String value)
+    private static String validateHttpUri(String property, String value)
     {
         URI parsed;
         try {
             parsed = new URI(value);
         }
         catch (URISyntaxException e) {
-            throw new IllegalArgumentException("Invalid hoglake.auth.token-uri '" + value + "': " + e.getMessage(), e);
+            throw new IllegalArgumentException("Invalid " + property + " '" + value + "': " + e.getMessage(), e);
         }
         if (!"http".equals(parsed.getScheme()) && !"https".equals(parsed.getScheme()) || parsed.getHost() == null) {
-            throw new IllegalArgumentException("Invalid hoglake.auth.token-uri '" + value + "': must be an http(s) URL with a host");
+            throw new IllegalArgumentException("Invalid " + property + " '" + value + "': must be an http(s) URL with a host");
         }
         return parsed.toString();
     }

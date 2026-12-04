@@ -23,6 +23,7 @@ import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.cache.SplitAffinityProvider;
 import io.trino.filesystem.s3.S3SecurityMappingEnabledConfig;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
+import io.trino.plugin.hoglake.rest.HoglakeCallerTokenExchange;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.rest.HoglakeTokenSource;
 import io.trino.spi.NodeVersion;
@@ -67,8 +68,13 @@ public class HoglakeModule
         // One way to get a token, or none: a catalog given both a token endpoint
         // and a fixed token would silently use one of them.
         if (config.configuredAuthSources() > 1) {
-            throw new IllegalArgumentException("hoglake.auth.token, hoglake.auth.token-file and the token endpoint settings "
+            throw new IllegalArgumentException("hoglake.auth.token, hoglake.auth.token-file, hoglake.auth.caller-exchange-uri and the token endpoint settings "
                     + "(hoglake.auth.token-uri, hoglake.auth.client-id, hoglake.auth.client-secret) are mutually exclusive");
+        }
+        if (config.getAuthCallerExchangeUri().isPresent()) {
+            // The catalog has no credential of its own: each query exchanges its user's
+            // token, and a request outside every query is refused.
+            return HoglakeCallerTokenExchange.noCaller();
         }
         if (config.getAuthToken().isPresent()) {
             return new HoglakeTokenSource.Fixed(config.getAuthToken().get());
@@ -88,10 +94,21 @@ public class HoglakeModule
 
     @Provides
     @Singleton
-    @SuppressWarnings("CloseableProvides") // Registered with ClosingBinder above.
-    public static HoglakeClient createClient(HoglakeConfig config, HoglakeTokenSource tokenSource)
+    public static Optional<HoglakeCallerTokenExchange> createCallerTokenExchange(HoglakeConfig config)
     {
-        return new HoglakeClient(config.getUri(), config.getCatalog(), config.getRequestTimeout(), tokenSource);
+        return config.getAuthCallerExchangeUri()
+                .map(exchangeUri -> new HoglakeCallerTokenExchange(
+                        URI.create(exchangeUri),
+                        config.getAuthAudience(),
+                        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()));
+    }
+
+    @Provides
+    @Singleton
+    @SuppressWarnings("CloseableProvides") // Registered with ClosingBinder above.
+    public static HoglakeClient createClient(HoglakeConfig config, HoglakeTokenSource tokenSource, Optional<HoglakeCallerTokenExchange> callerTokenExchange)
+    {
+        return new HoglakeClient(config.getUri(), config.getCatalog(), config.getRequestTimeout(), tokenSource, callerTokenExchange);
     }
 
     @Provides

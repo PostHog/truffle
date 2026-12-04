@@ -59,6 +59,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.net.HttpHeaders.USER_AGENT;
 import static io.trino.client.ProtocolHeaders.detectProtocol;
 import static io.trino.server.ServletSecurityUtils.authenticatedIdentity;
+import static io.trino.server.security.ProtectedCredentials.withoutCallerBoundCredentials;
 import static io.trino.spi.security.AccessDeniedException.denySetRole;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -68,8 +69,6 @@ import static java.util.Objects.requireNonNullElse;
 
 public class HttpRequestSessionContextFactory
 {
-    private static final String HOGLAKE_SESSION_JWT = "internal$hoglake_session_jwt";
-
     private final PreparedStatementEncoder preparedStatementEncoder;
     private final Metadata metadata;
     private final GroupProvider groupProvider;
@@ -270,16 +269,11 @@ public class HttpRequestSessionContextFactory
                 .withEnabledRoles(systemEnabledRoles.build())
                 .build();
         String originalUser = Optional.ofNullable(trimEmptyToNull(headers.getFirst(protocolHeaders.requestOriginalUser()))).orElse(user);
-        // The caller credential belongs only to the mapped authenticated user.
-        if (newIdentity.getExtraCredentials().containsKey(HOGLAKE_SESSION_JWT) &&
-                (authenticatedIdentity.isEmpty() ||
-                        !authenticatedIdentity.get().getUser().equals(user) ||
-                        !authenticatedIdentity.get().getUser().equals(originalUser))) {
-            Map<String, String> extraCredentials = new HashMap<>(newIdentity.getExtraCredentials());
-            extraCredentials.remove(HOGLAKE_SESSION_JWT);
-            newIdentity = Identity.from(newIdentity)
-                    .withExtraCredentials(extraCredentials)
-                    .build();
+        // Caller credentials belong only to the mapped authenticated user.
+        if (authenticatedIdentity.isEmpty() ||
+                !authenticatedIdentity.get().getUser().equals(user) ||
+                !authenticatedIdentity.get().getUser().equals(originalUser)) {
+            newIdentity = withoutCallerBoundCredentials(newIdentity);
         }
         return addEnabledRoles(newIdentity, systemRole, metadata);
     }

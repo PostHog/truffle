@@ -50,6 +50,8 @@ public class OAuth2Config
     private boolean enableRefreshTokens;
     private boolean enableDiscovery = true;
     private Optional<String> domainHint = Optional.empty();
+    private boolean forwardAccessToken;
+    private Duration minRemainingLifetime = new Duration(0, TimeUnit.SECONDS);
 
     public Optional<String> getStateKey()
     {
@@ -268,6 +270,34 @@ public class OAuth2Config
     public OAuth2Config setDomainHint(String domainHint)
     {
         this.domainHint = Optional.ofNullable(domainHint);
+        return this;
+    }
+
+    public boolean isForwardAccessToken()
+    {
+        return forwardAccessToken;
+    }
+
+    @Config("http-server.authentication.oauth2.forward-access-token")
+    @ConfigDescription("Attach the caller's OAuth2 access token to the session identity, for connectors that act as the caller")
+    public OAuth2Config setForwardAccessToken(boolean forwardAccessToken)
+    {
+        this.forwardAccessToken = forwardAccessToken;
+        return this;
+    }
+
+    @MinDuration("0s")
+    @NotNull
+    public Duration getMinRemainingLifetime()
+    {
+        return minRemainingLifetime;
+    }
+
+    @Config("http-server.authentication.oauth2.min-remaining-lifetime")
+    @ConfigDescription("Refuse an access token that expires within this time, so the client refreshes it first; 0s disables the check")
+    public OAuth2Config setMinRemainingLifetime(Duration minRemainingLifetime)
+    {
+        this.minRemainingLifetime = minRemainingLifetime;
         return this;
     }
 }

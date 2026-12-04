@@ -139,13 +139,14 @@ public class HoglakeMetadata
     }
 
     /**
-     * Every request until the query ends carries its id. A transaction runs one query
+     * Every request until the query ends carries its id, and, in a catalog that exchanges
+     * its callers' tokens, the token of the query's user. A transaction runs one query
      * at a time, and the engine names it before any other metadata call.
      */
     @Override
     public void beginQuery(ConnectorSession session)
     {
-        client = catalogClient.forQuery(session.getQueryId());
+        client = catalogClient.forSession(session);
     }
 
     /**
