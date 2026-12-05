@@ -54,8 +54,15 @@ public final class TestingMetadataManager
         private TypeManager typeManager = TESTING_TYPE_MANAGER;
         private GlobalFunctionCatalog globalFunctionCatalog;
         private LanguageFunctionManager languageFunctionManager;
+        private SystemSecurityMetadata systemSecurityMetadata = new SecurityMetadata();
 
         private Builder() {}
+
+        public Builder withSystemSecurityMetadata(SystemSecurityMetadata systemSecurityMetadata)
+        {
+            this.systemSecurityMetadata = requireNonNull(systemSecurityMetadata, "systemSecurityMetadata is null");
+            return this;
+        }
 
         public Builder withTransactionManager(TransactionManager transactionManager)
         {
@@ -108,7 +115,7 @@ public final class TestingMetadataManager
 
             return new MetadataManager(
                     new AllowAllAccessControl(),
-                    new SecurityMetadata(),
+                    systemSecurityMetadata,
                     transactionManager,
                     globalFunctionCatalog,
                     languageFunctionManager,

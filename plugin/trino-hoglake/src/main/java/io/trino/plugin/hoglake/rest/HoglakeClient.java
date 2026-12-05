@@ -284,6 +284,14 @@ public class HoglakeClient
     }
 
     /**
+     * Whether this catalog acts as each query's user ({@code hoglake.auth.caller-exchange-uri}).
+     */
+    public boolean actsAsCaller()
+    {
+        return callerTokenExchange.isPresent();
+    }
+
+    /**
      * This client for the session's query, as {@link #forQuery}. In a catalog that
      * exchanges its callers' tokens, it also sends the session user's own Hoglake
      * token, and refuses every request when the session carries no access token.

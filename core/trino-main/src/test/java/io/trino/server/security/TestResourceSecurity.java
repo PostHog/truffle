@@ -31,6 +31,7 @@ import io.airlift.node.NodeInfo;
 import io.airlift.security.pem.PemReader;
 import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.JwtParser;
+import io.trino.connector.CatalogManagerConfig.CatalogMangerKind;
 import io.trino.plugin.base.security.AllowAllSystemAccessControl;
 import io.trino.security.AccessControl;
 import io.trino.server.HttpRequestSessionContextFactory;
@@ -133,6 +134,7 @@ import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -697,6 +699,107 @@ public class TestResourceSecurity
                         getAuthorizedUserLocation(baseUri),
                         minutes < 4 ? SC_UNAUTHORIZED : SC_OK,
                         Headers.of(AUTHORIZATION, "Bearer " + token));
+            }
+        }
+    }
+
+    @Test
+    public void testForwardingCallerTokensRequiresStaticCatalogs()
+            throws Exception
+    {
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
+                .putAll(SECURE_PROPERTIES)
+                .put("http-server.authentication.type", "jwt")
+                .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                .put("http-server.authentication.jwt.forward-token", "true")
+                .put("http-server.authentication.forward-token.catalogs", "lake")
+                .buildOrThrow();
+        // Any user allowed CREATE CATALOG could otherwise define where the tokens go
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(properties)
+                .setCatalogMangerKind(CatalogMangerKind.DYNAMIC)
+                .build()
+                .close())
+                .hasStackTraceContaining("require catalog.management=static");
+
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .setProperties(properties)
+                .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                .build()) {
+            assertThat(server.getInstance(Key.get(CallerTokenForwardingConfig.class)).getCatalogs()).containsExactly("lake");
+        }
+    }
+
+    @Test
+    public void testForwardingCallerTokensRequiresCatalogs()
+    {
+        // Forwarding to no catalog is a configuration mistake, not a quiet no-op
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("http-server.authentication.type", "jwt")
+                        .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                        .put("http-server.authentication.jwt.forward-token", "true")
+                        .buildOrThrow())
+                .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                .build()
+                .close())
+                .hasStackTraceContaining("require http-server.authentication.forward-token.catalogs");
+    }
+
+    @Test
+    public void testWebUiJwtForwardingIsChecked()
+    {
+        // The web UI's own JWT authenticator forwards too, even when the server's does not run
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
+                .putAll(SECURE_PROPERTIES)
+                .put("web-ui.authentication.type", "jwt")
+                .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                .put("http-server.authentication.jwt.forward-token", "true")
+                .buildOrThrow();
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(properties)
+                .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                .build()
+                .close())
+                .hasStackTraceContaining("require http-server.authentication.forward-token.catalogs");
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(properties)
+                        .put("http-server.authentication.forward-token.catalogs", "lake")
+                        .buildOrThrow())
+                .setCatalogMangerKind(CatalogMangerKind.DYNAMIC)
+                .build()
+                .close())
+                .hasStackTraceContaining("require catalog.management=static");
+    }
+
+    @Test
+    public void testForwardingOAuth2AccessTokensRequiresStaticCatalogs()
+            throws Exception
+    {
+        try (TokenServer tokenServer = new TokenServer(Optional.empty(), true)) {
+            Map<String, String> properties = ImmutableMap.<String, String>builder()
+                    .putAll(SECURE_PROPERTIES)
+                    .put("http-server.authentication.type", "oauth2")
+                    .putAll(getOAuth2Properties(tokenServer))
+                    .put("http-server.authentication.oauth2.forward-access-token", "true")
+                    .put("http-server.authentication.forward-token.catalogs", "lake")
+                    .buildOrThrow();
+            assertThatThrownBy(() -> TestingTrinoServer.builder()
+                    .setProperties(properties)
+                    .setAdditionalModule(oauth2Module(tokenServer))
+                    .setCatalogMangerKind(CatalogMangerKind.DYNAMIC)
+                    .build()
+                    .close())
+                    .hasStackTraceContaining("require catalog.management=static");
+
+            try (TestingTrinoServer server = TestingTrinoServer.builder()
+                    .setProperties(properties)
+                    .setAdditionalModule(oauth2Module(tokenServer))
+                    .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                    .build()) {
+                assertThat(server.getInstance(Key.get(CallerTokenForwardingConfig.class)).getCatalogs()).containsExactly("lake");
             }
         }
     }

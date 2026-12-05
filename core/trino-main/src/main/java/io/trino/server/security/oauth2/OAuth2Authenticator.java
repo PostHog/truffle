@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.server.security.AbstractBearerAuthenticator;
 import io.trino.server.security.AuthenticationException;
+import io.trino.server.security.CallerTokenForwardingConfig;
 import io.trino.server.security.UserMapping;
 import io.trino.server.security.UserMappingException;
 import io.trino.server.security.oauth2.TokenPairSerializer.TokenPair;
@@ -30,6 +31,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -56,18 +58,20 @@ public class OAuth2Authenticator
     private final TokenRefresher tokenRefresher;
     private final OAuth2ServerConfigProvider serverConfigProvider;
     private final boolean forwardAccessToken;
+    private final List<String> forwardToCatalogs;
     private final Duration minRemainingLifetime;
     private final Clock clock;
 
     @Inject
-    public OAuth2Authenticator(OAuth2Client client, OAuth2Config config, TokenRefresher tokenRefresher, TokenPairSerializer tokenPairSerializer, OAuth2ServerConfigProvider serverConfigProvider)
+    public OAuth2Authenticator(OAuth2Client client, OAuth2Config config, CallerTokenForwardingConfig forwardingConfig, TokenRefresher tokenRefresher, TokenPairSerializer tokenPairSerializer, OAuth2ServerConfigProvider serverConfigProvider)
     {
-        this(client, config, tokenRefresher, tokenPairSerializer, serverConfigProvider, Clock.systemUTC());
+        this(client, config, forwardingConfig, tokenRefresher, tokenPairSerializer, serverConfigProvider, Clock.systemUTC());
     }
 
     @VisibleForTesting
-    OAuth2Authenticator(OAuth2Client client, OAuth2Config config, TokenRefresher tokenRefresher, TokenPairSerializer tokenPairSerializer, OAuth2ServerConfigProvider serverConfigProvider, Clock clock)
+    OAuth2Authenticator(OAuth2Client client, OAuth2Config config, CallerTokenForwardingConfig forwardingConfig, TokenRefresher tokenRefresher, TokenPairSerializer tokenPairSerializer, OAuth2ServerConfigProvider serverConfigProvider, Clock clock)
     {
+        this.forwardToCatalogs = forwardingConfig.getCatalogs();
         this.client = requireNonNull(client, "service is null");
         this.principalField = config.getPrincipalField();
         this.scopes = String.join(" ", config.getScopes());
@@ -111,7 +115,7 @@ public class OAuth2Authenticator
         Identity.Builder builder = Identity.forUser(userMapping.mapUser(principal.get()));
         builder.withPrincipal(new BasicPrincipal(principal.get()));
         if (forwardAccessToken) {
-            builder.withAdditionalExtraCredentials(callerToken(tokenPair.accessToken(), ACCESS_TOKEN_TYPE));
+            builder.withAdditionalExtraCredentials(callerToken(tokenPair.accessToken(), ACCESS_TOKEN_TYPE, forwardToCatalogs));
         }
         return Optional.of(builder.build());
     }

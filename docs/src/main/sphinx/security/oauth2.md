@@ -211,6 +211,10 @@ The following configuration properties are available:
   - Attach the caller's access token to the session, so a connector can act
     as the caller. See [](trino-oauth2-forward-access-token). Defaults to
     `false`.
+* - `http-server.authentication.forward-token.catalogs`
+  - Comma-separated catalogs whose connector sessions receive the forwarded
+    access token. Required with `forward-access-token`. See
+    [](security-forward-caller-token). Defaults to none.
 * - `http-server.authentication.oauth2.min-remaining-lifetime`
   - Refuse an access token that expires in less than this duration, as if it
     had expired. Defaults to `0s`, which disables the check.
@@ -225,8 +229,10 @@ session as the extra credential `internal$caller_token`, with the type
 `urn:ietf:params:oauth:token-type:access_token` as
 `internal$caller_token_type`. With refresh tokens, this is the access token
 issued by the IdP, not the token Trino issued to the client. The protections
-are those described in [](security-forward-caller-token): clients cannot set
-the credential, it is removed on impersonation, and workers never receive it.
+are those described in [](security-forward-caller-token): only the catalogs
+named in `http-server.authentication.forward-token.catalogs` receive it,
+forwarding requires `catalog.management=static`, clients cannot set the
+credential, it is removed on impersonation, and workers never receive it.
 Web UI sessions do not forward the token.
 
 `http-server.authentication.oauth2.min-remaining-lifetime` compares the earlier

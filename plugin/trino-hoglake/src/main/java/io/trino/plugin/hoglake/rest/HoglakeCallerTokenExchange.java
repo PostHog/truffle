@@ -17,10 +17,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
-import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.util.concurrent.UncheckedExecutionException;
-import io.trino.cache.EvictableCacheBuilder;
 import io.trino.spi.TrinoException;
 
 import java.io.IOException;
@@ -28,13 +25,19 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.hash.Hashing.sha256;
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_CALLER_TOKEN_MISSING;
@@ -44,6 +47,7 @@ import static io.trino.plugin.hoglake.rest.HoglakeTokenSource.ClientCredentials.
 import static io.trino.plugin.hoglake.rest.HoglakeTokenSource.ClientCredentials.reuseFor;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /**
@@ -74,23 +78,61 @@ public final class HoglakeCallerTokenExchange
     public static final String ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
     public static final String JWT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt";
     private static final Set<String> SUBJECT_TOKEN_TYPES = ImmutableSet.of(ACCESS_TOKEN_TYPE, JWT_TOKEN_TYPE);
+    // The error codes of RFC 6749 §5.2 and RFC 8693 §2.2.2, and the two of §4.1.2.1 an
+    // endpoint may answer with
+    private static final Set<String> OAUTH_ERROR_CODES = ImmutableSet.of(
+            "invalid_request",
+            "invalid_client",
+            "invalid_grant",
+            "unauthorized_client",
+            "unsupported_grant_type",
+            "invalid_scope",
+            "invalid_target",
+            "access_denied",
+            "temporarily_unavailable");
 
     @VisibleForTesting
     static final int MAX_CACHED_TOKENS = 1_000;
     private static final Duration EXCHANGE_TIMEOUT = Duration.ofSeconds(10);
+    @VisibleForTesting
+    static final Duration REFUSAL_CACHE_DURATION = Duration.ofSeconds(5);
 
     private static final String MISSING_CALLER_TOKEN = "This Hoglake catalog acts as the query's user, and the session carries no caller token to act with. " +
             "Authenticate with OAuth2 or a JWT to a coordinator that sets http-server.authentication.oauth2.forward-access-token=true " +
-            "or http-server.authentication.jwt.forward-token=true";
+            "or http-server.authentication.jwt.forward-token=true, and names this catalog in http-server.authentication.forward-token.catalogs";
 
     private final URI exchangeUri;
+    // The endpoint as messages name it: no user information or query
+    private final String displayUri;
     private final String audience;
     private final HttpClient httpClient;
     private final Ticker ticker;
+    // Wall time, to compare with a subject token's exp
+    private final Clock clock;
     private final ObjectMapper mapper = new ObjectMapper();
-    // Least recently used tokens are dropped first. The key is a hash, so the cache holds
-    // no caller token, and concurrent exchanges for one caller share one request.
-    private final Cache<String, Cached> tokens;
+    // Least recently used tokens are dropped first. The key is a hash, so the map holds
+    // no caller token. Guarded by itself.
+    private final Map<String, Cached> tokens;
+    // The exchange in flight for each key: concurrent requests of one caller share it,
+    // each waiting no longer than its own deadline.
+    private final Map<String, CompletableFuture<Cached>> exchanges = new ConcurrentHashMap<>();
+    // The endpoint's recent refusals, by key, so a refused user's queries do not each ask
+    // again: until refusedUntilNanos, the same refusal is answered here. Guarded by itself.
+    private final Map<String, Refusal> refusals;
+    // Requests waiting on another request's exchange, for tests
+    private final AtomicInteger joiners = new AtomicInteger();
+
+    private record Refusal(String message, long refusedUntilNanos) {}
+
+    // A refusal whose answer carried a standard OAuth error code
+    private static final class OAuthRefusal
+            extends TrinoException
+    {
+        private OAuthRefusal(String message)
+        {
+            super(HOGLAKE_CALLER_TOKEN_REFUSED, message);
+        }
+    }
 
     private record Cached(String token, long refreshAtNanos) {}
 
@@ -102,13 +144,47 @@ public final class HoglakeCallerTokenExchange
     @VisibleForTesting
     HoglakeCallerTokenExchange(URI exchangeUri, String audience, HttpClient httpClient, Ticker ticker, int maxCachedTokens)
     {
+        this(exchangeUri, audience, httpClient, ticker, Clock.systemUTC(), maxCachedTokens);
+    }
+
+    @VisibleForTesting
+    HoglakeCallerTokenExchange(URI exchangeUri, String audience, HttpClient httpClient, Ticker ticker, Clock clock, int maxCachedTokens)
+    {
+        this.clock = requireNonNull(clock, "clock is null");
         this.exchangeUri = requireNonNull(exchangeUri, "exchangeUri is null");
+        this.displayUri = displayUri(exchangeUri);
         this.audience = requireNonNull(audience, "audience is null");
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
         this.ticker = requireNonNull(ticker, "ticker is null");
-        this.tokens = EvictableCacheBuilder.newBuilder()
-                .maximumSize(maxCachedTokens)
-                .build();
+        this.tokens = new LinkedHashMap<>(16, 0.75f, true)
+        {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Cached> eldest)
+            {
+                return size() > maxCachedTokens;
+            }
+        };
+        this.refusals = new LinkedHashMap<>(16, 0.75f, true)
+        {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Refusal> eldest)
+            {
+                return size() > maxCachedTokens;
+            }
+        };
+    }
+
+    /**
+     * {@code scheme://host[:port]/path} of {@code uri}, which is all a message may show of it.
+     */
+    public static String displayUri(URI uri)
+    {
+        return uri.getScheme() + "://" + uri.getHost() + (uri.getPort() == -1 ? "" : ":" + uri.getPort()) + Optional.ofNullable(uri.getRawPath()).orElse("");
+    }
+
+    private static String key(String token, String tokenType)
+    {
+        return sha256().hashString(tokenType + "\n" + token, UTF_8).toString();
     }
 
     /**
@@ -125,18 +201,79 @@ public final class HoglakeCallerTokenExchange
      */
     public HoglakeTokenSource forCaller(Map<String, String> extraCredentials)
     {
-        String token = extraCredentials.get(CALLER_TOKEN_CREDENTIAL);
-        String tokenType = extraCredentials.get(CALLER_TOKEN_TYPE_CREDENTIAL);
-        if (token == null || token.isBlank() || !SUBJECT_TOKEN_TYPES.contains(tokenType)) {
+        if (!hasCallerToken(extraCredentials)) {
             return new HoglakeTokenSource.Refusing(HOGLAKE_CALLER_TOKEN_MISSING, MISSING_CALLER_TOKEN);
         }
-        return new CallerTokenSource(token, tokenType);
+        return new CallerTokenSource(extraCredentials.get(CALLER_TOKEN_CREDENTIAL), extraCredentials.get(CALLER_TOKEN_TYPE_CREDENTIAL));
+    }
+
+    /**
+     * Whether these extra credentials hold a forwarded caller token this can exchange.
+     */
+    public static boolean hasCallerToken(Map<String, String> extraCredentials)
+    {
+        String token = extraCredentials.get(CALLER_TOKEN_CREDENTIAL);
+        return token != null && !token.isBlank() && SUBJECT_TOKEN_TYPES.contains(extraCredentials.get(CALLER_TOKEN_TYPE_CREDENTIAL));
+    }
+
+    @VisibleForTesting
+    int joiners()
+    {
+        return joiners.get();
+    }
+
+    private void checkRecentRefusal(String key)
+    {
+        Refusal refusal;
+        synchronized (refusals) {
+            refusal = refusals.get(key);
+            if (refusal != null && ticker.read() - refusal.refusedUntilNanos() >= 0) {
+                refusals.remove(key);
+                refusal = null;
+            }
+        }
+        if (refusal != null) {
+            throw new TrinoException(HOGLAKE_CALLER_TOKEN_REFUSED, refusal.message());
+        }
+    }
+
+    private void recordRefusal(String key, TrinoException refusal)
+    {
+        synchronized (refusals) {
+            refusals.put(key, new Refusal(refusal.getMessage(), ticker.read() + REFUSAL_CACHE_DURATION.toNanos()));
+        }
     }
 
     @VisibleForTesting
     long cachedTokens()
     {
-        return tokens.size();
+        synchronized (tokens) {
+            return tokens.size();
+        }
+    }
+
+    private Optional<Cached> cached(String key)
+    {
+        synchronized (tokens) {
+            return Optional.ofNullable(tokens.get(key));
+        }
+    }
+
+    private void cache(String key, Cached cached)
+    {
+        synchronized (tokens) {
+            tokens.put(key, cached);
+        }
+    }
+
+    // Removes the entry only while it is still this one, never a newer replacement
+    private void remove(String key, Cached expected)
+    {
+        synchronized (tokens) {
+            if (tokens.get(key) == expected) {
+                tokens.remove(key);
+            }
+        }
     }
 
     private final class CallerTokenSource
@@ -150,38 +287,104 @@ public final class HoglakeCallerTokenExchange
         {
             this.subjectToken = subjectToken;
             this.subjectTokenType = subjectTokenType;
-            this.key = sha256().hashString(subjectTokenType + "\n" + subjectToken, UTF_8).toString();
+            this.key = key(subjectToken, subjectTokenType);
         }
 
         @Override
         public Optional<String> token(Duration timeout)
         {
-            Cached current = tokens.getIfPresent(key);
-            if (current != null) {
-                if (fresh(current)) {
-                    return Optional.of(current.token());
-                }
-                tokens.invalidate(key);
-            }
             long deadline = System.nanoTime() + timeout.toNanos();
-            try {
-                return Optional.of(tokens.get(key, () -> exchange(subjectToken, subjectTokenType, Duration.ofNanos(deadline - System.nanoTime()))).token());
+            while (true) {
+                checkRecentRefusal(key);
+                Optional<Cached> current = freshOrRemove(key);
+                if (current.isPresent()) {
+                    return Optional.of(current.get().token());
+                }
+                CompletableFuture<Cached> exchange = new CompletableFuture<>();
+                CompletableFuture<Cached> inFlight = exchanges.putIfAbsent(key, exchange);
+                if (inFlight == null) {
+                    return Optional.of(lead(exchange, deadline).token());
+                }
+                Optional<Cached> joined = join(inFlight, deadline);
+                if (joined.isPresent()) {
+                    return Optional.of(joined.get().token());
+                }
+                // The leader failed for a reason of its own: lead the next attempt, within this request's own deadline
             }
-            catch (ExecutionException | UncheckedExecutionException e) {
-                if (e.getCause() instanceof TrinoException trinoException) {
+        }
+
+        // This request leads the exchange, bounded by its own deadline
+        private Cached lead(CompletableFuture<Cached> exchange, long deadline)
+        {
+            try {
+                // An exchange that ended between the cache read and putIfAbsent left its token
+                Cached exchanged = freshOrRemove(key)
+                        .orElseGet(() -> {
+                            Cached fresh = exchange(subjectToken, subjectTokenType, Duration.ofNanos(deadline - System.nanoTime()));
+                            cache(key, fresh);
+                            return fresh;
+                        });
+                exchange.complete(exchanged);
+                return exchanged;
+            }
+            catch (Throwable t) {
+                if (t instanceof OAuthRefusal refusal) {
+                    recordRefusal(key, refusal);
+                }
+                exchange.completeExceptionally(t);
+                throw t;
+            }
+            finally {
+                exchanges.remove(key, exchange);
+            }
+        }
+
+        // Waits for another request's exchange no longer than this request's own deadline.
+        // Empty when the leader failed in a way this request may retry.
+        private Optional<Cached> join(CompletableFuture<Cached> exchange, long deadline)
+        {
+            long remaining = deadline - System.nanoTime();
+            joiners.incrementAndGet();
+            try {
+                if (remaining <= 0 && !exchange.isDone()) {
+                    throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "timed out waiting for a Hoglake access token");
+                }
+                return Optional.of(exchange.isDone() ? exchange.get() : exchange.get(remaining, NANOSECONDS));
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "interrupted waiting for a Hoglake access token", e);
+            }
+            catch (TimeoutException e) {
+                throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "timed out waiting for a Hoglake access token", e);
+            }
+            catch (CancellationException | ExecutionException e) {
+                Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
+                // The endpoint's refusal is about the caller's token, so it is every request's answer
+                if (cause instanceof TrinoException trinoException && isRefusal(trinoException)) {
                     throw trinoException;
                 }
-                throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "could not exchange the caller's token for a Hoglake token", e.getCause());
+                if (deadline - System.nanoTime() > 0) {
+                    // The leader may not have removed its failed exchange yet
+                    exchanges.remove(key, exchange);
+                    return Optional.empty();
+                }
+                if (cause instanceof TrinoException trinoException) {
+                    throw trinoException;
+                }
+                throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "could not exchange the caller's token for a Hoglake token", cause);
+            }
+            finally {
+                joiners.decrementAndGet();
             }
         }
 
         @Override
         public void invalidate(String token)
         {
-            Cached current = tokens.getIfPresent(key);
-            if (current != null && current.token().equals(token)) {
-                tokens.invalidate(key);
-            }
+            cached(key)
+                    .filter(current -> current.token().equals(token))
+                    .ifPresent(current -> remove(key, current));
         }
 
         // The caller's token never appears here
@@ -190,6 +393,37 @@ public final class HoglakeCallerTokenExchange
         {
             return "CallerTokenSource";
         }
+    }
+
+    // The exp of a JWT subject token, in epoch milliseconds; empty for an opaque token
+    private Optional<Long> subjectExpiry(String subjectToken)
+    {
+        String[] parts = subjectToken.split("\\.");
+        if (parts.length != 3) {
+            return Optional.empty();
+        }
+        try {
+            JsonNode exp = mapper.readTree(Base64.getUrlDecoder().decode(parts[1])).path("exp");
+            return exp.isNumber() ? Optional.of(exp.asLong() * 1000) : Optional.empty();
+        }
+        catch (IOException | IllegalArgumentException _) {
+            return Optional.empty();
+        }
+    }
+
+    private static boolean isRefusal(TrinoException exception)
+    {
+        return exception.getErrorCode().equals(HOGLAKE_CALLER_TOKEN_REFUSED.toErrorCode());
+    }
+
+    private Optional<Cached> freshOrRemove(String key)
+    {
+        Optional<Cached> current = cached(key);
+        if (current.isPresent() && !fresh(current.get())) {
+            remove(key, current.get());
+            return Optional.empty();
+        }
+        return current;
     }
 
     private boolean fresh(Cached cached)
@@ -226,10 +460,10 @@ public final class HoglakeCallerTokenExchange
             throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "interrupted exchanging the caller's token for a Hoglake token", e);
         }
         catch (TimeoutException e) {
-            throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "timed out exchanging the caller's token at " + exchangeUri, e);
+            throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "timed out exchanging the caller's token at " + displayUri, e);
         }
         catch (Exception e) {
-            throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "could not reach the Hoglake token exchange endpoint " + exchangeUri, e);
+            throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "could not reach the Hoglake token exchange endpoint " + displayUri, e);
         }
         finally {
             future.cancel(true);
@@ -237,12 +471,14 @@ public final class HoglakeCallerTokenExchange
         int status = response.statusCode();
         if (status == 400 || status == 401 || status == 403) {
             // RFC 6749 §5.2: only the error code is reported; the rest of the body is not repeated
-            throw new TrinoException(
-                    HOGLAKE_CALLER_TOKEN_REFUSED,
-                    "Hoglake token exchange endpoint " + exchangeUri + " refused the caller's token: HTTP " + status + errorCode(response.body()));
+            String errorCode = errorCode(response.body());
+            String message = "Hoglake token exchange endpoint " + displayUri + " refused the caller's token: HTTP " + status + errorCode;
+            // Only an answer that is a standard OAuth refusal is remembered: anything else
+            // may be a proxy or a misbehaving endpoint, not a decision about the token
+            throw errorCode.isEmpty() ? new TrinoException(HOGLAKE_CALLER_TOKEN_REFUSED, message) : new OAuthRefusal(message);
         }
         if (status != 200) {
-            throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "Hoglake token exchange endpoint " + exchangeUri + " answered HTTP " + status);
+            throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "Hoglake token exchange endpoint " + displayUri + " answered HTTP " + status);
         }
         try {
             JsonNode body = mapper.readTree(response.body());
@@ -251,18 +487,35 @@ public final class HoglakeCallerTokenExchange
             if (token.isEmpty() || expiresIn <= 0) {
                 throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "Hoglake token exchange endpoint returned no usable token");
             }
-            return new Cached(token, ticker.read() + reuseFor(Duration.ofSeconds(expiresIn)).toNanos());
+            // RFC 8693 §2.2.1: the token is sent as a bearer token, so it must be one, and an
+            // issued type, when given, must be an access token
+            if (!body.path("token_type").asText("").equalsIgnoreCase("Bearer") ||
+                    (body.has("issued_token_type") && !ACCESS_TOKEN_TYPE.equals(body.path("issued_token_type").asText("")))) {
+                throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "Hoglake token exchange endpoint returned a token that is not a bearer access token");
+            }
+            long now = ticker.read();
+            long refreshAt = now + reuseFor(Duration.ofSeconds(expiresIn)).toNanos();
+            // Never reused past the subject token's own exp, when it is a JWT that has one
+            // (the coordinator verified it; only the payload is read here)
+            Optional<Long> subjectExpiry = subjectExpiry(subjectToken);
+            if (subjectExpiry.isPresent()) {
+                long left = Math.max(0, subjectExpiry.get() - clock.millis());
+                refreshAt = Math.min(refreshAt, now + MILLISECONDS.toNanos(left));
+            }
+            return new Cached(token, refreshAt);
         }
         catch (IOException e) {
             throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "malformed response from the Hoglake token exchange endpoint");
         }
     }
 
+    // Only a standard error code is repeated: any other value may be anything the
+    // endpoint chose to echo, the caller's token included.
     private String errorCode(String body)
     {
         try {
             String error = mapper.readTree(body).path("error").asText("");
-            if (error.matches("[\\x20-\\x21\\x23-\\x5B\\x5D-\\x7E]{1,64}")) {
+            if (OAUTH_ERROR_CODES.contains(error)) {
                 return " (" + error + ")";
             }
         }

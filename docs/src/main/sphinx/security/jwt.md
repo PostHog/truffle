@@ -104,6 +104,10 @@ The following configuration properties are available:
 * - `http-server.authentication.jwt.forward-token`
   - Attach the verified JWT to the session, so a connector can act as the
     caller. See [](security-forward-caller-token). Defaults to `false`.
+* - `http-server.authentication.forward-token.catalogs`
+  - Comma-separated catalogs whose connector sessions receive a forwarded
+    token, from this or the OAuth 2.0 authenticator. Required with
+    `forward-token`. See [](security-forward-caller-token). Defaults to none.
 * - `http-server.authentication.jwt.min-remaining-lifetime`
   - Refuse a JWT whose `exp` claim is less than this duration away, as if it
     had expired. A JWT without `exp` is not refused. Defaults to `0s`, which
@@ -141,6 +145,24 @@ attaches its access token under the same names. A connector that acts as the
 caller, such as the [Hoglake connector](hoglake-caller-exchange), exchanges
 the token for its own credential.
 
+Only the catalogs named in `http-server.authentication.forward-token.catalogs`
+receive the token. Every other catalog's connector sessions, and its access
+control, hold no trace of it, so a connector that can read any named extra
+credential, such as a JDBC catalog's `password-credential-name`, cannot read
+it. System access control never sees it either. This protects the token from
+connectors that read the credentials they are given; it is not a boundary
+against a malicious plugin running in the coordinator process. The coordinator does not start
+with either forwarding property set and no catalogs named. As the catalogs' own
+properties decide where the token goes, forwarding also requires
+`catalog.management=static`: the coordinator does not start with dynamic
+catalog management, under which any user allowed `CREATE CATALOG` could define
+such a catalog.
+
+```text
+http-server.authentication.jwt.forward-token=true
+http-server.authentication.forward-token.catalogs=lake
+```
+
 The credential is protected like other `internal$` credentials:
 
 - A client cannot set it. The extra credential header refuses every
@@ -149,7 +171,21 @@ The credential is protected like other `internal$` credentials:
   user or the original user differs from the authenticated user, and from
   any identity derived from the session, such as a view owner's.
 - Only the coordinator holds it. It is removed from the task updates sent
-  to workers, including the coordinator's own tasks.
+  to workers, and a node that is not a coordinator drops it from any task
+  update it receives. A task of the coordinator's own process, such as the one
+  that reads `information_schema`, receives it, and its connector sessions
+  filter it by catalog like the query's. Whether an update goes to the
+  coordinator's own process is decided for each update, from the address it is
+  sent to. That task update travels over the coordinator's
+  internal HTTP to its own internal address, authenticated with
+  `internal-communication.shared-secret`; enable internal HTTPS
+  (`internal-communication.https.required`) for it to be encrypted. A node is the
+  coordinator only if it matches the coordinator's own identity and address, so
+  a node announcing the coordinator's id does not receive it.
+
+A JWT without an `exp` claim still authenticates, but is not forwarded: it
+would act as the user indefinitely wherever it went. A catalog that acts as the
+caller then fails closed for that session.
 
 `http-server.authentication.jwt.min-remaining-lifetime` keeps a query from
 starting on a token that may expire before the connector exchanges it. Set it

@@ -16,6 +16,7 @@ package io.trino.plugin.hoglake;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.airlift.slice.Slice;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.plugin.hoglake.rest.HoglakeCallerTokenExchange;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.rest.HoglakeDtos;
 import io.trino.spi.StandardErrorCode;
@@ -65,6 +66,7 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.VarcharType;
 
 import java.io.IOException;
+import java.security.Principal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -76,8 +78,11 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
+import static java.util.Collections.emptyIterator;
 import static java.util.Comparator.comparing;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -110,6 +115,10 @@ public class HoglakeMetadata
     // Each remote table's own snapshot, taken from its first read in this transaction
     private final Map<SchemaTableName, Long> remotePins = new ConcurrentHashMap<>();
     private volatile Optional<String> creationOperation = Optional.empty();
+    // The user and principal this transaction belongs to, set by its first query
+    private final AtomicReference<String> owner = new AtomicReference<>();
+    // The query client serves: only its cleanup resets client
+    private volatile String activeQuery;
     private HoglakeTransactionState transaction;
 
     public HoglakeMetadata(HoglakeClient client)
@@ -140,13 +149,26 @@ public class HoglakeMetadata
 
     /**
      * Every request until the query ends carries its id, and, in a catalog that exchanges
-     * its callers' tokens, the token of the query's user. A transaction runs one query
-     * at a time, and the engine names it before any other metadata call.
+     * its callers' tokens, the token of the query's user. The engine names the query
+     * before any other metadata call. A transaction belongs to the user of its first
+     * query: the client is shared by the transaction's queries, so a query of another
+     * user that joins it, by its transaction id, is refused rather than allowed to swap
+     * in its own token or to use the owner's. The same user with a newer token is the
+     * same owner.
      */
     @Override
     public void beginQuery(ConnectorSession session)
     {
+        // Only a catalog that acts as the query's user binds the transaction to one
+        if (catalogClient.actsAsCaller()) {
+            String user = session.getUser() + "\n" + session.getIdentity().getPrincipal().map(Principal::getName).orElse("");
+            String current = owner.compareAndExchange(null, user);
+            if (current != null && !current.equals(user)) {
+                throw new TrinoException(PERMISSION_DENIED, "This Hoglake transaction belongs to another user");
+            }
+        }
         client = catalogClient.forSession(session);
+        activeQuery = session.getQueryId();
     }
 
     /**
@@ -156,7 +178,12 @@ public class HoglakeMetadata
     @Override
     public void cleanupQuery(ConnectorSession session)
     {
-        client = catalogClient;
+        // Only the query whose client this is: the cleanup of a query refused in
+        // beginQuery, or of an earlier one, must not touch the current query's client
+        if (session.getQueryId().equals(activeQuery)) {
+            client = catalogClient;
+            activeQuery = null;
+        }
     }
 
     public void commit()
@@ -182,9 +209,30 @@ public class HoglakeMetadata
         creationOperation = Optional.empty();
     }
 
+    // A catalog that acts as the query's user lists nothing to a session without the
+    // caller's token, rather than failing, so listings across every catalog (system.jdbc,
+    // a JDBC client's getTables) keep working. Direct access still fails closed.
+    private boolean listsNothing(ConnectorSession session)
+    {
+        return catalogClient.actsAsCaller() && !HoglakeCallerTokenExchange.hasCallerToken(session.getIdentity().getExtraCredentials());
+    }
+
+    // A catalog that acts as the query's user is read-only: table writes run in worker
+    // tasks, which never hold the caller's token, and DDL is refused with them, so
+    // nothing is prepared or changed on the server
+    private void checkCallerExchangeWrite()
+    {
+        if (catalogClient.actsAsCaller()) {
+            throw new TrinoException(NOT_SUPPORTED, "A Hoglake catalog that acts as the query's user (hoglake.auth.caller-exchange-uri) is read-only: writes and DDL are not supported");
+        }
+    }
+
     @Override
     public List<String> listSchemaNames(ConnectorSession session)
     {
+        if (listsNothing(session)) {
+            return List.of();
+        }
         return client.listNamespaces().stream()
                 .map(HoglakeDtos.Namespace::name)
                 .toList();
@@ -274,6 +322,7 @@ public class HoglakeMetadata
     @Override
     public void createSchema(ConnectorSession session, String schemaName, Map<String, Object> properties, TrinoPrincipal owner)
     {
+        checkCallerExchangeWrite();
         checkWritable(schemaName);
         if (!properties.isEmpty() || owner.getType() != PrincipalType.USER || !owner.getPrincipalName().equals(session.getUser())) {
             throw new TrinoException(NOT_SUPPORTED, "Hoglake schema properties and custom owners are not supported");
@@ -285,6 +334,7 @@ public class HoglakeMetadata
     @Override
     public void dropSchema(ConnectorSession session, String schemaName, boolean cascade)
     {
+        checkCallerExchangeWrite();
         checkWritable(schemaName);
         if (cascade) {
             throw new TrinoException(NOT_SUPPORTED, "Dropping Hoglake schemas with CASCADE is not supported");
@@ -303,6 +353,7 @@ public class HoglakeMetadata
     @Override
     public void addColumn(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnMetadata column, ColumnPosition position)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         if (!(position instanceof ColumnPosition.Last) || !column.isNullable()) {
             throw new TrinoException(NOT_SUPPORTED, "Hoglake ADD COLUMN supports nullable columns at the end");
@@ -318,6 +369,7 @@ public class HoglakeMetadata
     @Override
     public void renameColumn(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle source, String target)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         alterColumns((HoglakeTableHandle) tableHandle, Map.of("op", "rename_column", "from", ((HoglakeColumnHandle) source).name(), "to", target));
     }
@@ -325,6 +377,7 @@ public class HoglakeMetadata
     @Override
     public void dropColumn(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle column)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         alterColumns((HoglakeTableHandle) tableHandle, Map.of("op", "drop_column", "name", ((HoglakeColumnHandle) column).name()));
     }
@@ -332,6 +385,7 @@ public class HoglakeMetadata
     @Override
     public void setColumnType(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle column, Type type)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         HoglakeColumnHandle source = (HoglakeColumnHandle) column;
         if (!source.hoglakeType().equals(HoglakeTypes.toHoglakeType(source.type())) || !HoglakeTypes.canPromote(source.type(), type)) {
@@ -351,6 +405,7 @@ public class HoglakeMetadata
     @Override
     public void setTableComment(ConnectorSession session, ConnectorTableHandle tableHandle, Optional<String> comment)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         checkMetadataSupport();
         Map<String, Object> operation = new HashMap<>();
@@ -362,6 +417,7 @@ public class HoglakeMetadata
     @Override
     public void setColumnComment(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle column, Optional<String> comment)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         checkMetadataSupport();
         Map<String, Object> operation = new HashMap<>();
@@ -374,6 +430,7 @@ public class HoglakeMetadata
     @Override
     public void setTableProperties(ConnectorSession session, ConnectorTableHandle tableHandle, Map<String, Optional<Object>> properties)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         if (!properties.keySet().equals(Set.of("extra_properties"))) {
             throw new TrinoException(NOT_SUPPORTED, "Only extra_properties can be altered; partitioning and sorted_by are creation properties");
@@ -525,6 +582,9 @@ public class HoglakeMetadata
     @Override
     public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName)
     {
+        if (listsNothing(session)) {
+            return List.of();
+        }
         List<SchemaTableName> tables = new ArrayList<>();
         if (schemaName.isPresent()) {
             // Nonexistent schema is the user's error, surfaced typed.
@@ -571,6 +631,9 @@ public class HoglakeMetadata
             ConnectorSession session,
             SchemaTablePrefix prefix)
     {
+        if (listsNothing(session)) {
+            return emptyIterator();
+        }
         List<SchemaTableName> names = prefix.getTable()
                 .map(table -> List.of(new SchemaTableName(prefix.getSchema().orElseThrow(), table)))
                 .orElseGet(() -> listTables(session, prefix.getSchema()));
@@ -658,6 +721,7 @@ public class HoglakeMetadata
     @Override
     public void createTable(ConnectorSession session, ConnectorTableMetadata tableMetadata, SaveMode saveMode)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableMetadata.getTable().getSchemaName());
         checkAutocommitDdl();
         SchemaTableName name = tableMetadata.getTable();
@@ -706,6 +770,7 @@ public class HoglakeMetadata
     @Override
     public ConnectorOutputTableHandle beginCreateTable(ConnectorSession session, ConnectorTableMetadata metadata, Optional<ConnectorTableLayout> layout, RetryMode retryMode, boolean replace)
     {
+        checkCallerExchangeWrite();
         checkWritable(metadata.getTable().getSchemaName());
         checkAutocommitDdl();
         if (layout.isPresent()) {
@@ -763,6 +828,7 @@ public class HoglakeMetadata
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         checkLifecycleSupport();
         HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
@@ -772,6 +838,7 @@ public class HoglakeMetadata
     @Override
     public void renameTable(ConnectorSession session, ConnectorTableHandle tableHandle, SchemaTableName newTableName)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         checkWritable(newTableName.getSchemaName());
         HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
@@ -785,6 +852,7 @@ public class HoglakeMetadata
     @Override
     public void truncateTable(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         checkLifecycleSupport();
         HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
@@ -816,6 +884,7 @@ public class HoglakeMetadata
     @Override
     public ConnectorInsertTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle tableHandle, List<ColumnHandle> columns, RetryMode retryMode)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
         HoglakeDtos.Table table = client.getTable(handle.schemaName(), handle.tableName(), handle.snapshotId()).orElseThrow(() -> new TableNotFoundException(handle.schemaTableName()));
@@ -860,6 +929,7 @@ public class HoglakeMetadata
         if (!procedureName.equalsIgnoreCase(HoglakeAddFilesProcedure.NAME)) {
             return Optional.empty();
         }
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         if (transaction != null) {
             throw new TrinoException(NOT_SUPPORTED, "Hoglake add_files is not supported in explicit transactions; use an autocommit statement");
@@ -875,6 +945,7 @@ public class HoglakeMetadata
     @Override
     public Map<String, Long> executeTableExecute(ConnectorSession session, ConnectorTableExecuteHandle tableExecuteHandle)
     {
+        checkCallerExchangeWrite();
         if (!(tableExecuteHandle instanceof HoglakeAddFilesHandle handle)) {
             throw new IllegalArgumentException("Unknown table procedure handle: " + tableExecuteHandle);
         }
@@ -957,6 +1028,7 @@ public class HoglakeMetadata
             Map<Integer, Collection<ColumnHandle>> updateCaseColumns,
             RetryMode retryMode)
     {
+        checkCallerExchangeWrite();
         checkWritable(tableHandle);
         HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
         HoglakeDtos.Table table = client.getTable(handle.schemaName(), handle.tableName(), handle.snapshotId()).orElseThrow(() -> new TableNotFoundException(handle.schemaTableName()));
