@@ -26,14 +26,20 @@ import io.airlift.http.client.HttpClient;
 import io.airlift.http.server.HttpServer.ClientCertificate;
 import io.airlift.http.server.HttpServerConfig;
 import io.airlift.openmetrics.MetricsResource;
+import io.trino.connector.CatalogManagerConfig;
+import io.trino.connector.CatalogManagerConfig.CatalogMangerKind;
 import io.trino.server.security.jwt.JwtAuthenticator;
+import io.trino.server.security.jwt.JwtAuthenticatorConfig;
 import io.trino.server.security.jwt.JwtAuthenticatorSupportModule;
 import io.trino.server.security.oauth2.OAuth2AuthenticationSupportModule;
 import io.trino.server.security.oauth2.OAuth2Authenticator;
 import io.trino.server.security.oauth2.OAuth2Client;
+import io.trino.server.security.oauth2.OAuth2Config;
+import io.trino.server.ui.WebUiAuthenticationConfig;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -69,6 +75,8 @@ public class ServerSecurityModule
         insecureHttpAuthenticationDefaults(securityConfig);
 
         authenticatorBinder(binder); // create empty map binder
+        configBinder(binder).bindConfig(CallerTokenForwardingConfig.class);
+        checkCallerTokenForwarding(securityConfig);
         install(authenticatorModule(securityConfig, "certificate", CertificateAuthenticator.class, certificateBinder -> {
             newOptionalBinder(certificateBinder, ClientCertificate.class).setBinding().toInstance(REQUESTED);
             configBinder(certificateBinder).bindConfig(CertificateConfig.class);
@@ -144,6 +152,30 @@ public class ServerSecurityModule
     private static MapBinder<String, Authenticator> authenticatorBinder(Binder binder)
     {
         return newMapBinder(binder, String.class, Authenticator.class);
+    }
+
+    // A forwarded caller token reaches the connectors of the catalogs it is forwarded
+    // to, so who defines those catalogs decides where callers' tokens go. With dynamic
+    // catalog management any user allowed CREATE CATALOG could define one.
+    private void checkCallerTokenForwarding(SecurityConfig securityConfig)
+    {
+        List<String> types = authenticationTypes(securityConfig);
+        // The web UI can authenticate with its own JWT or OAuth 2.0 authenticator, built
+        // from the same forwarding properties
+        String webUiType = Optional.ofNullable(buildConfigObject(WebUiAuthenticationConfig.class).getAuthentication())
+                .map(type -> type.toLowerCase(ENGLISH))
+                .orElse("");
+        boolean forwarding = ((types.contains("oauth2") || webUiType.equals("oauth2")) && buildConfigObject(OAuth2Config.class).isForwardAccessToken()) ||
+                ((types.contains("jwt") || webUiType.equals("jwt")) && buildConfigObject(JwtAuthenticatorConfig.class).isForwardToken());
+        if (!forwarding) {
+            return;
+        }
+        checkArgument(
+                buildConfigObject(CatalogManagerConfig.class).getCatalogMangerKind() == CatalogMangerKind.STATIC,
+                "http-server.authentication.oauth2.forward-access-token and http-server.authentication.jwt.forward-token require catalog.management=static");
+        checkArgument(
+                !buildConfigObject(CallerTokenForwardingConfig.class).getCatalogs().isEmpty(),
+                "http-server.authentication.oauth2.forward-access-token and http-server.authentication.jwt.forward-token require http-server.authentication.forward-token.catalogs");
     }
 
     private static List<String> authenticationTypes(SecurityConfig config)

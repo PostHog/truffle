@@ -35,13 +35,13 @@ import java.util.function.BiFunction;
 import static com.google.common.base.Verify.verify;
 import static io.trino.client.ProtocolHeaders.detectProtocol;
 import static io.trino.server.security.BasicAuthCredentials.extractBasicAuthCredentials;
+import static io.trino.server.security.ProtectedCredentials.HOGLAKE_SESSION_JWT;
 import static io.trino.server.security.UserMapping.createUserMapping;
 import static java.util.Objects.requireNonNull;
 
 public class PasswordAuthenticator
         implements Authenticator
 {
-    private static final String HOGLAKE_SESSION_JWT = "internal$hoglake_session_jwt";
     private static final String OPERATOR_USER = "__trino_ops";
 
     private final PasswordAuthenticatorManager authenticatorManager;

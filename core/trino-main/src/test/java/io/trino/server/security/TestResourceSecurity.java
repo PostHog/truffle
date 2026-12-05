@@ -31,6 +31,7 @@ import io.airlift.node.NodeInfo;
 import io.airlift.security.pem.PemReader;
 import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.JwtParser;
+import io.trino.connector.CatalogManagerConfig.CatalogMangerKind;
 import io.trino.plugin.base.security.AllowAllSystemAccessControl;
 import io.trino.security.AccessControl;
 import io.trino.server.HttpRequestSessionContextFactory;
@@ -133,6 +134,7 @@ import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -672,6 +674,137 @@ public class TestResourceSecurity
     }
 
     @Test
+    public void testJwtAuthenticatorRefusesTokenWithinMinRemainingLifetime()
+            throws Exception
+    {
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("http-server.authentication.type", "jwt")
+                        .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                        .put("http-server.authentication.jwt.min-remaining-lifetime", "4m")
+                        .buildOrThrow())
+                .setSystemAccessControl(TestSystemAccessControl.NO_IMPERSONATION)
+                .build()) {
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            SecretKey hmac = hmacShaKeyFor(Base64.getDecoder().decode(Files.readString(Path.of(HMAC_KEY)).trim()));
+            for (int minutes : List.of(3, 60)) {
+                String token = newJwtBuilder()
+                        .signWith(hmac)
+                        .subject(TEST_USER)
+                        .expiration(Date.from(ZonedDateTime.now().plusMinutes(minutes).toInstant()))
+                        .compact();
+                assertResponseCode(
+                        client,
+                        getAuthorizedUserLocation(baseUri),
+                        minutes < 4 ? SC_UNAUTHORIZED : SC_OK,
+                        Headers.of(AUTHORIZATION, "Bearer " + token));
+            }
+        }
+    }
+
+    @Test
+    public void testForwardingCallerTokensRequiresStaticCatalogs()
+            throws Exception
+    {
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
+                .putAll(SECURE_PROPERTIES)
+                .put("http-server.authentication.type", "jwt")
+                .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                .put("http-server.authentication.jwt.forward-token", "true")
+                .put("http-server.authentication.forward-token.catalogs", "lake")
+                .buildOrThrow();
+        // Any user allowed CREATE CATALOG could otherwise define where the tokens go
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(properties)
+                .setCatalogMangerKind(CatalogMangerKind.DYNAMIC)
+                .build()
+                .close())
+                .hasStackTraceContaining("require catalog.management=static");
+
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .setProperties(properties)
+                .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                .build()) {
+            assertThat(server.getInstance(Key.get(CallerTokenForwardingConfig.class)).getCatalogs()).containsExactly("lake");
+        }
+    }
+
+    @Test
+    public void testForwardingCallerTokensRequiresCatalogs()
+    {
+        // Forwarding to no catalog is a configuration mistake, not a quiet no-op
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("http-server.authentication.type", "jwt")
+                        .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                        .put("http-server.authentication.jwt.forward-token", "true")
+                        .buildOrThrow())
+                .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                .build()
+                .close())
+                .hasStackTraceContaining("require http-server.authentication.forward-token.catalogs");
+    }
+
+    @Test
+    public void testWebUiJwtForwardingIsChecked()
+    {
+        // The web UI's own JWT authenticator forwards too, even when the server's does not run
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
+                .putAll(SECURE_PROPERTIES)
+                .put("web-ui.authentication.type", "jwt")
+                .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                .put("http-server.authentication.jwt.forward-token", "true")
+                .buildOrThrow();
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(properties)
+                .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                .build()
+                .close())
+                .hasStackTraceContaining("require http-server.authentication.forward-token.catalogs");
+        assertThatThrownBy(() -> TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(properties)
+                        .put("http-server.authentication.forward-token.catalogs", "lake")
+                        .buildOrThrow())
+                .setCatalogMangerKind(CatalogMangerKind.DYNAMIC)
+                .build()
+                .close())
+                .hasStackTraceContaining("require catalog.management=static");
+    }
+
+    @Test
+    public void testForwardingOAuth2AccessTokensRequiresStaticCatalogs()
+            throws Exception
+    {
+        try (TokenServer tokenServer = new TokenServer(Optional.empty(), true)) {
+            Map<String, String> properties = ImmutableMap.<String, String>builder()
+                    .putAll(SECURE_PROPERTIES)
+                    .put("http-server.authentication.type", "oauth2")
+                    .putAll(getOAuth2Properties(tokenServer))
+                    .put("http-server.authentication.oauth2.forward-access-token", "true")
+                    .put("http-server.authentication.forward-token.catalogs", "lake")
+                    .buildOrThrow();
+            assertThatThrownBy(() -> TestingTrinoServer.builder()
+                    .setProperties(properties)
+                    .setAdditionalModule(oauth2Module(tokenServer))
+                    .setCatalogMangerKind(CatalogMangerKind.DYNAMIC)
+                    .build()
+                    .close())
+                    .hasStackTraceContaining("require catalog.management=static");
+
+            try (TestingTrinoServer server = TestingTrinoServer.builder()
+                    .setProperties(properties)
+                    .setAdditionalModule(oauth2Module(tokenServer))
+                    .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                    .build()) {
+                assertThat(server.getInstance(Key.get(CallerTokenForwardingConfig.class)).getCatalogs()).containsExactly("lake");
+            }
+        }
+    }
+
+    @Test
     public void testJwtWithJwkAuthenticator()
             throws Exception
     {
@@ -1156,6 +1289,47 @@ public class TestResourceSecurity
                 assertThat(challenge).doesNotContain("x_redirect_server");
                 assertThat(challenge).doesNotContain("x_token_endpoint");
                 assertThat(challenge).doesNotContain("scope=");
+            }
+        }
+    }
+
+    @Test
+    public void testOAuth2AuthenticatorRefusesTokenWithinMinRemainingLifetime()
+            throws Exception
+    {
+        // The access tokens the token server issues expire in five minutes
+        try (TokenServer tokenServer = new TokenServer(Optional.empty(), true);
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(SECURE_PROPERTIES)
+                                .put("http-server.authentication.type", "oauth2")
+                                .putAll(getOAuth2Properties(tokenServer))
+                                .put("http-server.authentication.oauth2.refresh-tokens", "true")
+                                .put("http-server.authentication.oauth2.min-remaining-lifetime", "4m")
+                                .buildOrThrow())
+                        .setAdditionalModule(oauth2Module(tokenServer))
+                        .setSystemAccessControl(TestSystemAccessControl.NO_IMPERSONATION)
+                        .build()) {
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            TokenPairSerializer serializer = server.getInstance(Key.get(TokenPairSerializer.class));
+
+            String livingToken = serializer.serialize(TokenPair.withAccessAndRefreshTokens(
+                    tokenServer.getAccessToken(), Date.from(Instant.now().plus(1, ChronoUnit.HOURS)), tokenServer.getRefreshToken()));
+            assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_OK, Headers.of(AUTHORIZATION, "Bearer " + livingToken));
+
+            // Valid, but expiring within the minimum: refused like an expired token, so the
+            // client is sent to refresh it rather than to log in again
+            String expiringToken = serializer.serialize(TokenPair.withAccessAndRefreshTokens(
+                    tokenServer.getAccessToken(), Date.from(Instant.now().plus(3, ChronoUnit.MINUTES)), tokenServer.getRefreshToken()));
+            try (Response response = client.newCall(new Request.Builder()
+                            .url(getAuthorizedUserLocation(baseUri))
+                            .header(AUTHORIZATION, "Bearer " + expiringToken)
+                            .build())
+                    .execute()) {
+                assertThat(response.code()).isEqualTo(SC_UNAUTHORIZED);
+                String challenge = response.header(WWW_AUTHENTICATE);
+                assertThat(challenge).contains("x_token_server=");
+                assertThat(challenge).doesNotContain("x_redirect_server");
             }
         }
     }

@@ -14,12 +14,17 @@
 package io.trino.server.security.jwt;
 
 import io.airlift.configuration.Config;
+import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.configuration.validation.FileExists;
+import io.airlift.units.Duration;
+import io.airlift.units.MinDuration;
 import jakarta.validation.constraints.NotNull;
 
 import java.io.File;
 import java.util.Optional;
+
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class JwtAuthenticatorConfig
 {
@@ -29,6 +34,8 @@ public class JwtAuthenticatorConfig
     private String principalField = "sub";
     private Optional<String> userMappingPattern = Optional.empty();
     private Optional<File> userMappingFile = Optional.empty();
+    private boolean forwardToken;
+    private Duration minRemainingLifetime = new Duration(0, SECONDS);
 
     @NotNull
     public String getKeyFile()
@@ -104,6 +111,34 @@ public class JwtAuthenticatorConfig
     public JwtAuthenticatorConfig setUserMappingFile(File userMappingFile)
     {
         this.userMappingFile = Optional.ofNullable(userMappingFile);
+        return this;
+    }
+
+    public boolean isForwardToken()
+    {
+        return forwardToken;
+    }
+
+    @Config("http-server.authentication.jwt.forward-token")
+    @ConfigDescription("Attach the caller's verified JWT to the session identity, for connectors that act as the caller")
+    public JwtAuthenticatorConfig setForwardToken(boolean forwardToken)
+    {
+        this.forwardToken = forwardToken;
+        return this;
+    }
+
+    @MinDuration("0s")
+    @NotNull
+    public Duration getMinRemainingLifetime()
+    {
+        return minRemainingLifetime;
+    }
+
+    @Config("http-server.authentication.jwt.min-remaining-lifetime")
+    @ConfigDescription("Refuse a JWT that expires within this time; 0s disables the check")
+    public JwtAuthenticatorConfig setMinRemainingLifetime(Duration minRemainingLifetime)
+    {
+        this.minRemainingLifetime = minRemainingLifetime;
         return this;
     }
 }

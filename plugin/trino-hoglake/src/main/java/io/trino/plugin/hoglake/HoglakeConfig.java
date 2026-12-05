@@ -19,10 +19,12 @@ import io.airlift.configuration.ConfigSecuritySensitive;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.units.DataSize;
 import io.airlift.units.MinDataSize;
+import io.trino.plugin.hoglake.rest.HoglakeCallerTokenExchange;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.NotNull;
 
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Duration;
@@ -57,6 +59,8 @@ public class HoglakeConfig
     private String authAudience = "hoglake";
     private String authToken;
     private String authTokenFile;
+    private String authCallerExchangeUri;
+    private boolean authCallerExchangeAllowInsecureHttp;
 
     @NotNull
     public String getUri()
@@ -194,7 +198,7 @@ public class HoglakeConfig
     @ConfigDescription("OAuth2 token endpoint that mints Hoglake access tokens (client credentials grant)")
     public HoglakeConfig setAuthTokenUri(String authTokenUri)
     {
-        this.authTokenUri = authTokenUri == null || authTokenUri.isBlank() ? null : validateTokenUri(authTokenUri.trim());
+        this.authTokenUri = authTokenUri == null || authTokenUri.isBlank() ? null : validateHttpUri("hoglake.auth.token-uri", authTokenUri.trim());
         return this;
     }
 
@@ -232,7 +236,7 @@ public class HoglakeConfig
     }
 
     @Config("hoglake.auth.audience")
-    @ConfigDescription("Audience requested from the token endpoint")
+    @ConfigDescription("Audience requested from the token endpoint or the token exchange endpoint")
     public HoglakeConfig setAuthAudience(String authAudience)
     {
         this.authAudience = authAudience;
@@ -266,6 +270,88 @@ public class HoglakeConfig
         return this;
     }
 
+    public Optional<String> getAuthCallerExchangeUri()
+    {
+        return Optional.ofNullable(authCallerExchangeUri);
+    }
+
+    @Config("hoglake.auth.caller-exchange-uri")
+    @ConfigDescription("Token exchange endpoint (RFC 8693) that trades the query user's forwarded token for a Hoglake token, instead of a catalog credential")
+    public HoglakeConfig setAuthCallerExchangeUri(String authCallerExchangeUri)
+    {
+        this.authCallerExchangeUri = authCallerExchangeUri == null || authCallerExchangeUri.isBlank() ? null : validateCallerExchangeUri(authCallerExchangeUri.trim());
+        return this;
+    }
+
+    // Messages show the endpoint only as scheme://host[:port]/path: the value could carry
+    // credentials in its user information or query
+    private static String validateCallerExchangeUri(String value)
+    {
+        URI parsed;
+        try {
+            parsed = new URI(value);
+        }
+        catch (URISyntaxException e) {
+            throw new IllegalArgumentException("Invalid hoglake.auth.caller-exchange-uri: not a valid URI");
+        }
+        if (!"http".equals(parsed.getScheme()) && !"https".equals(parsed.getScheme()) || parsed.getHost() == null) {
+            throw new IllegalArgumentException("Invalid hoglake.auth.caller-exchange-uri: must be an http(s) URL with a host");
+        }
+        if (parsed.getRawUserInfo() != null) {
+            throw new IllegalArgumentException("Invalid hoglake.auth.caller-exchange-uri '" + HoglakeCallerTokenExchange.displayUri(parsed) + "': must not contain user information");
+        }
+        if (parsed.getRawQuery() != null || parsed.getRawFragment() != null) {
+            throw new IllegalArgumentException("Invalid hoglake.auth.caller-exchange-uri '" + HoglakeCallerTokenExchange.displayUri(parsed) + "': must not contain a query or fragment");
+        }
+        return parsed.toString();
+    }
+
+    public boolean isAuthCallerExchangeAllowInsecureHttp()
+    {
+        return authCallerExchangeAllowInsecureHttp;
+    }
+
+    @Config("hoglake.auth.caller-exchange-allow-insecure-http")
+    @ConfigDescription("Allow an http hoglake.auth.caller-exchange-uri beyond a loopback host, which sends callers' bearer tokens in cleartext; only for an endpoint on a trusted, encrypted network")
+    public HoglakeConfig setAuthCallerExchangeAllowInsecureHttp(boolean authCallerExchangeAllowInsecureHttp)
+    {
+        this.authCallerExchangeAllowInsecureHttp = authCallerExchangeAllowInsecureHttp;
+        return this;
+    }
+
+    // The exchange carries the caller's own bearer token, so by default it is never
+    // sent in cleartext beyond this host
+    @AssertTrue(message = "hoglake.auth.caller-exchange-allow-insecure-http=true requires an http hoglake.auth.caller-exchange-uri")
+    public boolean isCallerExchangeInsecureHttpNeeded()
+    {
+        return !authCallerExchangeAllowInsecureHttp || (authCallerExchangeUri != null && "http".equals(URI.create(authCallerExchangeUri).getScheme()));
+    }
+
+    @AssertTrue(message = "hoglake.auth.caller-exchange-uri must be an https URL, or http only to a loopback host unless hoglake.auth.caller-exchange-allow-insecure-http=true")
+    public boolean isCallerExchangeTransportAllowed()
+    {
+        if (authCallerExchangeUri == null || authCallerExchangeAllowInsecureHttp) {
+            return true;
+        }
+        URI parsed = URI.create(authCallerExchangeUri);
+        return "https".equals(parsed.getScheme()) || isLoopback(parsed.getHost());
+    }
+
+    private static boolean isLoopback(String host)
+    {
+        String bare = host.startsWith("[") && host.endsWith("]") ? host.substring(1, host.length() - 1) : host;
+        if (bare.equalsIgnoreCase("localhost")) {
+            return true;
+        }
+        try {
+            return InetAddress.ofLiteral(bare).isLoopbackAddress();
+        }
+        catch (IllegalArgumentException _) {
+            // A host name: only localhost is known to be loopback
+            return false;
+        }
+    }
+
     // All three or none: a catalog with a token endpoint and no secret would
     // otherwise register fine and then fail every query.
     @AssertTrue(message = "hoglake.auth.token-uri, hoglake.auth.client-id and hoglake.auth.client-secret must be set together")
@@ -284,20 +370,21 @@ public class HoglakeConfig
     {
         return (authTokenUri == null && authClientId == null && authClientSecret == null ? 0 : 1)
                 + (authToken == null ? 0 : 1)
-                + (authTokenFile == null ? 0 : 1);
+                + (authTokenFile == null ? 0 : 1)
+                + (authCallerExchangeUri == null ? 0 : 1);
     }
 
-    private static String validateTokenUri(String value)
+    private static String validateHttpUri(String property, String value)
     {
         URI parsed;
         try {
             parsed = new URI(value);
         }
         catch (URISyntaxException e) {
-            throw new IllegalArgumentException("Invalid hoglake.auth.token-uri '" + value + "': " + e.getMessage(), e);
+            throw new IllegalArgumentException("Invalid " + property + " '" + value + "': " + e.getMessage(), e);
         }
         if (!"http".equals(parsed.getScheme()) && !"https".equals(parsed.getScheme()) || parsed.getHost() == null) {
-            throw new IllegalArgumentException("Invalid hoglake.auth.token-uri '" + value + "': must be an http(s) URL with a host");
+            throw new IllegalArgumentException("Invalid " + property + " '" + value + "': must be an http(s) URL with a host");
         }
         return parsed.toString();
     }

@@ -48,6 +48,10 @@ public class TestHttpRequestSessionContextFactory
 {
     private static final String HOGLAKE_SESSION_JWT = "internal$hoglake_session_jwt";
     private static final String CALLER_TOKEN = "synthetic.HeAdEr_Caller.Caller-Signature_01";
+    private static final String CALLER_TOKEN_CREDENTIAL = "internal$caller_token";
+    private static final String CALLER_TOKEN_TYPE_CREDENTIAL = "internal$caller_token_type";
+    private static final String CALLER_ACCESS_TOKEN = "synthetic.HeAdEr_Access.Access-Signature_01";
+    private static final String JWT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt";
 
     @Test
     public void testSessionContext()
@@ -205,6 +209,8 @@ public class TestHttpRequestSessionContextFactory
                         .withPrincipal(new BasicPrincipal("login-mappedUser"))
                         .withExtraCredentials(ImmutableMap.of(
                                 HOGLAKE_SESSION_JWT, CALLER_TOKEN,
+                                CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
+                                CALLER_TOKEN_TYPE_CREDENTIAL, JWT_TOKEN_TYPE,
                                 "ordinary", "authenticated-value",
                                 "overridden", "authenticated-value",
                                 "internal$other", "unrelated-value"))
@@ -229,6 +235,8 @@ public class TestHttpRequestSessionContextFactory
                             .put("client-only", "client-value");
                     if (!user.equals("otherUser") && !originalUser.equals("otherUser")) {
                         expectedCredentials.put(HOGLAKE_SESSION_JWT, CALLER_TOKEN);
+                        expectedCredentials.put(CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN);
+                        expectedCredentials.put(CALLER_TOKEN_TYPE_CREDENTIAL, JWT_TOKEN_TYPE);
                     }
                     Map<String, String> expected = expectedCredentials.buildOrThrow();
 
@@ -244,6 +252,8 @@ public class TestHttpRequestSessionContextFactory
                     }
                     assertThat(authenticatedIdentity.getExtraCredentials())
                             .containsEntry(HOGLAKE_SESSION_JWT, CALLER_TOKEN)
+                            .containsEntry(CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN)
+                            .containsEntry(CALLER_TOKEN_TYPE_CREDENTIAL, JWT_TOKEN_TYPE)
                             .containsEntry("overridden", "authenticated-value");
                 }
             }
@@ -280,25 +290,27 @@ public class TestHttpRequestSessionContextFactory
     @Test
     public void testProtectedCredentialInjection()
     {
-        for (ProtocolHeaders protocolHeaders : List.of(TRINO_HEADERS, createProtocolHeaders("taco"))) {
-            HttpRequestSessionContextFactory factory = sessionContextFactory(protocolHeaders);
-            MultivaluedMap<String, String> headers = new MultivaluedHashMap<>();
-            headers.putSingle(protocolHeaders.requestUser(), "mappedUser");
-            headers.putSingle(protocolHeaders.requestExtraCredential(), HOGLAKE_SESSION_JWT + "=synthetic.header.injected-signature");
-            Identity authenticatedIdentity = Identity.forUser("mappedUser")
-                    .withExtraCredentials(ImmutableMap.of(HOGLAKE_SESSION_JWT, CALLER_TOKEN))
-                    .build();
-            for (Optional<Identity> identity : List.of(Optional.<Identity>empty(), Optional.of(authenticatedIdentity))) {
-                assertThatThrownBy(() -> factory.createSessionContext(headers, Optional.empty(), identity))
-                        .isInstanceOf(WebApplicationException.class)
-                        .hasMessage("Invalid extra credential name: " + HOGLAKE_SESSION_JWT)
-                        .hasMessageNotContaining(CALLER_TOKEN)
-                        .hasMessageNotContaining("synthetic.header.injected-signature");
-                assertThatThrownBy(() -> factory.extractAuthorizedIdentity(identity, headers))
-                        .isInstanceOf(WebApplicationException.class)
-                        .hasMessage("Invalid extra credential name: " + HOGLAKE_SESSION_JWT)
-                        .hasMessageNotContaining(CALLER_TOKEN)
-                        .hasMessageNotContaining("synthetic.header.injected-signature");
+        for (String credentialName : List.of(HOGLAKE_SESSION_JWT, CALLER_TOKEN_CREDENTIAL, CALLER_TOKEN_TYPE_CREDENTIAL)) {
+            for (ProtocolHeaders protocolHeaders : List.of(TRINO_HEADERS, createProtocolHeaders("taco"))) {
+                HttpRequestSessionContextFactory factory = sessionContextFactory(protocolHeaders);
+                MultivaluedMap<String, String> headers = new MultivaluedHashMap<>();
+                headers.putSingle(protocolHeaders.requestUser(), "mappedUser");
+                headers.putSingle(protocolHeaders.requestExtraCredential(), credentialName + "=synthetic.header.injected-signature");
+                Identity authenticatedIdentity = Identity.forUser("mappedUser")
+                        .withExtraCredentials(ImmutableMap.of(credentialName, CALLER_TOKEN))
+                        .build();
+                for (Optional<Identity> identity : List.of(Optional.<Identity>empty(), Optional.of(authenticatedIdentity))) {
+                    assertThatThrownBy(() -> factory.createSessionContext(headers, Optional.empty(), identity))
+                            .isInstanceOf(WebApplicationException.class)
+                            .hasMessage("Invalid extra credential name: " + credentialName)
+                            .hasMessageNotContaining(CALLER_TOKEN)
+                            .hasMessageNotContaining("synthetic.header.injected-signature");
+                    assertThatThrownBy(() -> factory.extractAuthorizedIdentity(identity, headers))
+                            .isInstanceOf(WebApplicationException.class)
+                            .hasMessage("Invalid extra credential name: " + credentialName)
+                            .hasMessageNotContaining(CALLER_TOKEN)
+                            .hasMessageNotContaining("synthetic.header.injected-signature");
+                }
             }
         }
     }

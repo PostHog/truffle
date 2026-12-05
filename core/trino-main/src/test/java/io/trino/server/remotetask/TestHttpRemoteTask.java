@@ -170,6 +170,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestHttpRemoteTask
 {
+    // The coordinator running the test's tasks, and a worker
+    private static final InternalNode COORDINATOR_NODE = new InternalNode("coordinator-id", URI.create("http://fake.invalid/"), NodeVersion.UNKNOWN, true);
+    private static final InternalNode WORKER_NODE = new InternalNode("node-id", URI.create("http://fake.invalid/"), NodeVersion.UNKNOWN, false);
+
     // This 30 sec per-test timeout should never be reached because the test should fail and do proper cleanup after 20 sec.
     private static final Duration POLL_TIMEOUT = new Duration(100, MILLISECONDS);
     private static final Duration IDLE_TIMEOUT = new Duration(3, SECONDS);
@@ -328,6 +332,80 @@ public class TestHttpRemoteTask
             finally {
                 httpRemoteTaskFactory.stop();
             }
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testCallerTokenOnlyDispatchedToTheLocalCoordinator()
+            throws Exception
+    {
+        String accessToken = "synthetic.HeAdEr_Access.Access-Signature_01";
+        String sessionJwt = "synthetic.HeAdEr_Session.Session-Signature_01";
+        Identity identity = Identity.forUser("caller")
+                .withExtraCredentials(ImmutableMap.of(
+                        "internal$caller_token", accessToken,
+                        "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt",
+                        "internal$caller_token_catalogs", "hoglake",
+                        "internal$hoglake_session_jwt", sessionJwt,
+                        "ordinary", "client-value"))
+                .build();
+        Session session = testSessionBuilder()
+                .setIdentity(identity)
+                .setOriginalIdentity(identity)
+                .build();
+        // Workers still receive every other credential, the caller's Hoglake JWT included
+        Map<String, String> workerCredentials = ImmutableMap.of(
+                "internal$hoglake_session_jwt", sessionJwt,
+                "ordinary", "client-value");
+        // Not this coordinator: a worker, and nodes that announce its id or address
+        for (InternalNode node : ImmutableList.of(
+                WORKER_NODE,
+                new InternalNode(COORDINATOR_NODE.getNodeIdentifier(), COORDINATOR_NODE.getInternalUri(), NodeVersion.UNKNOWN, false),
+                new InternalNode(COORDINATOR_NODE.getNodeIdentifier(), URI.create("http://other.invalid/"), NodeVersion.UNKNOWN, true),
+                new InternalNode(COORDINATOR_NODE.getNodeIdentifier(), COORDINATOR_NODE.getInternalUri(), new NodeVersion("other-version"), true))) {
+            assertTaskUpdateCredentials(session, node, workerCredentials);
+        }
+        // This coordinator's own node, but the task's location is not its address when the
+        // update is sent: the check is made for each update, on the URI it goes to
+        InternalNode moved = new InternalNode(COORDINATOR_NODE.getNodeIdentifier(), URI.create("http://moved.invalid/"), NodeVersion.UNKNOWN, true);
+        assertTaskUpdateCredentials(session, moved, moved, workerCredentials);
+        // A task in the coordinator's own process keeps them; its connector sessions still
+        // filter the token by catalog
+        assertTaskUpdateCredentials(session, COORDINATOR_NODE, identity.getExtraCredentials());
+        assertThat(session.getIdentity().getExtraCredentials()).containsEntry("internal$caller_token", accessToken);
+    }
+
+    private void assertTaskUpdateCredentials(Session session, InternalNode node, Map<String, String> expectedCredentials)
+            throws Exception
+    {
+        assertTaskUpdateCredentials(session, node, COORDINATOR_NODE, expectedCredentials);
+    }
+
+    private void assertTaskUpdateCredentials(Session session, InternalNode node, InternalNode currentNode, Map<String, String> expectedCredentials)
+            throws Exception
+    {
+        TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), TASK_MANAGER_CONFIG, currentNode);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session, new TaskId(new StageId("test", 1), 2, 0), node);
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            try {
+                remoteTask.start();
+                remoteTask.addSplits(ImmutableMultimap.of(TABLE_SCAN_NODE_ID, new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit())));
+                poll(() -> testingTaskResource.getTaskUpdateRequests().stream().anyMatch(request -> !request.splitAssignments().isEmpty()));
+                assertThat(testingTaskResource.getTaskUpdateRequests()).isNotEmpty();
+                for (TaskUpdateRequest request : testingTaskResource.getTaskUpdateRequests()) {
+                    assertThat(request.extraCredentials()).as("task update to %s", node).isEqualTo(expectedCredentials);
+                }
+            }
+            finally {
+                remoteTask.cancel();
+                poll(() -> remoteTask.getTaskStatus().state().isDone());
+            }
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
         }
     }
 
@@ -776,11 +854,16 @@ public class TestHttpRemoteTask
 
     private HttpRemoteTask createRemoteTask(HttpRemoteTaskFactory httpRemoteTaskFactory, Set<DynamicFilterId> outboundDynamicFilterIds, Session session, TaskId taskId)
     {
+        return createRemoteTask(httpRemoteTaskFactory, outboundDynamicFilterIds, session, taskId, WORKER_NODE);
+    }
+
+    private HttpRemoteTask createRemoteTask(HttpRemoteTaskFactory httpRemoteTaskFactory, Set<DynamicFilterId> outboundDynamicFilterIds, Session session, TaskId taskId, InternalNode node)
+    {
         return httpRemoteTaskFactory.createRemoteTask(
                 session,
                 Span.getInvalid(),
                 taskId,
-                new InternalNode("node-id", URI.create("http://fake.invalid/"), NodeVersion.UNKNOWN, false),
+                node,
                 false,
                 TaskTestUtils.PLAN_FRAGMENT,
                 ImmutableMap.of(),
@@ -821,6 +904,16 @@ public class TestHttpRemoteTask
             DynamicFilterService dynamicFilterService,
             QueryManagerConfig config,
             TaskManagerConfig taskManagerConfig)
+    {
+        return createHttpRemoteTaskFactory(testingTaskResource, dynamicFilterService, config, taskManagerConfig, COORDINATOR_NODE);
+    }
+
+    private static HttpRemoteTaskFactory createHttpRemoteTaskFactory(
+            TestingTaskResource testingTaskResource,
+            DynamicFilterService dynamicFilterService,
+            QueryManagerConfig config,
+            TaskManagerConfig taskManagerConfig,
+            InternalNode currentNode)
     {
         Bootstrap app = new Bootstrap(
                 new JsonModule(),
@@ -878,7 +971,8 @@ public class TestHttpRemoteTask
                                 failTaskRequestCodec,
                                 noopTracer(),
                                 new RemoteTaskStats(),
-                                dynamicFilterService);
+                                dynamicFilterService,
+                                currentNode);
                     }
                 });
         Injector injector = app

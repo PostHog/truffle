@@ -52,7 +52,9 @@ public class TestOAuth2Config
                 .setUserMappingFile(null)
                 .setEnableRefreshTokens(false)
                 .setEnableDiscovery(true)
-                .setDomainHint(null));
+                .setDomainHint(null)
+                .setForwardAccessToken(false)
+                .setMinRemainingLifetime(new Duration(0, SECONDS)));
     }
 
     @Test
@@ -77,6 +79,8 @@ public class TestOAuth2Config
                 .put("http-server.authentication.oauth2.refresh-tokens", "true")
                 .put("http-server.authentication.oauth2.oidc.discovery", "false")
                 .put("http-server.authentication.oauth2.domain-hint", "example.com")
+                .put("http-server.authentication.oauth2.forward-access-token", "true")
+                .put("http-server.authentication.oauth2.min-remaining-lifetime", "5m")
                 .buildOrThrow();
 
         OAuth2Config expected = new OAuth2Config()
@@ -95,7 +99,9 @@ public class TestOAuth2Config
                 .setUserMappingFile(userMappingFile.toFile())
                 .setEnableRefreshTokens(true)
                 .setEnableDiscovery(false)
-                .setDomainHint("example.com");
+                .setDomainHint("example.com")
+                .setForwardAccessToken(true)
+                .setMinRemainingLifetime(new Duration(5, MINUTES));
 
         assertFullMapping(properties, expected);
     }

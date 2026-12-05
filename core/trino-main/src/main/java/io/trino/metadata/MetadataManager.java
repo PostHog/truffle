@@ -168,7 +168,9 @@ import static io.trino.metadata.RedirectionAwareTableHandle.noRedirection;
 import static io.trino.metadata.RedirectionAwareTableHandle.withRedirectionTo;
 import static io.trino.metadata.SignatureBinder.applyBoundVariables;
 import static io.trino.plugin.base.expression.ConnectorExpressions.extractVariables;
+import static io.trino.server.security.ProtectedCredentials.withoutCallerToken;
 import static io.trino.spi.ErrorType.EXTERNAL;
+import static io.trino.spi.ErrorType.USER_ERROR;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_COLUMN_NAME;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_MISSING;
@@ -782,7 +784,10 @@ public final class MetadataManager
                         errorCode.equals(TABLE_NOT_FOUND.toErrorCode()) ||
                         errorCode.equals(NOT_FOUND.toErrorCode()) ||
                         // e.g. Iceberg/Delta table being deleted concurrently resulting in failure to load metadata from filesystem
-                        errorCode.getType() == EXTERNAL)
+                        errorCode.getType() == EXTERNAL ||
+                        // the user's own condition, not a server fault, e.g. a catalog that acts as the
+                        // caller and the session has no token for it
+                        errorCode.getType() == USER_ERROR)
                 .orElse(false);
         if (silent) {
             log.debug(e, "Failed to get metadata for table: %s", tablePrefix);
@@ -2458,7 +2463,8 @@ public final class MetadataManager
     @Override
     public Set<String> listEnabledRoles(Identity identity)
     {
-        return systemSecurityMetadata.listEnabledRoles(identity);
+        // System security metadata never sees a forwarded caller token
+        return systemSecurityMetadata.listEnabledRoles(withoutCallerToken(identity));
     }
 
     @Override
@@ -2471,7 +2477,7 @@ public final class MetadataManager
         // If the connector is using system security management, we fall through to the system call
         // instead of returning nothing, so information schema role tables will work properly
         if (catalogMetadata.get().getSecurityManagement() == SYSTEM) {
-            return systemSecurityMetadata.listEnabledRoles(session.getIdentity());
+            return systemSecurityMetadata.listEnabledRoles(withoutCallerToken(session.getIdentity()));
         }
 
         CatalogHandle catalogHandle = catalogMetadata.get().getCatalogHandle();
@@ -3025,7 +3031,14 @@ public final class MetadataManager
             checkState(!finished, "Query is already finished");
             if (catalogs.putIfAbsent(catalogMetadata.getCatalogHandle(), catalogMetadata) == null) {
                 ConnectorSession connectorSession = session.toConnectorSession(catalogMetadata.getCatalogHandle());
-                catalogMetadata.getMetadata(session).beginQuery(connectorSession);
+                try {
+                    catalogMetadata.getMetadata(session).beginQuery(connectorSession);
+                }
+                catch (RuntimeException | Error e) {
+                    // A query the connector refused never began there, so it is not cleaned up there
+                    catalogs.remove(catalogMetadata.getCatalogHandle());
+                    throw e;
+                }
             }
         }
 

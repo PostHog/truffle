@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.hoglake;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.spi.PageSorter;
@@ -85,12 +86,13 @@ public class HoglakePageSinkProvider
         return new HoglakePageSink(fileSystemFactory.create(session), (HoglakeWriteHandle) handle, trinoVersion, pageSorter, client(session));
     }
 
-    // A writer's requests carry its query's id
-    private HoglakeClient client(ConnectorSession session)
+    // A writer's requests carry its query's id, and its user's token in a caller-exchange catalog
+    @VisibleForTesting
+    HoglakeClient client(ConnectorSession session)
     {
         if (client == null) {
             return null;
         }
-        return client.forQuery(session.getQueryId());
+        return client.forSession(session);
     }
 }

@@ -81,6 +81,7 @@ import static io.trino.server.InternalHeaders.TRINO_PAGE_NEXT_TOKEN;
 import static io.trino.server.InternalHeaders.TRINO_PAGE_TOKEN;
 import static io.trino.server.InternalHeaders.TRINO_TASK_FAILED;
 import static io.trino.server.InternalHeaders.TRINO_TASK_INSTANCE_ID;
+import static io.trino.server.security.ProtectedCredentials.receivedTaskCredentials;
 import static io.trino.server.security.ResourceSecurity.AccessType.INTERNAL_ONLY;
 import static jakarta.ws.rs.core.Response.status;
 import static java.util.Objects.requireNonNull;
@@ -108,6 +109,7 @@ public class TaskResource
     private final FailureInjector failureInjector;
     private final TimeStat readFromOutputBufferTime = new TimeStat();
     private final TimeStat resultsRequestTime = new TimeStat();
+    private final boolean coordinator;
 
     @Inject
     public TaskResource(
@@ -117,8 +119,10 @@ public class TaskResource
             PagesInputStreamFactory pagesInputStreamFactory,
             @ForAsyncHttp BoundedExecutor responseExecutor,
             @ForAsyncHttp ScheduledExecutorService timeoutExecutor,
-            FailureInjector failureInjector)
+            FailureInjector failureInjector,
+            ServerConfig serverConfig)
     {
+        this.coordinator = serverConfig.isCoordinator();
         this.startupStatus = requireNonNull(startupStatus, "startupStatus is null");
         this.taskManager = requireNonNull(taskManager, "taskManager is null");
         this.sessionPropertyManager = requireNonNull(sessionPropertyManager, "sessionPropertyManager is null");
@@ -154,7 +158,8 @@ public class TaskResource
             return;
         }
 
-        Session session = taskUpdateRequest.session().toSession(sessionPropertyManager, taskUpdateRequest.extraCredentials(), taskUpdateRequest.exchangeEncryptionKey());
+        // A worker never holds the caller-token credentials, whatever a task update carries
+        Session session = taskUpdateRequest.session().toSession(sessionPropertyManager, receivedTaskCredentials(taskUpdateRequest.extraCredentials(), coordinator), taskUpdateRequest.exchangeEncryptionKey());
 
         if (injectFailure(session.getTraceToken(), taskId, RequestType.CREATE_OR_UPDATE_TASK, asyncResponse)) {
             return;

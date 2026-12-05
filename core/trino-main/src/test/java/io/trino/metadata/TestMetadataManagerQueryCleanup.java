@@ -26,11 +26,13 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.Arrays.stream;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,6 +46,7 @@ final class TestMetadataManagerQueryCleanup
 {
     private StandaloneQueryRunner queryRunner;
     private LanguageFunctionManager languageFunctionManager;
+    private final AtomicInteger refusedCleanups = new AtomicInteger();
 
     @BeforeAll
     void setUp()
@@ -56,8 +59,17 @@ final class TestMetadataManagerQueryCleanup
         queryRunner.installPlugin(new MockConnectorPlugin(mockConnector("second_cleanup", _ -> {
             throw new TrinoException(GENERIC_INTERNAL_ERROR, "Second cleanup failed");
         })));
+        queryRunner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
+                .withName("refusing_begin")
+                .withGetTableHandle((_, schemaTableName) -> new MockConnectorTableHandle(schemaTableName))
+                .withBeginQuery(_ -> {
+                    throw new TrinoException(PERMISSION_DENIED, "Begin refused");
+                })
+                .withCleanupQuery(_ -> refusedCleanups.incrementAndGet())
+                .build()));
         queryRunner.createCatalog("first", "first_cleanup");
         queryRunner.createCatalog("second", "second_cleanup");
+        queryRunner.createCatalog("refusing", "refusing_begin");
         languageFunctionManager = queryRunner.getPlannerContext().getLanguageFunctionManager();
     }
 
@@ -84,6 +96,20 @@ final class TestMetadataManagerQueryCleanup
                 .satisfies(failure -> assertThat(reportedFailures(failure))
                         .containsExactlyInAnyOrder("First cleanup failed", "Second cleanup failed"));
 
+        assertThat(languageFunctionManager.getActiveQueryIds()).isEmpty();
+    }
+
+    /**
+     * A catalog whose connector refused the query in beginQuery is not registered for
+     * the query, so the query's cleanup does not call that connector's cleanupQuery.
+     */
+    @Test
+    void testRefusedBeginQueryIsNotCleanedUp()
+    {
+        refusedCleanups.set(0);
+        assertThatThrownBy(() -> queryRunner.execute(queryRunner.getDefaultSession(), "SELECT 1 FROM refusing.tiny.t"))
+                .hasMessageContaining("Begin refused");
+        assertThat(refusedCleanups.get()).isZero();
         assertThat(languageFunctionManager.getActiveQueryIds()).isEmpty();
     }
 
