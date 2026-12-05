@@ -40,7 +40,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.connector.CatalogHandle.createRootCatalogHandle;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -52,6 +54,7 @@ public class TestSession
     private static final String SECOND_CALLER_JWT = "synthetic-header-b.synthetic-payload-b.synthetic-signature-b";
     private static final String CALLER_TOKEN_CREDENTIAL = "internal$caller_token";
     private static final String CALLER_TOKEN_TYPE_CREDENTIAL = "internal$caller_token_type";
+    private static final String CALLER_TOKEN_CATALOGS_CREDENTIAL = "internal$caller_token_catalogs";
     private static final String CALLER_ACCESS_TOKEN = "synthetic-header-c.synthetic-payload-c.synthetic-signature-c";
     private static final String FIRST_ORDINARY_CREDENTIAL = "synthetic-storage-secret-a";
     private static final String SECOND_ORDINARY_CREDENTIAL = "synthetic-storage-secret-b";
@@ -163,10 +166,12 @@ public class TestSession
                         .containsExactlyInAnyOrderEntriesOf(credentials);
                 assertThat(connectorSessionSource.getIdentity().toConnectorIdentity("hoglake").getExtraCredentials())
                         .containsExactlyInAnyOrderEntriesOf(credentials);
+                // A connector session holds the forwarded caller token only for a catalog
+                // it is forwarded to, and never the list of them
                 assertThat(connectorSessionSource.toConnectorSession().getIdentity().getExtraCredentials())
-                        .containsExactlyInAnyOrderEntriesOf(credentials);
+                        .containsExactlyInAnyOrderEntriesOf(without(credentials, ImmutableSet.of(CALLER_TOKEN_CREDENTIAL, CALLER_TOKEN_TYPE_CREDENTIAL, CALLER_TOKEN_CATALOGS_CREDENTIAL)));
                 assertThat(connectorSessionSource.toConnectorSession(catalogHandle).getIdentity().getExtraCredentials())
-                        .containsExactlyInAnyOrderEntriesOf(credentials);
+                        .containsExactlyInAnyOrderEntriesOf(without(credentials, ImmutableSet.of(CALLER_TOKEN_CATALOGS_CREDENTIAL)));
             }
         }
     }
@@ -309,6 +314,7 @@ public class TestSession
                         CALLER_JWT_CREDENTIAL, FIRST_CALLER_JWT,
                         CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
                         CALLER_TOKEN_TYPE_CREDENTIAL, "urn:ietf:params:oauth:token-type:access_token",
+                        CALLER_TOKEN_CATALOGS_CREDENTIAL, "hoglake",
                         "internal$unrelated", "synthetic-internal-secret",
                         "storage_token", FIRST_ORDINARY_CREDENTIAL))
                 .build();
@@ -338,8 +344,13 @@ public class TestSession
                 assertThat(projectedIdentity.getPrincipal()).isEqualTo(identity.getPrincipal());
                 assertThat(projectedIdentity.getGroups()).isEqualTo(identity.getGroups());
                 assertThat(projectedIdentity.getEnabledSystemRoles()).isEqualTo(identity.getEnabledRoles());
-                assertThat(projectedIdentity.getExtraCredentials()).containsExactlyInAnyOrderEntriesOf(expectedCredentials);
             }
+            // The forwarded caller token reaches only the catalogs it is forwarded to, and
+            // the list of them reaches no connector
+            assertThat(catalogConnectorIdentity.getExtraCredentials()).containsExactlyInAnyOrderEntriesOf(
+                    without(expectedCredentials, ImmutableSet.of(CALLER_TOKEN_CATALOGS_CREDENTIAL)));
+            assertThat(connectorIdentity.getExtraCredentials()).containsExactlyInAnyOrderEntriesOf(
+                    without(expectedCredentials, ImmutableSet.of(CALLER_TOKEN_CREDENTIAL, CALLER_TOKEN_TYPE_CREDENTIAL, CALLER_TOKEN_CATALOGS_CREDENTIAL)));
 
             assertThat(source.getIdentity()).isSameAs(identity);
             assertThat(source.getOriginalIdentity()).isSameAs(originalIdentity);
@@ -348,12 +359,52 @@ public class TestSession
         }
     }
 
+    @Test
+    public void testCallerTokenReachesOnlyItsCatalogs()
+    {
+        Session session = callerCredentialSession("example.alice", ImmutableMap.of(
+                CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
+                CALLER_TOKEN_TYPE_CREDENTIAL, "urn:ietf:params:oauth:token-type:access_token",
+                CALLER_TOKEN_CATALOGS_CREDENTIAL, "lake,gigahog",
+                "storage_token", FIRST_ORDINARY_CREDENTIAL));
+        for (String catalog : List.of("lake", "gigahog")) {
+            assertThat(session.toConnectorSession(createRootCatalogHandle(new CatalogName(catalog), new CatalogVersion("test"))).getIdentity().getExtraCredentials())
+                    .isEqualTo(ImmutableMap.of(
+                            CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
+                            CALLER_TOKEN_TYPE_CREDENTIAL, "urn:ietf:params:oauth:token-type:access_token",
+                            "storage_token", FIRST_ORDINARY_CREDENTIAL));
+        }
+        // Any other catalog, such as a JDBC catalog reading a named credential, and a
+        // session of no catalog, get none of it
+        for (String catalog : List.of("postgresql", "lakehouse", "lak")) {
+            assertThat(session.toConnectorSession(createRootCatalogHandle(new CatalogName(catalog), new CatalogVersion("test"))).getIdentity().getExtraCredentials())
+                    .isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
+        }
+        assertThat(session.toConnectorSession().getIdentity().getExtraCredentials())
+                .isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
+
+        // A token forwarded to no catalog list at all reaches none
+        Session unlisted = callerCredentialSession("example.alice", ImmutableMap.of(
+                CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
+                CALLER_TOKEN_TYPE_CREDENTIAL, "urn:ietf:params:oauth:token-type:access_token"));
+        assertThat(unlisted.toConnectorSession(createRootCatalogHandle(new CatalogName("lake"), new CatalogVersion("test"))).getIdentity().getExtraCredentials())
+                .isEmpty();
+    }
+
+    private static Map<String, String> without(Map<String, String> credentials, Set<String> names)
+    {
+        return credentials.entrySet().stream()
+                .filter(entry -> !names.contains(entry.getKey()))
+                .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+    }
+
     private static List<Session> callerCredentialSessions()
     {
         Session firstCaller = callerCredentialSession("example.alice", ImmutableMap.of(
                 CALLER_JWT_CREDENTIAL, FIRST_CALLER_JWT,
                 CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
                 CALLER_TOKEN_TYPE_CREDENTIAL, "urn:ietf:params:oauth:token-type:jwt",
+                CALLER_TOKEN_CATALOGS_CREDENTIAL, "hoglake",
                 "storage_token", FIRST_ORDINARY_CREDENTIAL));
         Session secondCaller = callerCredentialSession("example.bob", ImmutableMap.of(
                 CALLER_JWT_CREDENTIAL, SECOND_CALLER_JWT,

@@ -58,6 +58,7 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
+import static io.trino.server.security.ProtectedCredentials.forCatalog;
 import static io.trino.server.security.ProtectedCredentials.withoutCallerBoundCredentials;
 import static io.trino.spi.StandardErrorCode.CATALOG_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_FOUND;
@@ -558,7 +559,7 @@ public final class Session
 
     public ConnectorSession toConnectorSession()
     {
-        return new FullConnectorSession(this, connectorSessionIdentity().toConnectorIdentity());
+        return new FullConnectorSession(this, forCatalog(connectorSessionIdentity(), Optional.empty()).toConnectorIdentity());
     }
 
     public ConnectorSession toConnectorSession(CatalogHandle catalogHandle)
@@ -568,7 +569,7 @@ public final class Session
         String catalogName = catalogHandle.getCatalogName().toString();
         return new FullConnectorSession(
                 this,
-                connectorSessionIdentity().toConnectorIdentity(catalogName),
+                forCatalog(connectorSessionIdentity(), Optional.of(catalogName)).toConnectorIdentity(catalogName),
                 catalogProperties.getOrDefault(catalogName, ImmutableMap.of()),
                 catalogHandle,
                 catalogName,

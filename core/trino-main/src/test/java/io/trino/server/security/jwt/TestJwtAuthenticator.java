@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.units.Duration;
 import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.security.Keys;
+import io.trino.server.security.CallerTokenForwardingConfig;
 import io.trino.server.security.UserMappingException;
 import io.trino.spi.security.BasicPrincipal;
 import io.trino.spi.security.Identity;
@@ -27,6 +28,7 @@ import javax.crypto.SecretKey;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 
 import static io.trino.server.security.jwt.JwtUtil.newJwtBuilder;
@@ -52,12 +54,28 @@ public class TestJwtAuthenticator
         assertThat(forwarded.getPrincipal()).contains(new BasicPrincipal("alice"));
         assertThat(forwarded.getExtraCredentials()).isEqualTo(ImmutableMap.of(
                 "internal$caller_token", token,
-                "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt"));
+                "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt",
+                "internal$caller_token_catalogs", "lake,gigahog"));
         assertThat(forwarded.toString()).doesNotContain(token);
 
         Identity notForwarded = createIdentity(new JwtAuthenticatorConfig(), token).orElseThrow();
         assertThat(notForwarded.getUser()).isEqualTo("alice");
         assertThat(notForwarded.getExtraCredentials()).isEmpty();
+
+        // Forwarded to no catalog: nothing is attached
+        Identity toNoCatalog = new JwtAuthenticator(new JwtAuthenticatorConfig().setForwardToken(true), new CallerTokenForwardingConfig(), _ -> KEY, Clock.fixed(NOW, UTC))
+                .createIdentity(token).orElseThrow();
+        assertThat(toNoCatalog.getExtraCredentials()).isEmpty();
+    }
+
+    @Test
+    public void testTokenWithoutExpirationIsNotForwarded()
+            throws UserMappingException
+    {
+        // It still authenticates, but would act as the user indefinitely if forwarded
+        Identity identity = createIdentity(new JwtAuthenticatorConfig().setForwardToken(true), token(Optional.empty())).orElseThrow();
+        assertThat(identity.getUser()).isEqualTo("alice");
+        assertThat(identity.getExtraCredentials()).isEmpty();
     }
 
     @Test
@@ -91,7 +109,7 @@ public class TestJwtAuthenticator
     private static Optional<Identity> createIdentity(JwtAuthenticatorConfig config, String token)
             throws UserMappingException
     {
-        JwtAuthenticator authenticator = new JwtAuthenticator(config, _ -> KEY, Clock.fixed(NOW, UTC));
+        JwtAuthenticator authenticator = new JwtAuthenticator(config, new CallerTokenForwardingConfig().setCatalogs(List.of("lake", "GigaHog")), _ -> KEY, Clock.fixed(NOW, UTC));
         return authenticator.createIdentity(token);
     }
 }

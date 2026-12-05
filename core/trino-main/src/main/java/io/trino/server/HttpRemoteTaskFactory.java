@@ -14,11 +14,13 @@
 package io.trino.server;
 
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.RateLimiter;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
 import io.airlift.http.client.HttpClient;
 import io.airlift.json.JsonCodec;
+import io.airlift.log.Logger;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
@@ -63,6 +65,8 @@ import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 public class HttpRemoteTaskFactory
         implements RemoteTaskFactory
 {
+    private static final Logger log = Logger.get(HttpRemoteTaskFactory.class);
+
     private final HttpClient httpClient;
     private final LocationFactory locationFactory;
     private final JsonCodec<TaskStatus> taskStatusCodec;
@@ -82,6 +86,10 @@ public class HttpRemoteTaskFactory
     private final Tracer tracer;
     private final RemoteTaskStats stats;
     private final DynamicFilterService dynamicFilterService;
+    // This node: only its own tasks may receive the caller-token credentials
+    private final InternalNode currentNode;
+    @SuppressWarnings("UnstableApiUsage")
+    private final RateLimiter impostorWarning = RateLimiter.create(1.0 / 60);
 
     @Inject
     public HttpRemoteTaskFactory(
@@ -96,8 +104,10 @@ public class HttpRemoteTaskFactory
             JsonCodec<FailTaskRequest> failTaskRequestCoded,
             Tracer tracer,
             RemoteTaskStats stats,
-            DynamicFilterService dynamicFilterService)
+            DynamicFilterService dynamicFilterService,
+            InternalNode currentNode)
     {
+        this.currentNode = requireNonNull(currentNode, "currentNode is null");
         this.httpClient = httpClient;
         this.locationFactory = locationFactory;
         this.taskStatusCodec = taskStatusCodec;
@@ -181,6 +191,21 @@ public class HttpRemoteTaskFactory
                 stats,
                 dynamicFilterService,
                 outboundDynamicFilterIds,
-                estimatedMemory);
+                estimatedMemory,
+                isLocalCoordinator(node) ? Optional.of(currentNode.getInternalUri()) : Optional.empty());
+    }
+
+    // The task runs in this coordinator's own process. The whole node, not only its id,
+    // must match: another node announcing this one's id is still another node.
+    private boolean isLocalCoordinator(InternalNode node)
+    {
+        boolean local = currentNode.isCoordinator() && currentNode.equals(node);
+        if (!local && node.isCoordinator() && node.getNodeIdentifier().equals(currentNode.getNodeIdentifier())) {
+            // Rate limited: a node announcing this coordinator's id is a misconfiguration or worse
+            if (impostorWarning.tryAcquire()) {
+                log.warn("Node %s announces this coordinator's id but is not this node (%s); it gets no caller-token credentials", node, currentNode);
+            }
+        }
+        return local;
     }
 }

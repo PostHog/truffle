@@ -30,11 +30,20 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.http.HttpClient;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -47,6 +56,8 @@ import static io.trino.plugin.hoglake.rest.HoglakeCallerTokenExchange.CALLER_TOK
 import static io.trino.plugin.hoglake.rest.HoglakeCallerTokenExchange.CALLER_TOKEN_TYPE_CREDENTIAL;
 import static io.trino.plugin.hoglake.rest.HoglakeCallerTokenExchange.JWT_TOKEN_TYPE;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.time.ZoneOffset.UTC;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -72,6 +83,12 @@ class TestHoglakeCallerTokenExchange
     private volatile long expiresIn = 60;
     // Hoglake accepts only the token of this exchange number
     private volatile int acceptedExchange = 1;
+    // When set, the exchange endpoint holds the first request until it is counted down
+    private volatile CountDownLatch exchangeGate;
+    private final CountDownLatch exchangeEntered = new CountDownLatch(1);
+    private final AtomicBoolean gatedOne = new AtomicBoolean();
+    private volatile String exchangeAnswer;
+    private final ExecutorService serverExecutor = Executors.newCachedThreadPool();
 
     @BeforeEach
     void start()
@@ -85,8 +102,22 @@ class TestHoglakeCallerTokenExchange
                         exchange.getRequestHeaders().getFirst("Content-Type"),
                         exchange.getRequestHeaders().getFirst("Authorization"),
                         parseForm(body)));
+                CountDownLatch gate = exchangeGate;
+                if (gate != null && gatedOne.compareAndSet(false, true)) {
+                    exchangeEntered.countDown();
+                    try {
+                        gate.await();
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 if (exchangeStatus != 200) {
                     respond(exchange, exchangeStatus, exchangeError);
+                    return;
+                }
+                if (exchangeAnswer != null) {
+                    respond(exchange, 200, exchangeAnswer);
                     return;
                 }
                 int number = exchanges.incrementAndGet();
@@ -105,6 +136,7 @@ class TestHoglakeCallerTokenExchange
                 respond(exchange, 201, NAMESPACE);
             }
         });
+        server.setExecutor(serverExecutor);
         server.start();
     }
 
@@ -112,6 +144,7 @@ class TestHoglakeCallerTokenExchange
     void stop()
     {
         server.stop(0);
+        serverExecutor.shutdownNow();
     }
 
     @Test
@@ -243,16 +276,19 @@ class TestHoglakeCallerTokenExchange
             assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
                     .hasMessageContaining("HTTP " + status + " (invalid_grant)")
                     .hasMessageNotContaining(ALICE);
+            ticker.advance(HoglakeCallerTokenExchange.REFUSAL_CACHE_DURATION);
         }
         // An error description or a body that is not an error object is not repeated
         exchangeStatus = 400;
         exchangeError = "{\"error\":\"invalid_grant\",\"error_description\":\"" + ALICE + "\"}";
         assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
                 .hasMessageNotContaining(ALICE);
+        ticker.advance(HoglakeCallerTokenExchange.REFUSAL_CACHE_DURATION);
         exchangeError = ALICE;
         assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
                 .hasMessageEndingWith("HTTP 400")
                 .hasMessageNotContaining(ALICE);
+        ticker.advance(HoglakeCallerTokenExchange.REFUSAL_CACHE_DURATION);
 
         exchangeStatus = 503;
         assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CATALOG_UNAVAILABLE)
@@ -261,6 +297,225 @@ class TestHoglakeCallerTokenExchange
         // A failed exchange is not cached
         exchangeStatus = 200;
         assertThat(exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5))).contains("h1");
+    }
+
+    @Test
+    void onlyAStandardErrorCodeIsRepeated()
+    {
+        HoglakeCallerTokenExchange exchange = exchange();
+        exchangeStatus = 401;
+        // An endpoint that echoes a short opaque token in error
+        String opaque = "opaquevictimtoken32characters123";
+        exchangeError = "{\"error\":\"" + opaque + "\"}";
+        assertRefused(() -> exchange.forCaller(credentials(opaque)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
+                .hasMessageEndingWith("HTTP 401")
+                .hasMessageNotContaining(opaque);
+        for (String code : List.of("invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "invalid_target", "access_denied", "temporarily_unavailable")) {
+            exchangeError = "{\"error\":\"" + code + "\"}";
+            assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
+                    .hasMessageEndingWith("HTTP 401 (" + code + ")");
+            ticker.advance(HoglakeCallerTokenExchange.REFUSAL_CACHE_DURATION);
+        }
+        exchangeError = "{\"error\":\"invalid_grant_extra\"}";
+        assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
+                .hasMessageEndingWith("HTTP 401");
+    }
+
+    @Test
+    void invalidatingAReplacedTokenKeepsTheReplacement()
+    {
+        HoglakeCallerTokenExchange exchange = exchange();
+        HoglakeTokenSource first = exchange.forCaller(credentials(ALICE));
+        assertThat(first.token(Duration.ofSeconds(5))).contains("h1");
+        // Another request replaces the stale h1 with h2 first
+        ticker.advance(Duration.ofSeconds(48));
+        HoglakeTokenSource second = exchange.forCaller(credentials(ALICE));
+        assertThat(second.token(Duration.ofSeconds(5))).contains("h2");
+        // A late 401 for h1 does not drop h2
+        first.invalidate("h1");
+        assertThat(first.token(Duration.ofSeconds(5))).contains("h2");
+        assertThat(exchanges.get()).isEqualTo(2);
+        // A 401 for the current token does
+        first.invalidate("h2");
+        assertThat(first.token(Duration.ofSeconds(5))).contains("h3");
+    }
+
+    @Test
+    void aRequestJoiningAnExchangeWaitsNoLongerThanItsOwnDeadline()
+            throws Exception
+    {
+        HoglakeCallerTokenExchange exchange = exchange();
+        CountDownLatch gate = new CountDownLatch(1);
+        exchangeGate = gate;
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            Future<Optional<String>> leader = executor.submit(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(30)));
+            assertThat(exchangeEntered.await(10, SECONDS)).isTrue();
+
+            long start = System.nanoTime();
+            assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofMillis(200)), HOGLAKE_CATALOG_UNAVAILABLE)
+                    .hasMessageContaining("timed out waiting for a Hoglake access token");
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+
+            // The leader is not affected and its token serves later requests
+            gate.countDown();
+            assertThat(leader.get(10, SECONDS)).contains("h1");
+            assertThat(exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5))).contains("h1");
+            assertThat(exchanges.get()).isEqualTo(1);
+        }
+        finally {
+            exchangeGate = null;
+            gate.countDown();
+        }
+    }
+
+    @Test
+    void aFollowerLeadsWhenItsLeaderIsInterrupted()
+            throws Exception
+    {
+        HoglakeCallerTokenExchange exchange = exchange();
+        CountDownLatch gate = new CountDownLatch(1);
+        exchangeGate = gate;
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            Future<Optional<String>> leader = executor.submit(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(30)));
+            assertThat(exchangeEntered.await(10, SECONDS)).isTrue();
+            Future<Optional<String>> follower = executor.submit(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(20)));
+            // The follower has joined the leader's exchange before the leader is interrupted
+            awaitJoiners(exchange, 1);
+            assertThat(exchangeRequests).hasSize(1);
+
+            leader.cancel(true);
+            // The follower, with time left, leads its own exchange rather than inherit the interruption
+            assertThat(follower.get(15, SECONDS)).contains("h1");
+            assertThat(exchangeRequests).hasSize(2);
+        }
+        finally {
+            exchangeGate = null;
+            gate.countDown();
+        }
+    }
+
+    @Test
+    void aFollowerSharesItsLeadersRefusal()
+            throws Exception
+    {
+        HoglakeCallerTokenExchange exchange = exchange();
+        CountDownLatch gate = new CountDownLatch(1);
+        exchangeGate = gate;
+        exchangeStatus = 401;
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            Future<Optional<String>> leader = executor.submit(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(30)));
+            assertThat(exchangeEntered.await(10, SECONDS)).isTrue();
+            Future<Optional<String>> follower = executor.submit(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(20)));
+            awaitJoiners(exchange, 1);
+            gate.countDown();
+            for (Future<Optional<String>> request : List.of(leader, follower)) {
+                assertThatThrownBy(() -> request.get(15, SECONDS))
+                        .cause()
+                        .isInstanceOfSatisfying(TrinoException.class, exception -> assertThat(exception.getErrorCode()).isEqualTo(HOGLAKE_CALLER_TOKEN_REFUSED.toErrorCode()));
+            }
+            // The refusal is about the token: the follower does not ask again
+            assertThat(exchangeRequests).hasSize(1);
+        }
+        finally {
+            exchangeGate = null;
+            gate.countDown();
+        }
+    }
+
+    @Test
+    void aRefusalIsRememberedBriefly()
+    {
+        HoglakeCallerTokenExchange exchange = exchange();
+        exchangeStatus = 403;
+        assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
+                .hasMessageContaining("HTTP 403 (invalid_grant)");
+        // A refused user's next queries are answered without asking the endpoint
+        ticker.advance(HoglakeCallerTokenExchange.REFUSAL_CACHE_DURATION.minusMillis(1));
+        assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
+                .hasMessageContaining("HTTP 403 (invalid_grant)")
+                .hasMessageNotContaining(ALICE);
+        assertThat(exchangeRequests).hasSize(1);
+        // Another caller is not affected
+        exchangeStatus = 200;
+        assertThat(exchange.forCaller(credentials(BOB)).token(Duration.ofSeconds(5))).contains("h1");
+        // After the window the endpoint decides again
+        ticker.advance(Duration.ofMillis(1));
+        assertThat(exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5))).contains("h2");
+        assertThat(exchangeRequests).hasSize(3);
+    }
+
+    @Test
+    void onlyAStandardRefusalIsRemembered()
+    {
+        HoglakeCallerTokenExchange exchange = exchange();
+        exchangeStatus = 401;
+        // No OAuth error code: maybe a proxy, not a decision about the token
+        exchangeError = "<html>unauthorized</html>";
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
+                    .hasMessageEndingWith("HTTP 401");
+        }
+        assertThat(exchangeRequests).hasSize(2);
+    }
+
+    @Test
+    void anExchangedTokenIsNotReusedPastTheSubjectTokensExp()
+    {
+        Instant now = Instant.parse("2026-12-04T12:00:00Z");
+        HoglakeCallerTokenExchange exchange = new HoglakeCallerTokenExchange(
+                exchangeUri(), "hoglake-test", HttpClient.newHttpClient(), ticker, Clock.fixed(now, UTC), HoglakeCallerTokenExchange.MAX_CACHED_TOKENS);
+        // A JWT subject with 20 s left; the 60 s exchanged token would otherwise be reused for 48 s
+        String subject = jwt("{\"sub\":\"alice\",\"exp\":" + now.plusSeconds(20).getEpochSecond() + "}");
+        HoglakeTokenSource alice = exchange.forCaller(credentials(subject, JWT_TOKEN_TYPE));
+        assertThat(alice.token(Duration.ofSeconds(5))).contains("h1");
+        ticker.advance(Duration.ofSeconds(19));
+        assertThat(alice.token(Duration.ofSeconds(5))).contains("h1");
+        ticker.advance(Duration.ofSeconds(1));
+        assertThat(alice.token(Duration.ofSeconds(5))).contains("h2");
+
+        // An opaque subject keeps the exchanged token's own reuse
+        HoglakeTokenSource opaque = exchange.forCaller(credentials("opaque-access-token", ACCESS_TOKEN_TYPE));
+        assertThat(opaque.token(Duration.ofSeconds(5))).contains("h3");
+        ticker.advance(Duration.ofSeconds(47));
+        assertThat(opaque.token(Duration.ofSeconds(5))).contains("h3");
+    }
+
+    private static String jwt(String payload)
+    {
+        Base64.Encoder encoder = Base64.getUrlEncoder().withoutPadding();
+        return encoder.encodeToString("{\"alg\":\"RS256\"}".getBytes(UTF_8)) + "." + encoder.encodeToString(payload.getBytes(UTF_8)) + ".c2lnbmF0dXJl";
+    }
+
+    @Test
+    void theAnswerMustBeABearerAccessToken()
+    {
+        HoglakeCallerTokenExchange exchange = exchange();
+        for (String answer : List.of(
+                "{\"access_token\":\"h9\",\"token_type\":\"N_A\",\"expires_in\":60}",
+                "{\"access_token\":\"h9\",\"expires_in\":60}",
+                "{\"access_token\":\"h9\",\"token_type\":\"Bearer\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:jwt\",\"expires_in\":60}",
+                "{\"access_token\":\"h9\",\"token_type\":\"Bearer\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:refresh_token\",\"expires_in\":60}")) {
+            exchangeAnswer = answer;
+            assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CATALOG_UNAVAILABLE)
+                    .hasMessageContaining("not a bearer access token")
+                    .hasMessageNotContaining("h9");
+        }
+        // The type is case-insensitive, and the issued type optional
+        exchangeAnswer = "{\"access_token\":\"h9\",\"token_type\":\"bearer\",\"expires_in\":60}";
+        assertThat(exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5))).contains("h9");
+    }
+
+    @Test
+    void messagesNameTheEndpointWithoutItsQuery()
+    {
+        HoglakeCallerTokenExchange exchange = new HoglakeCallerTokenExchange(
+                URI.create(exchangeUri() + "?key=s3cret"), "hoglake-test", HttpClient.newHttpClient(), ticker, HoglakeCallerTokenExchange.MAX_CACHED_TOKENS);
+        exchangeStatus = 403;
+        assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED)
+                .hasMessageContaining(exchangeUri().toString())
+                .hasMessageNotContaining("s3cret");
+        assertThat(HoglakeCallerTokenExchange.displayUri(URI.create("https://user:pw@issuer.example:8443/a/b?c=d#e")))
+                .isEqualTo("https://issuer.example:8443/a/b");
     }
 
     @Test
@@ -279,6 +534,16 @@ class TestHoglakeCallerTokenExchange
         assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CATALOG_UNAVAILABLE)
                 .hasMessageNotContaining(ALICE)
                 .hasNoCause();
+    }
+
+    private static void awaitJoiners(HoglakeCallerTokenExchange exchange, int joiners)
+            throws InterruptedException
+    {
+        long deadline = System.nanoTime() + SECONDS.toNanos(10);
+        while (exchange.joiners() < joiners) {
+            assertThat(System.nanoTime() - deadline).as("requests joined").isNegative();
+            Thread.sleep(10);
+        }
     }
 
     private static AbstractThrowableAssert<?, ? extends Throwable> assertRefused(ThrowingCallable call, ErrorCodeSupplier errorCode)

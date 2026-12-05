@@ -812,6 +812,9 @@ public interface ConnectorMetadata
     /**
      * Cleanup after a query. This is the very last notification after the query finishes, whether it succeeds or fails.
      * An exception thrown in this method will not affect the result of the query.
+     * <p>
+     * It is not called for a catalog whose {@link #beginQuery} threw: the query never began there. A later access to
+     * the catalog in the same query calls {@link #beginQuery} again.
      */
     default void cleanupQuery(ConnectorSession session) {}
 

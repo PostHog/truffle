@@ -13,11 +13,14 @@
  */
 package io.trino.server.security;
 
+import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.spi.security.Identity;
 
+import java.util.Collection;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -46,6 +49,16 @@ public final class ProtectedCredentials
      */
     public static final String CALLER_TOKEN_TYPE = "internal$caller_token_type";
 
+    /**
+     * The catalogs, comma separated, whose connector sessions receive {@link #CALLER_TOKEN}
+     * ({@code http-server.authentication.forward-token.catalogs}). Always attached with
+     * it, and never itself given to a connector.
+     */
+    public static final String CALLER_TOKEN_CATALOGS = "internal$caller_token_catalogs";
+
+    private static final Set<String> CALLER_TOKEN_CREDENTIALS = ImmutableSet.of(CALLER_TOKEN, CALLER_TOKEN_TYPE, CALLER_TOKEN_CATALOGS);
+    private static final Splitter CATALOG_SPLITTER = Splitter.on(',').omitEmptyStrings();
+
     public static final String ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
     public static final String JWT_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:jwt";
 
@@ -53,21 +66,54 @@ public final class ProtectedCredentials
      * Credentials that belong to the authenticated user only, and are removed from
      * any identity whose effective or original user differs from it.
      */
-    public static final Set<String> CALLER_BOUND = ImmutableSet.of(HOGLAKE_SESSION_JWT, CALLER_TOKEN, CALLER_TOKEN_TYPE);
+    public static final Set<String> CALLER_BOUND = ImmutableSet.of(HOGLAKE_SESSION_JWT, CALLER_TOKEN, CALLER_TOKEN_TYPE, CALLER_TOKEN_CATALOGS);
 
     /**
-     * Credentials only the coordinator uses, never sent to workers in a task update.
+     * Credentials only the coordinator uses, never sent to workers in a task update. A
+     * task of the coordinator's own process receives them; its sessions still give the
+     * caller token only to the catalogs it is forwarded to.
      */
-    public static final Set<String> COORDINATOR_ONLY = ImmutableSet.of(CALLER_TOKEN, CALLER_TOKEN_TYPE);
+    public static final Set<String> COORDINATOR_ONLY = CALLER_TOKEN_CREDENTIALS;
 
     private ProtectedCredentials() {}
 
     /**
-     * The credentials that forward {@code token} of the RFC 8693 {@code tokenType}.
+     * The credentials that forward {@code token} of the RFC 8693 {@code tokenType} to the
+     * connector sessions of {@code catalogs}; none when no catalog is to receive it.
      */
-    public static Map<String, String> callerToken(String token, String tokenType)
+    public static Map<String, String> callerToken(String token, String tokenType, Collection<String> catalogs)
     {
-        return ImmutableMap.of(CALLER_TOKEN, token, CALLER_TOKEN_TYPE, tokenType);
+        if (catalogs.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        return ImmutableMap.of(CALLER_TOKEN, token, CALLER_TOKEN_TYPE, tokenType, CALLER_TOKEN_CATALOGS, String.join(",", catalogs));
+    }
+
+    /**
+     * The identity without the forwarded caller token, for code that must never see it,
+     * such as system access control.
+     */
+    public static Identity withoutCallerToken(Identity identity)
+    {
+        return forCatalog(identity, Optional.empty());
+    }
+
+    /**
+     * The identity a connector session of {@code catalog}, or of no catalog, is given: it
+     * keeps the forwarded caller token only for a catalog it is forwarded to, and never
+     * the list of those catalogs.
+     */
+    public static Identity forCatalog(Identity identity, Optional<String> catalog)
+    {
+        Map<String, String> credentials = identity.getExtraCredentials();
+        if (credentials.keySet().stream().noneMatch(CALLER_TOKEN_CREDENTIALS::contains)) {
+            return identity;
+        }
+        boolean forwarded = catalog.isPresent() &&
+                CATALOG_SPLITTER.splitToList(credentials.getOrDefault(CALLER_TOKEN_CATALOGS, "")).contains(catalog.get());
+        return Identity.from(identity)
+                .withExtraCredentials(without(credentials, forwarded ? ImmutableSet.of(CALLER_TOKEN_CATALOGS) : CALLER_TOKEN_CREDENTIALS))
+                .build();
     }
 
     public static boolean hasCallerBoundCredentials(Identity identity)
@@ -83,6 +129,24 @@ public final class ProtectedCredentials
         return Identity.from(identity)
                 .withExtraCredentials(without(identity.getExtraCredentials(), CALLER_BOUND))
                 .build();
+    }
+
+    /**
+     * The credentials of a task update: all of them for a task in this coordinator's own
+     * process, and without {@link #COORDINATOR_ONLY} for any other node.
+     */
+    public static Map<String, String> taskCredentials(Map<String, String> extraCredentials, boolean localCoordinatorTask)
+    {
+        return localCoordinatorTask ? extraCredentials : workerCredentials(extraCredentials);
+    }
+
+    /**
+     * The credentials a task's session is built with on the receiving node: on a worker,
+     * never {@link #COORDINATOR_ONLY}, whatever the task update carries.
+     */
+    public static Map<String, String> receivedTaskCredentials(Map<String, String> extraCredentials, boolean coordinator)
+    {
+        return coordinator ? extraCredentials : workerCredentials(extraCredentials);
     }
 
     public static Map<String, String> workerCredentials(Map<String, String> extraCredentials)

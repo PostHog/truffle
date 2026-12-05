@@ -123,7 +123,7 @@ import static io.trino.execution.TaskInfo.createInitialTask;
 import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskStatus.failWith;
 import static io.trino.server.remotetask.RequestErrorTracker.logError;
-import static io.trino.server.security.ProtectedCredentials.workerCredentials;
+import static io.trino.server.security.ProtectedCredentials.taskCredentials;
 import static io.trino.spi.HostAddress.fromUri;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_ERROR;
@@ -145,6 +145,9 @@ public final class HttpRemoteTask
     private final Session session;
     private final Span stageSpan;
     private final String nodeId;
+    // This coordinator's internal URI when the task was created for its own node: the
+    // caller-token credentials go only to an update whose URI is still that node
+    private final Optional<URI> localCoordinatorUri;
     private final AtomicBoolean speculative;
     private final PlanFragment planFragment;
     private final Map<PlanNodeId, ConnectorTableCredentials> tableCredentials;
@@ -244,7 +247,8 @@ public final class HttpRemoteTask
             RemoteTaskStats stats,
             DynamicFilterService dynamicFilterService,
             Set<DynamicFilterId> outboundDynamicFilterIds,
-            Optional<DataSize> estimatedMemory)
+            Optional<DataSize> estimatedMemory,
+            Optional<URI> localCoordinatorUri)
     {
         requireNonNull(session, "session is null");
         requireNonNull(stageSpan, "stageSpan is null");
@@ -269,6 +273,7 @@ public final class HttpRemoteTask
             this.session = session;
             this.stageSpan = stageSpan;
             this.nodeId = node.getNodeIdentifier();
+            this.localCoordinatorUri = requireNonNull(localCoordinatorUri, "localCoordinatorUri is null");
             this.speculative = new AtomicBoolean(speculative);
             this.planFragment = planFragment;
             this.tableCredentials = ImmutableMap.copyOf(tableCredentials);
@@ -778,9 +783,10 @@ public final class HttpRemoteTask
         VersionedDynamicFilterDomains dynamicFilterDomains = outboundDynamicFiltersCollector.acknowledgeAndGetNewDomains(sentDynamicFiltersVersion.get());
 
         Optional<PlanFragment> fragment = sendPlan.get() ? Optional.of(planFragment) : Optional.empty();
+        URI updateUri = getHttpUriBuilder(taskStatus).build();
         TaskUpdateRequest updateRequest = new TaskUpdateRequest(
                 session.toSessionRepresentation(),
-                workerCredentials(session.getIdentity().getExtraCredentials()),
+                taskCredentials(session.getIdentity().getExtraCredentials(), isLocalCoordinator(updateUri)),
                 stageSpan,
                 fragment,
                 tableCredentials,
@@ -804,9 +810,8 @@ public final class HttpRemoteTask
             stats.updateWithDynamicFilterBytes(taskUpdateRequestJson.length);
         }
 
-        HttpUriBuilder uriBuilder = getHttpUriBuilder(taskStatus);
         Request request = preparePost()
-                .setUri(uriBuilder.build())
+                .setUri(updateUri)
                 .setHeader(CONTENT_TYPE, MediaType.JSON_UTF_8.toString())
                 .setBodyGenerator(createStaticBodyGenerator(taskUpdateRequestJson))
                 .setSpanBuilder(createSpanBuilder("task-update", span))
@@ -1195,6 +1200,17 @@ public final class HttpRemoteTask
                 }
             }
         }
+    }
+
+    // Decided for each update, from the URI it is sent to: a task whose location no
+    // longer is this coordinator's own address gets no caller-token credentials
+    private boolean isLocalCoordinator(URI updateUri)
+    {
+        return localCoordinatorUri
+                .map(local -> Objects.equals(local.getScheme(), updateUri.getScheme()) &&
+                        Objects.equals(local.getHost(), updateUri.getHost()) &&
+                        local.getPort() == updateUri.getPort())
+                .orElse(false);
     }
 
     private HttpUriBuilder getHttpUriBuilder(TaskStatus taskStatus)

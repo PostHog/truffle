@@ -19,6 +19,8 @@ import io.airlift.units.DataSize;
 import io.trino.plugin.hoglake.rest.HoglakeTokenSource;
 import org.junit.jupiter.api.Test;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -52,7 +54,8 @@ class TestHoglakeConfig
                 .setAuthAudience("hoglake")
                 .setAuthToken(null)
                 .setAuthTokenFile(null)
-                .setAuthCallerExchangeUri(null));
+                .setAuthCallerExchangeUri(null)
+                .setAuthCallerExchangeAllowInsecureHttp(false));
     }
 
     @Test
@@ -74,7 +77,8 @@ class TestHoglakeConfig
                         .put("hoglake.auth.audience", "hoglake-dev")
                         .put("hoglake.auth.token", "eyJhbGciOiJFUzI1NiJ9.e30.sig")
                         .put("hoglake.auth.token-file", "/etc/trino/hoglake.token")
-                        .put("hoglake.auth.caller-exchange-uri", "https://issuer.example/oauth/token-exchange")
+                        .put("hoglake.auth.caller-exchange-uri", "http://hogtower.hogtower.svc.cluster.local:8083/internal/gigahog/trino-token")
+                        .put("hoglake.auth.caller-exchange-allow-insecure-http", "true")
                         .buildOrThrow(),
                 new HoglakeConfig()
                         .setUri("http://localhost:8080")
@@ -92,7 +96,8 @@ class TestHoglakeConfig
                         .setAuthAudience("hoglake-dev")
                         .setAuthToken("eyJhbGciOiJFUzI1NiJ9.e30.sig")
                         .setAuthTokenFile("/etc/trino/hoglake.token")
-                        .setAuthCallerExchangeUri("https://issuer.example/oauth/token-exchange"));
+                        .setAuthCallerExchangeUri("http://hogtower.hogtower.svc.cluster.local:8083/internal/gigahog/trino-token")
+                        .setAuthCallerExchangeAllowInsecureHttp(true));
     }
 
     @Test
@@ -187,6 +192,78 @@ class TestHoglakeConfig
         assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "file:///tmp/exchange")))
                 .isInstanceOf(RuntimeException.class)
                 .hasStackTraceContaining("Invalid hoglake.auth.caller-exchange-uri");
+    }
+
+    @Test
+    void callerExchangeUriCarriesNoUserInformation()
+    {
+        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "https://user:s3cret@issuer.example:8443/oauth/exchange?key=k3y")))
+                .isInstanceOf(RuntimeException.class)
+                .hasStackTraceContaining("'https://issuer.example:8443/oauth/exchange': must not contain user information")
+                .satisfies(failure -> assertThat(stackTrace(failure)).doesNotContain("s3cret").doesNotContain("k3y"));
+        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "ftp://user:s3cret@issuer.example/x")))
+                .satisfies(failure -> assertThat(stackTrace(failure)).contains("must be an http(s) URL with a host").doesNotContain("s3cret"));
+    }
+
+    @Test
+    void callerExchangeUriHasNoQueryOrFragment()
+    {
+        for (String uri : List.of(
+                "https://issuer.example/oauth/exchange?key=s3cret",
+                "https://issuer.example/oauth/exchange#s3cret",
+                "https://issuer.example/oauth/exchange?")) {
+            assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", uri)))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasStackTraceContaining("'https://issuer.example/oauth/exchange': must not contain a query or fragment")
+                    .satisfies(failure -> assertThat(stackTrace(failure)).doesNotContain("s3cret"));
+        }
+    }
+
+    @Test
+    void insecureHttpOptInNeedsAnHttpExchangeUri()
+    {
+        for (Map<String, String> properties : List.of(
+                Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-allow-insecure-http", "true"),
+                Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "https://issuer.example/oauth/exchange", "hoglake.auth.caller-exchange-allow-insecure-http", "true"))) {
+            assertThatThrownBy(() -> parse(properties))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasStackTraceContaining("hoglake.auth.caller-exchange-allow-insecure-http=true requires an http hoglake.auth.caller-exchange-uri");
+        }
+    }
+
+    private static String stackTrace(Throwable failure)
+    {
+        StringWriter writer = new StringWriter();
+        failure.printStackTrace(new PrintWriter(writer));
+        return writer.toString();
+    }
+
+    @Test
+    void callerExchangeRequiresHttpsBeyondLoopback()
+    {
+        // The exchange carries the caller's own bearer token
+        for (String uri : List.of(
+                "http://issuer.example/oauth/token-exchange",
+                "http://10.0.0.1:8083/internal/gigahog/trino-token",
+                "http://hogtower.hogtower.svc.cluster.local:8083/internal/gigahog/trino-token",
+                "http://127.example/oauth/token-exchange")) {
+            assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", uri)))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasStackTraceContaining("must be an https URL, or http only to a loopback host");
+            // Only with the explicit opt-in, for an endpoint on a trusted, encrypted network
+            assertThat(parse(Map.of(
+                    "hoglake.uri", "http://h:1",
+                    "hoglake.auth.caller-exchange-uri", uri,
+                    "hoglake.auth.caller-exchange-allow-insecure-http", "true")).getAuthCallerExchangeUri()).contains(uri);
+        }
+        for (String uri : List.of(
+                "https://issuer.example/oauth/token-exchange",
+                "http://localhost:8083/oauth/token-exchange",
+                "http://127.0.0.1:8083/oauth/token-exchange",
+                "http://127.1.2.3/oauth/token-exchange",
+                "http://[::1]:8083/oauth/token-exchange")) {
+            assertThat(parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", uri)).getAuthCallerExchangeUri()).contains(uri);
+        }
     }
 
     @Test

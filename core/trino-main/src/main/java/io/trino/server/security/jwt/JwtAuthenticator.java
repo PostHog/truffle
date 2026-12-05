@@ -15,12 +15,14 @@ package io.trino.server.security.jwt;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.JwtParserBuilder;
 import io.jsonwebtoken.Locator;
 import io.trino.server.security.AbstractBearerAuthenticator;
 import io.trino.server.security.AuthenticationException;
+import io.trino.server.security.CallerTokenForwardingConfig;
 import io.trino.server.security.UserMapping;
 import io.trino.server.security.UserMappingException;
 import io.trino.spi.security.BasicPrincipal;
@@ -32,6 +34,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 
 import static io.jsonwebtoken.Claims.AUDIENCE;
@@ -45,23 +48,27 @@ import static java.util.Objects.requireNonNull;
 public class JwtAuthenticator
         extends AbstractBearerAuthenticator
 {
+    private static final Logger log = Logger.get(JwtAuthenticator.class);
+
     private final JwtParser jwtParser;
     private final String principalField;
     private final UserMapping userMapping;
     private final Optional<String> requiredAudience;
     private final boolean forwardToken;
+    private final List<String> forwardToCatalogs;
     private final Duration minRemainingLifetime;
     private final Clock clock;
 
     @Inject
-    public JwtAuthenticator(JwtAuthenticatorConfig config, @ForJwt Locator<Key> signingKeyLocator)
+    public JwtAuthenticator(JwtAuthenticatorConfig config, CallerTokenForwardingConfig forwardingConfig, @ForJwt Locator<Key> signingKeyLocator)
     {
-        this(config, signingKeyLocator, Clock.systemUTC());
+        this(config, forwardingConfig, signingKeyLocator, Clock.systemUTC());
     }
 
     @VisibleForTesting
-    JwtAuthenticator(JwtAuthenticatorConfig config, Locator<Key> signingKeyLocator, Clock clock)
+    JwtAuthenticator(JwtAuthenticatorConfig config, CallerTokenForwardingConfig forwardingConfig, Locator<Key> signingKeyLocator, Clock clock)
     {
+        forwardToCatalogs = forwardingConfig.getCatalogs();
         principalField = config.getPrincipalField();
         requiredAudience = Optional.ofNullable(config.getRequiredAudience());
         forwardToken = config.isForwardToken();
@@ -98,8 +105,14 @@ public class JwtAuthenticator
         }
         Identity.Builder identity = Identity.forUser(userMapping.mapUser(principal.get()))
                 .withPrincipal(new BasicPrincipal(principal.get()));
-        if (forwardToken) {
-            identity.withAdditionalExtraCredentials(callerToken(token, JWT_TOKEN_TYPE));
+        // A token without exp is never forwarded: it would act as the user indefinitely
+        // wherever it is sent. Authentication itself is unchanged, and a catalog that acts
+        // as the caller then fails closed for want of a token.
+        if (forwardToken && claims.getExpiration() != null) {
+            identity.withAdditionalExtraCredentials(callerToken(token, JWT_TOKEN_TYPE, forwardToCatalogs));
+        }
+        else if (forwardToken) {
+            log.debug("Not forwarding a JWT without an exp claim");
         }
         return Optional.of(identity.build());
     }

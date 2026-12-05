@@ -15,6 +15,7 @@ package io.trino.server.security.oauth2;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.Duration;
+import io.trino.server.security.CallerTokenForwardingConfig;
 import io.trino.server.security.UserMappingException;
 import io.trino.server.security.oauth2.TokenPairSerializer.TokenPair;
 import io.trino.spi.security.BasicPrincipal;
@@ -25,6 +26,7 @@ import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -37,9 +39,11 @@ public class TestOAuth2Authenticator
 {
     private static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
     private static final String ACCESS_TOKEN = "synthetic.access-token.signature";
+    private static final CallerTokenForwardingConfig TO_LAKE = new CallerTokenForwardingConfig().setCatalogs(List.of("lake"));
     private static final Map<String, String> FORWARDED = ImmutableMap.of(
             "internal$caller_token", ACCESS_TOKEN,
-            "internal$caller_token_type", "urn:ietf:params:oauth:token-type:access_token");
+            "internal$caller_token_type", "urn:ietf:params:oauth:token-type:access_token",
+            "internal$caller_token_catalogs", "lake");
 
     @Test
     public void testAccessTokenForwardedOnlyWhenEnabled()
@@ -56,6 +60,10 @@ public class TestOAuth2Authenticator
         Identity notForwarded = createIdentity(new OAuth2Config(), ACCESS_TOKEN_ONLY_SERIALIZER, claims, ACCESS_TOKEN).orElseThrow();
         assertThat(notForwarded.getUser()).isEqualTo("alice");
         assertThat(notForwarded.getExtraCredentials()).isEmpty();
+
+        // Forwarded to no catalog: nothing is attached
+        Identity toNoCatalog = createIdentity(new OAuth2Config().setForwardAccessToken(true), new CallerTokenForwardingConfig(), ACCESS_TOKEN_ONLY_SERIALIZER, claims, ACCESS_TOKEN).orElseThrow();
+        assertThat(toNoCatalog.getExtraCredentials()).isEmpty();
     }
 
     @Test
@@ -129,10 +137,17 @@ public class TestOAuth2Authenticator
     private static Optional<Identity> createIdentity(OAuth2Config config, TokenPairSerializer serializer, Map<String, Object> claims, String bearer)
             throws UserMappingException
     {
+        return createIdentity(config, TO_LAKE, serializer, claims, bearer);
+    }
+
+    private static Optional<Identity> createIdentity(OAuth2Config config, CallerTokenForwardingConfig forwardingConfig, TokenPairSerializer serializer, Map<String, Object> claims, String bearer)
+            throws UserMappingException
+    {
         OAuth2Client client = new StaticClaimsClient(claims);
         OAuth2Authenticator authenticator = new OAuth2Authenticator(
                 client,
                 config,
+                forwardingConfig,
                 new TokenRefresher(serializer, new NoOpTokenHandler(), client),
                 serializer,
                 () -> new OAuth2ServerConfigProvider.OAuth2ServerConfig(
