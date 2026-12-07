@@ -16,16 +16,21 @@ package io.trino.server.security;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.configuration.secrets.SecretsResolver;
+import io.trino.server.ComponentRevision;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.BasicPrincipal;
+import io.trino.spi.security.LoadedConfiguration;
 import io.trino.spi.security.PasswordAuthenticator;
 import io.trino.spi.security.PasswordAuthenticatorFactory;
+import io.trino.spi.security.SupportedConfigurationFormat;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.Principal;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static java.nio.file.Files.createTempFile;
 import static java.util.Objects.requireNonNull;
@@ -56,6 +61,106 @@ public class TestPasswordAuthenticatorManager
         assertThat(login(authenticators, "password1")).isTrue();
         assertThat(login(authenticators, "password2")).isTrue();
         assertThat(login(authenticators, "wrong_password")).isFalse();
+    }
+
+    @Test
+    public void testSupportedFormatIsReportedBesideTheLoadedRevision()
+            throws Exception
+    {
+        PasswordAuthenticatorManager manager = loadedManager(ImmutableMap.of(
+                "plain", (user, _) -> new BasicPrincipal(user),
+                "versioned", new VersionedAuthenticator(Optional.of("2"), "sha256:abc"),
+                "unloadable", new VersionedAuthenticator(Optional.of("2"), null),
+                "unversioned", new VersionedAuthenticator(Optional.empty(), "sha256:def")));
+
+        assertThat(manager.supportedFormats()).containsExactly(
+                new ComponentRevision("password-file-format", "versioned", "2", null),
+                new ComponentRevision("password-file-format", "unloadable", "2", null));
+        assertThat(manager.loadedRevisions()).containsExactly(
+                new ComponentRevision("password-authenticator", "plain", null, "COMPONENT_DOES_NOT_REPORT"),
+                new ComponentRevision("password-authenticator", "versioned", "sha256:abc", null),
+                new ComponentRevision("password-authenticator", "unloadable", null, "COMPONENT_UNAVAILABLE"),
+                new ComponentRevision("password-authenticator", "unversioned", "sha256:def", null));
+    }
+
+    @Test
+    public void testSupportedFormatIsEmptyWithoutVersionedAuthenticators()
+            throws Exception
+    {
+        PasswordAuthenticatorManager notLoaded = new PasswordAuthenticatorManager(
+                new PasswordAuthenticatorConfig().setPasswordAuthenticatorFiles(ImmutableList.of("unused")),
+                new SecretsResolver(ImmutableMap.of()));
+        assertThat(notLoaded.supportedFormats()).isEmpty();
+
+        PasswordAuthenticatorManager plain = loadedManager(ImmutableMap.of("plain", (user, _) -> new BasicPrincipal(user)));
+        assertThat(plain.supportedFormats()).isEmpty();
+    }
+
+    private static PasswordAuthenticatorManager loadedManager(Map<String, PasswordAuthenticator> authenticators)
+            throws Exception
+    {
+        ImmutableList.Builder<String> configFiles = ImmutableList.builder();
+        for (String name : authenticators.keySet()) {
+            Path config = createTempFile("passwordConfig", name);
+            Files.write(config, ImmutableList.of("password-authenticator.name=" + name));
+            configFiles.add(config.toAbsolutePath().toString());
+        }
+        PasswordAuthenticatorManager manager = new PasswordAuthenticatorManager(
+                new PasswordAuthenticatorConfig().setPasswordAuthenticatorFiles(configFiles.build()),
+                new SecretsResolver(ImmutableMap.of()));
+        manager.setRequired();
+        authenticators.forEach((name, authenticator) -> manager.addPasswordAuthenticatorFactory(new PasswordAuthenticatorFactory()
+        {
+            @Override
+            public String getName()
+            {
+                return name;
+            }
+
+            @Override
+            public PasswordAuthenticator create(Map<String, String> config)
+            {
+                return authenticator;
+            }
+        }));
+        manager.loadPasswordAuthenticator();
+        return manager;
+    }
+
+    private static class VersionedAuthenticator
+            implements LoadedConfiguration,
+                       PasswordAuthenticator,
+                       SupportedConfigurationFormat
+    {
+        private final Optional<String> format;
+        private final String revision;
+
+        private VersionedAuthenticator(Optional<String> format, String revision)
+        {
+            this.format = format;
+            this.revision = revision;
+        }
+
+        @Override
+        public Principal createAuthenticatedPrincipal(String user, String password)
+        {
+            return new BasicPrincipal(user);
+        }
+
+        @Override
+        public String loadedRevision()
+        {
+            if (revision == null) {
+                throw new IllegalStateException("not loaded");
+            }
+            return revision;
+        }
+
+        @Override
+        public Optional<String> supportedConfigurationFormat()
+        {
+            return format;
+        }
     }
 
     private boolean login(List<PasswordAuthenticator> authenticators, String password)

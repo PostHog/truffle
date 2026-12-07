@@ -33,9 +33,14 @@ import static io.trino.spi.security.AuthenticatedPasswordPrincipal.Backend.HOGLA
 
 record PasswordFileMetadata(List<String> credentialLines, Map<String, AuthenticatedPasswordPrincipal> classifications)
 {
+    /**
+     * The highest header version this reader accepts. The coordinator reports it as the password
+     * file format it supports, so it must stay the only definition of what the parser accepts.
+     */
+    static final int MAXIMUM_SUPPORTED_VERSION = 2;
+
     private static final String HEADER_PREFIX = "# trufflehog-auth:";
-    private static final String HEADER_VERSION_1 = HEADER_PREFIX + "1";
-    private static final String HEADER_VERSION_2 = HEADER_PREFIX + "2";
+    private static final int SHARED_HOGLAKE_MINIMUM_VERSION = 2;
     private static final String SHARED_HOGLAKE_FIELD = "shared_hoglake";
     private static final String SHARED_HOGLAKE_READ = "read";
     private static final String TARGET_PREFIX = "# trufflehog-target ";
@@ -62,11 +67,12 @@ record PasswordFileMetadata(List<String> credentialLines, Map<String, Authentica
             boolean target = line.startsWith(TARGET_PREFIX);
             boolean operator = line.startsWith(OPERATOR_PREFIX);
             if (header) {
-                if (!firstNonemptyLine || headerPresent || !(line.equals(HEADER_VERSION_1) || line.equals(HEADER_VERSION_2))) {
+                int version = headerVersion(line);
+                if (!firstNonemptyLine || headerPresent || version == 0) {
                     throw invalidMetadata(index + 1);
                 }
                 headerPresent = true;
-                sharedHoglakeAllowed = line.equals(HEADER_VERSION_2);
+                sharedHoglakeAllowed = version >= SHARED_HOGLAKE_MINIMUM_VERSION;
             }
             else if (target || operator) {
                 if (!headerPresent) {
@@ -89,6 +95,19 @@ record PasswordFileMetadata(List<String> credentialLines, Map<String, Authentica
             }
         }
         return new PasswordFileMetadata(credentials.build(), classifications);
+    }
+
+    /**
+     * Returns the version of a supported header line, or 0 for any other line.
+     */
+    private static int headerVersion(String line)
+    {
+        for (int version = 1; version <= MAXIMUM_SUPPORTED_VERSION; version++) {
+            if (line.equals(HEADER_PREFIX + version)) {
+                return version;
+            }
+        }
+        return 0;
     }
 
     private static AuthenticatedPasswordPrincipal parseRecord(String line, boolean target, boolean sharedHoglakeAllowed, int lineNumber)

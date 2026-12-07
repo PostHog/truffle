@@ -15,6 +15,7 @@ package io.trino.plugin.password.file;
 
 import com.google.common.hash.Hashing;
 import io.airlift.units.Duration;
+import io.trino.spi.TrinoException;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.AuthenticatedPasswordPrincipal;
 import org.junit.jupiter.api.Test;
@@ -24,6 +25,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 
 import static com.google.common.io.BaseEncoding.base16;
 import static io.trino.spi.security.AuthenticatedPasswordPrincipal.Backend.DUCKLAKE;
@@ -193,6 +195,71 @@ final class TestLoadedConfigurationRevisions
 
         assertThat(groupProvider.loadedRevision()).isEqualTo(fingerprint("group_a:user_1,user_2\n"));
         assertThat(groupProvider.getGroups("user_2")).containsExactly("group_a");
+    }
+
+    @Test
+    void testSupportedFormatIsReportedWhenMetadataIsEnabled()
+            throws IOException
+    {
+        File passwordFile = write("password.db", "# trufflehog-auth:2\n" + USER_LINE + "\n");
+        FileAuthenticator authenticator = new FileAuthenticator(new FileConfig()
+                .setPasswordFile(passwordFile)
+                .setAuthMetadataEnabled(true));
+
+        assertThat(authenticator.supportedConfigurationFormat()).contains("2");
+    }
+
+    @Test
+    void testSupportedFormatIsNotReportedWithoutMetadata()
+            throws IOException
+    {
+        File passwordFile = write("password.db", USER_LINE + "\n");
+
+        assertThat(new FileAuthenticator(new FileConfig().setPasswordFile(passwordFile)).supportedConfigurationFormat()).isEmpty();
+    }
+
+    @Test
+    void testSupportedFormatDoesNotDependOnThePasswordFile()
+            throws IOException
+    {
+        FileConfig missing = new FileConfig()
+                .setPasswordFile(temporaryDirectory.resolve("missing.db").toFile())
+                .setAuthMetadataEnabled(true);
+        FileConfig invalid = new FileConfig()
+                .setPasswordFile(write("invalid.db", "# trufflehog-auth:9\nnot a password row\n"))
+                .setAuthMetadataEnabled(true);
+
+        for (FileConfig config : new FileConfig[] {missing, invalid}) {
+            FileAuthenticator authenticator = new FileAuthenticator(config);
+
+            assertThat(authenticator.supportedConfigurationFormat()).contains("2");
+            assertThatThrownBy(authenticator::loadedRevision).isInstanceOf(RuntimeException.class);
+            assertThat(authenticator.supportedConfigurationFormat()).contains("2");
+        }
+    }
+
+    /**
+     * A reader that reports a version has to accept it, and must not accept the next one, or a
+     * controller would publish a file that this process rejects.
+     */
+    @Test
+    void testReportedFormatIsExactlyWhatTheParserAccepts()
+            throws IOException
+    {
+        int reported = Integer.parseInt(new FileAuthenticator(new FileConfig()
+                .setPasswordFile(write("password.db", USER_LINE + "\n"))
+                .setAuthMetadataEnabled(true))
+                .supportedConfigurationFormat()
+                .orElseThrow());
+
+        assertThat(reported).isEqualTo(PasswordFileMetadata.MAXIMUM_SUPPORTED_VERSION);
+        for (int version = 1; version <= reported; version++) {
+            assertThat(PasswordFileMetadata.parse(List.of("# trufflehog-auth:" + version, USER_LINE)).credentialLines())
+                    .containsExactly("", USER_LINE);
+        }
+        assertThatThrownBy(() -> PasswordFileMetadata.parse(List.of("# trufflehog-auth:" + (reported + 1), USER_LINE)))
+                .isInstanceOf(TrinoException.class)
+                .hasMessageContaining("Invalid authentication metadata");
     }
 
     /**

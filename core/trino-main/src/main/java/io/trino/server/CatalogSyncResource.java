@@ -170,6 +170,8 @@ public class CatalogSyncResource
         passwordAuthenticatorManager.ifPresent(manager -> revisions.addAll(manager.loadedRevisions()));
         groupProviderManager.loadedRevision().ifPresent(revisions::add);
         revisions.addAll(accessControlManager.loadedRevisions());
+        // Appended last so that every entry above keeps its position
+        passwordAuthenticatorManager.ifPresent(manager -> revisions.addAll(manager.supportedFormats()));
         return revisions.build();
     }
 

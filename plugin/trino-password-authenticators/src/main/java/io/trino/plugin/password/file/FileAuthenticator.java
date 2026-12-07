@@ -19,6 +19,7 @@ import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.LoadedConfiguration;
 import io.trino.spi.security.PasswordAuthenticator;
+import io.trino.spi.security.SupportedConfigurationFormat;
 
 import java.io.File;
 import java.security.Principal;
@@ -31,10 +32,13 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 public class FileAuthenticator
-        implements PasswordAuthenticator, LoadedConfiguration
+        implements LoadedConfiguration,
+                   PasswordAuthenticator,
+                   SupportedConfigurationFormat
 {
     private final Supplier<PasswordStore> passwordStoreSupplier;
     private final Optional<Pattern> reservedUserPattern;
+    private final boolean authMetadataEnabled;
 
     @Inject
     public FileAuthenticator(FileConfig config)
@@ -42,7 +46,7 @@ public class FileAuthenticator
         reservedUserPattern = Optional.ofNullable(config.getReservedUserRegex()).map(Pattern::compile);
         File file = config.getPasswordFile();
         int cacheMaxSize = config.getAuthTokenCacheMaxSize();
-        boolean authMetadataEnabled = config.isAuthMetadataEnabled();
+        authMetadataEnabled = config.isAuthMetadataEnabled();
 
         passwordStoreSupplier = memoizeWithExpiration(
                 () -> new PasswordStore(file, cacheMaxSize, authMetadataEnabled),
@@ -55,6 +59,7 @@ public class FileAuthenticator
     {
         this.passwordStoreSupplier = requireNonNull(passwordStoreSupplier, "passwordStoreSupplier is null");
         this.reservedUserPattern = requireNonNull(reservedUserPattern, "reservedUserPattern is null");
+        this.authMetadataEnabled = false;
     }
 
     @Override
@@ -89,5 +94,18 @@ public class FileAuthenticator
     {
         return passwordStoreSupplier.get().revision()
                 .orElseThrow(() -> new IllegalStateException("Password store was not loaded from a file"));
+    }
+
+    /**
+     * The highest metadata header version the password file reader accepts. This describes the
+     * code and not the file, so it does not depend on whether the file can be read right now.
+     */
+    @Override
+    public Optional<String> supportedConfigurationFormat()
+    {
+        if (!authMetadataEnabled) {
+            return Optional.empty();
+        }
+        return Optional.of(Integer.toString(PasswordFileMetadata.MAXIMUM_SUPPORTED_VERSION));
     }
 }

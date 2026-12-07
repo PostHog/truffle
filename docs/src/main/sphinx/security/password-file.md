@@ -143,9 +143,33 @@ It requires no backend groups or separate inventory file.
 
 Old readers reject the new metadata lines.
 Reader support must precede approved publication.
+Each coordinator reports the newest header version its reader supports, as described in the next section.
 The existing admission barrier must acknowledge the complete artifact.
 These prerequisites authorize no rollout.
 A stale complete snapshot does not provide immediate revocation.
+
+### Reported reader support
+
+The coordinator status endpoint lists the revisions of its security components in `securityRevisions`.
+When the file authenticator runs with `file.auth-metadata-enabled=true`, the list has one more entry.
+The entry reports the newest metadata header version that this coordinator can read:
+
+```json
+{"kind": "password-file-format", "name": "file", "revision": "2", "error": null}
+```
+
+The entry has these properties:
+
+- It uses its own `kind`, `password-file-format`, so it never replaces or changes the `password-authenticator` entry.
+- It follows the other security entries in the list. The other entries keep their order and values.
+- The revision is the highest supported header version as a decimal string.
+It describes the code of the coordinator, not the password file.
+It is always present and never has an error, also when the password file is missing, unreadable, invalid or not loaded yet.
+- A coordinator without the file authenticator, or with `file.auth-metadata-enabled=false`, reports no entry.
+A coordinator built before this entry existed also reports none.
+
+A publisher can check that every coordinator reports a revision at least as high as the header version of a file before it publishes that file.
+Treat a coordinator without the entry as unable to read a version 2 file.
 
 ### Creating a password file
 

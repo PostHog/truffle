@@ -23,6 +23,7 @@ import io.trino.server.ComponentRevision;
 import io.trino.spi.classloader.ThreadContextClassLoader;
 import io.trino.spi.security.PasswordAuthenticator;
 import io.trino.spi.security.PasswordAuthenticatorFactory;
+import io.trino.spi.security.SupportedConfigurationFormat;
 
 import java.io.File;
 import java.io.IOException;
@@ -149,6 +150,29 @@ public class PasswordAuthenticatorManager
             revisions.add(ComponentRevision.of("password-authenticator", name, loaded.get(i)));
         }
         return revisions.build();
+    }
+
+    /**
+     * The configuration format versions that the loaded authenticators can read. A controller must
+     * see these before it publishes data in a newer format. An entry always carries a revision and
+     * never an error: it describes the code of this process, not the data it has loaded.
+     */
+    public List<ComponentRevision> supportedFormats()
+    {
+        List<PasswordAuthenticator> loaded = authenticators.get();
+        if (loaded == null) {
+            return ImmutableList.of();
+        }
+        List<String> names = authenticatorNames.get();
+        ImmutableList.Builder<ComponentRevision> formats = ImmutableList.builder();
+        for (int i = 0; i < loaded.size(); i++) {
+            if (loaded.get(i) instanceof SupportedConfigurationFormat supported) {
+                String name = i < names.size() ? names.get(i) : loaded.get(i).getClass().getSimpleName();
+                supported.supportedConfigurationFormat()
+                        .ifPresent(format -> formats.add(new ComponentRevision("password-file-format", name, format, null)));
+            }
+        }
+        return formats.build();
     }
 
     @VisibleForTesting
