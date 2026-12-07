@@ -210,6 +210,21 @@ class TestHoglakeCallerTokenExchange
     }
 
     @Test
+    void aResponseLargerThanTheCapIsRefusedUnparsed()
+    {
+        // A valid token answer padded past the cap: refused before it is parsed
+        String padding = "x".repeat(HoglakeCallerTokenExchange.MAX_RESPONSE_BYTES);
+        exchangeAnswer = "{\"access_token\":\"h1\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\",\"token_type\":\"Bearer\",\"expires_in\":60,\"padding\":\"" + padding + "\"}";
+        assertThatThrownBy(() -> exchange().forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)))
+                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_CATALOG_UNAVAILABLE.toErrorCode()))
+                .hasMessageContaining("sent a response larger than " + HoglakeCallerTokenExchange.MAX_RESPONSE_BYTES + " bytes");
+
+        // Just under the cap is read normally
+        exchangeAnswer = "{\"access_token\":\"h1\",\"issued_token_type\":\"urn:ietf:params:oauth:token-type:access_token\",\"token_type\":\"Bearer\",\"expires_in\":60,\"padding\":\"" + padding.substring(0, HoglakeCallerTokenExchange.MAX_RESPONSE_BYTES - 200) + "\"}";
+        assertThat(exchange().forCaller(credentials(BOB)).token(Duration.ofSeconds(5))).contains("h1");
+    }
+
+    @Test
     void theCacheIsBounded()
     {
         HoglakeCallerTokenExchange exchange = new HoglakeCallerTokenExchange(exchangeUri(), "hoglake-test", HttpClient.newHttpClient(), ticker, 2);

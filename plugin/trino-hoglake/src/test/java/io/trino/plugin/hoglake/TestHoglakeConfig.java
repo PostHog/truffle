@@ -168,7 +168,7 @@ class TestHoglakeConfig
                         "hoglake.auth.client-id", "hlc_0123",
                         "hoglake.auth.client-secret", "s3cret"))) {
             HoglakeConfig config = parse(ImmutableMap.<String, String>builder()
-                    .put("hoglake.uri", "http://h:1")
+                    .put("hoglake.uri", "https://h:1")
                     .put("hoglake.auth.caller-exchange-uri", exchangeUri)
                     .putAll(other)
                     .buildOrThrow());
@@ -181,7 +181,7 @@ class TestHoglakeConfig
 
         // On its own: no catalog credential, and an exchange for each session's caller
         HoglakeConfig config = parse(Map.of(
-                "hoglake.uri", "http://h:1",
+                "hoglake.uri", "https://h:1",
                 "hoglake.auth.caller-exchange-uri", exchangeUri,
                 "hoglake.auth.audience", "hoglake-test"));
         assertThat(config.configuredAuthSources()).isEqualTo(1);
@@ -189,7 +189,7 @@ class TestHoglakeConfig
         assertThat(HoglakeModule.createCallerTokenExchange(config)).isPresent();
         assertThat(HoglakeModule.createCallerTokenExchange(parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.token", "t1")))).isEmpty();
 
-        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "file:///tmp/exchange")))
+        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "https://h:1", "hoglake.auth.caller-exchange-uri", "file:///tmp/exchange")))
                 .isInstanceOf(RuntimeException.class)
                 .hasStackTraceContaining("Invalid hoglake.auth.caller-exchange-uri");
     }
@@ -197,11 +197,11 @@ class TestHoglakeConfig
     @Test
     void callerExchangeUriCarriesNoUserInformation()
     {
-        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "https://user:s3cret@issuer.example:8443/oauth/exchange?key=k3y")))
+        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "https://h:1", "hoglake.auth.caller-exchange-uri", "https://user:s3cret@issuer.example:8443/oauth/exchange?key=k3y")))
                 .isInstanceOf(RuntimeException.class)
                 .hasStackTraceContaining("'https://issuer.example:8443/oauth/exchange': must not contain user information")
                 .satisfies(failure -> assertThat(stackTrace(failure)).doesNotContain("s3cret").doesNotContain("k3y"));
-        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "ftp://user:s3cret@issuer.example/x")))
+        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "https://h:1", "hoglake.auth.caller-exchange-uri", "ftp://user:s3cret@issuer.example/x")))
                 .satisfies(failure -> assertThat(stackTrace(failure)).contains("must be an http(s) URL with a host").doesNotContain("s3cret"));
     }
 
@@ -212,7 +212,7 @@ class TestHoglakeConfig
                 "https://issuer.example/oauth/exchange?key=s3cret",
                 "https://issuer.example/oauth/exchange#s3cret",
                 "https://issuer.example/oauth/exchange?")) {
-            assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", uri)))
+            assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "https://h:1", "hoglake.auth.caller-exchange-uri", uri)))
                     .isInstanceOf(RuntimeException.class)
                     .hasStackTraceContaining("'https://issuer.example/oauth/exchange': must not contain a query or fragment")
                     .satisfies(failure -> assertThat(stackTrace(failure)).doesNotContain("s3cret"));
@@ -224,11 +224,40 @@ class TestHoglakeConfig
     {
         for (Map<String, String> properties : List.of(
                 Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-allow-insecure-http", "true"),
-                Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", "https://issuer.example/oauth/exchange", "hoglake.auth.caller-exchange-allow-insecure-http", "true"))) {
+                Map.of("hoglake.uri", "https://h:1", "hoglake.auth.caller-exchange-uri", "https://issuer.example/oauth/exchange", "hoglake.auth.caller-exchange-allow-insecure-http", "true"))) {
             assertThatThrownBy(() -> parse(properties))
                     .isInstanceOf(RuntimeException.class)
-                    .hasStackTraceContaining("hoglake.auth.caller-exchange-allow-insecure-http=true requires an http hoglake.auth.caller-exchange-uri");
+                    .hasStackTraceContaining("hoglake.auth.caller-exchange-allow-insecure-http=true requires hoglake.auth.caller-exchange-uri and an http");
         }
+    }
+
+    @Test
+    void callerExchangeRequiresHttpsHoglakeUriBeyondLoopback()
+    {
+        // In caller-exchange mode hoglake.uri carries the caller's exchanged token
+        String exchange = "https://issuer.example/oauth/exchange";
+        for (String hoglake : List.of("http://gigahog-server.gigahog.svc.cluster.local:8080", "http://10.0.0.1:8080")) {
+            assertThatThrownBy(() -> parse(Map.of("hoglake.uri", hoglake, "hoglake.auth.caller-exchange-uri", exchange)))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasStackTraceContaining("hoglake.auth.caller-exchange-uri and hoglake.uri must be https URLs, or http only to a loopback host");
+            assertThat(parse(Map.of(
+                    "hoglake.uri", hoglake,
+                    "hoglake.auth.caller-exchange-uri", exchange,
+                    "hoglake.auth.caller-exchange-allow-insecure-http", "true")).getUri()).isEqualTo(hoglake);
+        }
+        for (String hoglake : List.of("https://hoglake.example", "http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080")) {
+            assertThat(parse(Map.of("hoglake.uri", hoglake, "hoglake.auth.caller-exchange-uri", exchange)).getUri()).isEqualTo(hoglake);
+        }
+        // Outside caller-exchange mode, hoglake.uri keeps accepting http
+        assertThat(parse(Map.of("hoglake.uri", "http://h:1")).getUri()).isEqualTo("http://h:1");
+    }
+
+    @Test
+    void callerExchangeHoglakeUriCarriesNoUserInformation()
+    {
+        assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "https://user:s3cret@hoglake.example", "hoglake.auth.caller-exchange-uri", "https://issuer.example/oauth/exchange")))
+                .isInstanceOf(RuntimeException.class)
+                .hasStackTraceContaining("hoglake.uri must not contain user information");
     }
 
     private static String stackTrace(Throwable failure)
@@ -247,12 +276,12 @@ class TestHoglakeConfig
                 "http://10.0.0.1:8083/internal/gigahog/trino-token",
                 "http://hogtower.hogtower.svc.cluster.local:8083/internal/gigahog/trino-token",
                 "http://127.example/oauth/token-exchange")) {
-            assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", uri)))
+            assertThatThrownBy(() -> parse(Map.of("hoglake.uri", "https://h:1", "hoglake.auth.caller-exchange-uri", uri)))
                     .isInstanceOf(RuntimeException.class)
-                    .hasStackTraceContaining("must be an https URL, or http only to a loopback host");
+                    .hasStackTraceContaining("must be https URLs, or http only to a loopback host");
             // Only with the explicit opt-in, for an endpoint on a trusted, encrypted network
             assertThat(parse(Map.of(
-                    "hoglake.uri", "http://h:1",
+                    "hoglake.uri", "https://h:1",
                     "hoglake.auth.caller-exchange-uri", uri,
                     "hoglake.auth.caller-exchange-allow-insecure-http", "true")).getAuthCallerExchangeUri()).contains(uri);
         }
@@ -262,7 +291,7 @@ class TestHoglakeConfig
                 "http://127.0.0.1:8083/oauth/token-exchange",
                 "http://127.1.2.3/oauth/token-exchange",
                 "http://[::1]:8083/oauth/token-exchange")) {
-            assertThat(parse(Map.of("hoglake.uri", "http://h:1", "hoglake.auth.caller-exchange-uri", uri)).getAuthCallerExchangeUri()).contains(uri);
+            assertThat(parse(Map.of("hoglake.uri", "https://h:1", "hoglake.auth.caller-exchange-uri", uri)).getAuthCallerExchangeUri()).contains(uri);
         }
     }
 

@@ -16,6 +16,7 @@ package io.trino.plugin.hoglake.rest;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Throwables;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableSet;
 import io.trino.spi.TrinoException;
@@ -25,10 +26,12 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -36,6 +39,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -94,6 +98,10 @@ public final class HoglakeCallerTokenExchange
     @VisibleForTesting
     static final int MAX_CACHED_TOKENS = 1_000;
     private static final Duration EXCHANGE_TIMEOUT = Duration.ofSeconds(10);
+    // A token exchange answer is a few hundred bytes; anything far larger is refused
+    // before it is buffered or parsed
+    @VisibleForTesting
+    static final int MAX_RESPONSE_BYTES = 64 * 1024;
     @VisibleForTesting
     static final Duration REFUSAL_CACHE_DURATION = Duration.ofSeconds(5);
 
@@ -451,7 +459,7 @@ public final class HoglakeCallerTokenExchange
                 .build();
         HttpResponse<String> response;
         // As in ClientCredentials: get() bounds the body as well as the headers
-        CompletableFuture<HttpResponse<String>> future = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        CompletableFuture<HttpResponse<String>> future = httpClient.sendAsync(request, _ -> new BoundedStringSubscriber(MAX_RESPONSE_BYTES));
         try {
             response = future.get(timeout.toNanos(), NANOSECONDS);
         }
@@ -463,6 +471,9 @@ public final class HoglakeCallerTokenExchange
             throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "timed out exchanging the caller's token at " + displayUri, e);
         }
         catch (Exception e) {
+            if (Throwables.getCausalChain(e).stream().anyMatch(ResponseTooLargeException.class::isInstance)) {
+                throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "Hoglake token exchange endpoint " + displayUri + " sent a response larger than " + MAX_RESPONSE_BYTES + " bytes");
+            }
             throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "could not reach the Hoglake token exchange endpoint " + displayUri, e);
         }
         finally {
@@ -523,5 +534,88 @@ public final class HoglakeCallerTokenExchange
             // Not an error object
         }
         return "";
+    }
+
+    private static final class ResponseTooLargeException
+            extends IOException
+    {
+        ResponseTooLargeException()
+        {
+            super("token exchange response too large");
+        }
+    }
+
+    // Collects the response body as UTF-8, cancelling the stream once it passes maxBytes
+    private static final class BoundedStringSubscriber
+            implements HttpResponse.BodySubscriber<String>
+    {
+        private final long maxBytes;
+        private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+        private final CompletableFuture<String> result = new CompletableFuture<>();
+        private Flow.Subscription subscription;
+        private long received;
+        private boolean done;
+
+        private BoundedStringSubscriber(long maxBytes)
+        {
+            this.maxBytes = maxBytes;
+            delegate.getBody().whenComplete((bytes, failure) -> {
+                if (failure != null) {
+                    result.completeExceptionally(failure);
+                }
+                else {
+                    result.complete(new String(bytes, UTF_8));
+                }
+            });
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscription)
+        {
+            this.subscription = subscription;
+            delegate.onSubscribe(subscription);
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> items)
+        {
+            if (done) {
+                return;
+            }
+            for (ByteBuffer item : items) {
+                received += item.remaining();
+            }
+            if (received > maxBytes) {
+                done = true;
+                subscription.cancel();
+                result.completeExceptionally(new ResponseTooLargeException());
+                return;
+            }
+            delegate.onNext(items);
+        }
+
+        @Override
+        public void onError(Throwable throwable)
+        {
+            if (!done) {
+                done = true;
+                delegate.onError(throwable);
+            }
+        }
+
+        @Override
+        public void onComplete()
+        {
+            if (!done) {
+                done = true;
+                delegate.onComplete();
+            }
+        }
+
+        @Override
+        public CompletableFuture<String> getBody()
+        {
+            return result;
+        }
     }
 }

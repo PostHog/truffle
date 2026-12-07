@@ -285,7 +285,7 @@ the catalog's files.
 | `hoglake.auth.token` | A bearer token to send as-is, for a Hoglake server with no token endpoint (one that signs its own tokens). Mutually exclusive with `hoglake.auth.token-uri` and `hoglake.auth.token-file`. Use Trino's [secrets support](/security/secrets). | None |
 | `hoglake.auth.token-file` | Path of a file holding one bearer token, re-read whenever the file changes, so the token is rotated by rewriting the file. Mutually exclusive with `hoglake.auth.token-uri` and `hoglake.auth.token`. | None |
 | `hoglake.auth.caller-exchange-uri` | OAuth 2.0 token exchange endpoint (RFC 8693) that trades the query user's forwarded token for a Hoglake token: `https`, or `http` to a loopback host, with no user information, query or fragment. Mutually exclusive with the other authentication properties. See [](hoglake-caller-exchange). | None |
-| `hoglake.auth.caller-exchange-allow-insecure-http` | Allow an `http` `hoglake.auth.caller-exchange-uri` beyond a loopback host, which sends users' tokens in cleartext; only for an endpoint on a trusted, encrypted network. Refused with an `https` endpoint or none. See [](hoglake-caller-exchange). | `false` |
+| `hoglake.auth.caller-exchange-allow-insecure-http` | In caller-exchange mode, allow an `http` `hoglake.auth.caller-exchange-uri` or `hoglake.uri` beyond a loopback host, which sends users' tokens or their exchanged Hoglake tokens in cleartext; only for endpoints on a trusted, encrypted network. Refused when neither URI needs it. See [](hoglake-caller-exchange). | `false` |
 | `hoglake.client.request-timeout` | Positive request timeout, with `ms`, `s`, `m`, `h`, or `d` suffix. | `2m` |
 | `hoglake.max-split-size` | Largest byte range of one Parquet file assigned to a single split; at least `1MB`. See [](hoglake-split-planning). Use the `max_split_size` catalog session property to change it for a session. | `256MB` |
 | `hoglake.parquet-footer-cache.max-size` | Serialized size of the parsed Parquet footers each worker keeps for the catalog; `0B` disables the cache. See [](hoglake-split-planning). | `64MB` |
@@ -361,10 +361,19 @@ for {doc}`JWT </security/jwt>`, or both, and must name the catalog in
 The exchange carries the user's own token, so `hoglake.auth.caller-exchange-uri`
 must be an `https` URL, or an `http` URL only to a loopback host, and must not
 contain user information, a query or a fragment. Messages name it only as `scheme://host[:port]/path`.
-To use an `http` endpoint elsewhere, such as an in-cluster service on a network
-that encrypts pod traffic, set `hoglake.auth.caller-exchange-allow-insecure-http=true`;
-the token then crosses that network in cleartext. The property is refused with
-an `https` endpoint or none.
+`hoglake.uri` then carries the user's exchanged Hoglake token, so the same rule
+applies to it in this mode, and it must not contain user information either.
+To use `http` elsewhere, such as in-cluster services on a network that encrypts
+pod traffic, set `hoglake.auth.caller-exchange-allow-insecure-http=true`; the
+tokens then cross that network in cleartext. The property is refused when
+neither URI needs it.
+
+An exchange answer larger than 64 KiB is refused before it is parsed.
+
+A catalog file is trusted like the coordinator's own configuration: an
+allowlisted catalog's exchange endpoint and `hoglake.uri` are part of the
+coordinator's deployment, which users cannot change. Restrict who can edit
+catalog files as tightly as `http-server.authentication.forward-token.catalogs`.
 
 For each query, the connector posts an RFC 8693 token exchange to the
 endpoint, without client authentication:

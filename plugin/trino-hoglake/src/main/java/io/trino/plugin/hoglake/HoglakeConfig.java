@@ -312,29 +312,46 @@ public class HoglakeConfig
     }
 
     @Config("hoglake.auth.caller-exchange-allow-insecure-http")
-    @ConfigDescription("Allow an http hoglake.auth.caller-exchange-uri beyond a loopback host, which sends callers' bearer tokens in cleartext; only for an endpoint on a trusted, encrypted network")
+    @ConfigDescription("In caller-exchange mode, allow an http hoglake.auth.caller-exchange-uri or hoglake.uri beyond a loopback host, which sends callers' bearer tokens or their exchanged Hoglake tokens in cleartext; only for endpoints on a trusted, encrypted network")
     public HoglakeConfig setAuthCallerExchangeAllowInsecureHttp(boolean authCallerExchangeAllowInsecureHttp)
     {
         this.authCallerExchangeAllowInsecureHttp = authCallerExchangeAllowInsecureHttp;
         return this;
     }
 
-    // The exchange carries the caller's own bearer token, so by default it is never
-    // sent in cleartext beyond this host
-    @AssertTrue(message = "hoglake.auth.caller-exchange-allow-insecure-http=true requires an http hoglake.auth.caller-exchange-uri")
+    // In caller-exchange mode both URIs carry a bearer of the caller: the exchange
+    // gets the caller's own login token and hoglake.uri gets the Hoglake token
+    // exchanged for it. By default neither is sent in cleartext beyond this host.
+    @AssertTrue(message = "hoglake.auth.caller-exchange-allow-insecure-http=true requires hoglake.auth.caller-exchange-uri and an http hoglake.auth.caller-exchange-uri or hoglake.uri beyond a loopback host")
     public boolean isCallerExchangeInsecureHttpNeeded()
     {
-        return !authCallerExchangeAllowInsecureHttp || (authCallerExchangeUri != null && "http".equals(URI.create(authCallerExchangeUri).getScheme()));
+        if (!authCallerExchangeAllowInsecureHttp) {
+            return true;
+        }
+        return authCallerExchangeUri != null && (isCleartextBeyondLoopback(authCallerExchangeUri) || (uri != null && isCleartextBeyondLoopback(uri)));
     }
 
-    @AssertTrue(message = "hoglake.auth.caller-exchange-uri must be an https URL, or http only to a loopback host unless hoglake.auth.caller-exchange-allow-insecure-http=true")
+    @AssertTrue(message = "In caller-exchange mode, hoglake.auth.caller-exchange-uri and hoglake.uri must be https URLs, or http only to a loopback host, unless hoglake.auth.caller-exchange-allow-insecure-http=true")
     public boolean isCallerExchangeTransportAllowed()
     {
         if (authCallerExchangeUri == null || authCallerExchangeAllowInsecureHttp) {
             return true;
         }
-        URI parsed = URI.create(authCallerExchangeUri);
-        return "https".equals(parsed.getScheme()) || isLoopback(parsed.getHost());
+        return !isCleartextBeyondLoopback(authCallerExchangeUri) && (uri == null || !isCleartextBeyondLoopback(uri));
+    }
+
+    // hoglake.uri carries the caller's exchanged token in this mode, so it must not
+    // carry credentials of its own in the URI either
+    @AssertTrue(message = "In caller-exchange mode, hoglake.uri must not contain user information")
+    public boolean isCallerExchangeHoglakeUriWithoutUserInfo()
+    {
+        return authCallerExchangeUri == null || uri == null || URI.create(uri).getRawUserInfo() == null;
+    }
+
+    private static boolean isCleartextBeyondLoopback(String value)
+    {
+        URI parsed = URI.create(value);
+        return "http".equals(parsed.getScheme()) && !isLoopback(parsed.getHost());
     }
 
     private static boolean isLoopback(String host)
