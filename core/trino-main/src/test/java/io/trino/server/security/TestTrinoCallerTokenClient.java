@@ -679,6 +679,132 @@ class TestTrinoCallerTokenClient
         }
     }
 
+    @Test
+    void testSoftAcquisitionUsesTheLowerTimeoutAndTheSameCache(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        var timeouts = new ArrayList<Duration>();
+        var requests = new AtomicInteger();
+        try (var httpClient = new TestingHttpClient(request -> {
+            timeouts.add(request.getRequestTimeout().orElseThrow());
+            assertThat(request.getIdleTimeout()).isEqualTo(request.getRequestTimeout());
+            return numberedToken(requests, 900);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setReusePeriod(new Duration(60, SECONDS)), new TestingTicker());
+            assertThat(client.acquireSoft(LOGIN, PASSWORD)).isEqualTo("token-1");
+            // A required acquisition reuses the soft grant
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("token-1");
+            assertThat(requests.get()).isEqualTo(1);
+            assertThat(timeouts).containsExactly(new Duration(2, SECONDS));
+        }
+        // A timeout below the soft timeout also bounds a soft request
+        timeouts.clear();
+        try (var httpClient = new TestingHttpClient(request -> {
+            timeouts.add(request.getRequestTimeout().orElseThrow());
+            return numberedToken(requests, 900);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setTimeout(new Duration(1, SECONDS)), new TestingTicker());
+            client.acquireSoft(LOGIN, PASSWORD);
+            client.acquire(LOGIN, PASSWORD);
+            assertThat(timeouts).containsExactly(new Duration(1, SECONDS), new Duration(1, SECONDS));
+        }
+    }
+
+    @Test
+    void testSoftFailureHoldSuppressesRepeatedRequests(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        var requests = new AtomicInteger();
+        var ticker = new TestingTicker();
+        try (var httpClient = new TestingHttpClient(_ -> {
+            if (requests.incrementAndGet() == 1) {
+                return mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\"}");
+            }
+            return mockResponse(OK, JSON_UTF_8, SUCCESS);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file), ticker);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertThat(requests.get()).isEqualTo(1);
+
+            ticker.increment(29, SECONDS);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertThat(requests.get()).isEqualTo(1);
+
+            // Other evidence is not held
+            assertThat(client.acquireSoft("other-db.bob", PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(requests.get()).isEqualTo(2);
+            // A required acquisition is not held either
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(requests.get()).isEqualTo(3);
+
+            ticker.increment(1, SECONDS);
+            assertThat(client.acquireSoft(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(requests.get()).isEqualTo(4);
+        }
+    }
+
+    @Test
+    void testSoftFailureHoldCanBeDisabled(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        var requests = new AtomicInteger();
+        try (var httpClient = new TestingHttpClient(_ -> {
+            requests.incrementAndGet();
+            return mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\"}");
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setSoftFailureHoldPeriod(new Duration(0, SECONDS)), new TestingTicker());
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertThat(requests.get()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void testSoftFailureHoldHoldsNoEvidence(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        try (var httpClient = new TestingHttpClient(_ -> mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\"}"))) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file), new TestingTicker());
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertThat(client.softFailureEntries()).hasSize(1);
+            for (Object entry : client.softFailureEntries()) {
+                assertThat(entry.toString()).doesNotContain(PASSWORD, LOGIN);
+                for (RecordComponent component : entry.getClass().getRecordComponents()) {
+                    assertThat(component.getName()).isIn("login", "identifier");
+                }
+            }
+        }
+    }
+
+    @Test
+    void testSoftAcquisitionRejectsDisabledOrEmptyEvidenceWithoutHold(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        try (var httpClient = new TestingHttpClient(_ -> {
+            throw new AssertionError("No request without evidence");
+        })) {
+            var disabled = new TrinoCallerTokenClient(httpClient, new TrinoCallerTokenConfig());
+            assertSoftFailure(disabled, LOGIN, PASSWORD);
+            var client = new TrinoCallerTokenClient(httpClient, config(file), new TestingTicker());
+            assertSoftFailure(client, LOGIN, "");
+            assertSoftFailure(client, "", PASSWORD);
+            assertThat(client.softFailureEntries()).isEmpty();
+        }
+    }
+
+    private static void assertSoftFailure(TrinoCallerTokenClient client, String login, String password)
+    {
+        assertThatThrownBy(() -> client.acquireSoft(login, password))
+                .isExactlyInstanceOf(AcquisitionException.class)
+                .hasMessage("Caller token acquisition failed")
+                .hasNoCause();
+    }
+
     private static Response numberedToken(AtomicInteger requests, int expiresIn)
     {
         return mockResponse(OK, JSON_UTF_8, "{\"access_token\":\"token-" + requests.incrementAndGet() + "\",\"token_type\":\"Bearer\",\"expires_in\":" + expiresIn + "}");

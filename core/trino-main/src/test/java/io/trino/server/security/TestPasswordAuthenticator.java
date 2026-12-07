@@ -31,6 +31,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Principal;
@@ -195,6 +196,80 @@ class TestPasswordAuthenticator
         assertThat(identity.getPrincipal()).contains(new BasicPrincipal(USER));
         assertThat(identity.getGroups()).containsExactlyInAnyOrder("org_example_db", "tier_scale");
         assertThat(identity.getExtraCredentials()).containsExactlyEntriesOf(Map.of("ordinary", "synthetic-ordinary"));
+    }
+
+    @Test
+    void testMarkedDuckLakeAttachesTheToken()
+            throws Exception
+    {
+        var requests = new AtomicInteger();
+        var authenticator = softAuthenticator(new PasswordAuthenticatorConfig(), true, noAcquisition(), (user, password) -> {
+            requests.incrementAndGet();
+            assertThat(user).isEqualTo(USER);
+            assertThat(password).isEqualTo(PASSWORD);
+            return TOKEN;
+        }, markedDuckLakePlugin(Map.of("ordinary", "synthetic-ordinary", TOKEN_KEY, "stale-token")));
+
+        Identity identity = authenticate(authenticator, USER);
+        assertThat(requests.get()).isEqualTo(1);
+        assertThat(identity.getPrincipal()).contains(new BasicPrincipal(USER));
+        assertThat(identity.getGroups()).containsExactlyInAnyOrder("org_example_db", "tier_scale");
+        assertThat(identity.getExtraCredentials()).containsExactlyInAnyOrderEntriesOf(Map.of("ordinary", "synthetic-ordinary", TOKEN_KEY, TOKEN));
+    }
+
+    @Test
+    void testMarkedDuckLakeFailureContinuesWithoutToken()
+            throws Exception
+    {
+        List<BiFunction<String, String, String>> failures = List.of(
+                (_, _) -> {
+                    throw new TrinoCallerTokenClient.AcquisitionException();
+                },
+                (_, _) -> {
+                    throw new IllegalStateException("timeout" + PASSWORD + TOKEN);
+                },
+                (_, _) -> {
+                    throw new UncheckedIOException(new IOException("malformed"));
+                },
+                (_, _) -> "",
+                (_, _) -> null);
+        for (BiFunction<String, String, String> failure : failures) {
+            var requests = new AtomicInteger();
+            var authenticator = softAuthenticator(new PasswordAuthenticatorConfig(), true, noAcquisition(), (user, password) -> {
+                requests.incrementAndGet();
+                return failure.apply(user, password);
+            }, markedDuckLakePlugin(Map.of("ordinary", "synthetic-ordinary", TOKEN_KEY, "stale-token")));
+
+            Identity identity = authenticate(authenticator, USER);
+            assertThat(requests.get()).isEqualTo(1);
+            assertThat(identity.getPrincipal()).contains(new BasicPrincipal(USER));
+            assertThat(identity.getGroups()).containsExactlyInAnyOrder("org_example_db", "tier_scale");
+            assertThat(identity.getExtraCredentials()).containsExactlyEntriesOf(Map.of("ordinary", "synthetic-ordinary"));
+        }
+    }
+
+    @Test
+    void testMarkedDuckLakeWithoutCallerTokensMakesNoRequest()
+            throws Exception
+    {
+        var authenticator = softAuthenticator(
+                new PasswordAuthenticatorConfig(),
+                false,
+                noAcquisition(),
+                noAcquisition(),
+                markedDuckLakePlugin(Map.of("ordinary", "synthetic-ordinary")));
+        assertThat(authenticate(authenticator, USER).getExtraCredentials()).containsExactlyEntriesOf(Map.of("ordinary", "synthetic-ordinary"));
+    }
+
+    @Test
+    void testHoglakeUsesTheRequiredAcquirerOnly()
+    {
+        var authenticator = softAuthenticator(new PasswordAuthenticatorConfig(), true, (_, _) -> {
+            throw new IllegalStateException("issuer down");
+        }, noAcquisition(), (user, _) -> AuthenticatedPasswordPrincipal.tenant(user, HOGLAKE));
+        assertThatThrownBy(() -> authenticate(authenticator, USER))
+                .isExactlyInstanceOf(TerminalAuthenticationException.class)
+                .hasNoCause();
     }
 
     @Test
@@ -487,6 +562,25 @@ class TestPasswordAuthenticator
             io.trino.spi.security.PasswordAuthenticator... plugins)
     {
         return new PasswordAuthenticator(manager(config, plugins), config, new ProtocolConfig(), enabled, acquirer);
+    }
+
+    private static PasswordAuthenticator softAuthenticator(
+            PasswordAuthenticatorConfig config,
+            boolean enabled,
+            BiFunction<String, String, String> acquirer,
+            BiFunction<String, String, String> softAcquirer,
+            io.trino.spi.security.PasswordAuthenticator... plugins)
+    {
+        return new PasswordAuthenticator(manager(config, plugins), config, new ProtocolConfig(), enabled, acquirer, softAcquirer);
+    }
+
+    private static io.trino.spi.security.PasswordAuthenticator markedDuckLakePlugin(Map<String, String> extraCredentials)
+    {
+        return identityPlugin(Identity.forUser(USER)
+                .withPrincipal(AuthenticatedPasswordPrincipal.tenant(USER, DUCKLAKE, true))
+                .withGroups(ImmutableSet.of("org_example_db", "tier_scale"))
+                .withExtraCredentials(extraCredentials)
+                .build());
     }
 
     private static PasswordAuthenticatorManager manager(PasswordAuthenticatorConfig config, io.trino.spi.security.PasswordAuthenticator... plugins)

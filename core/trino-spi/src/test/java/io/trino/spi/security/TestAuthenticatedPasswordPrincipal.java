@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 import static io.trino.spi.security.AuthenticatedPasswordPrincipal.Backend.DUCKLAKE;
 import static io.trino.spi.security.AuthenticatedPasswordPrincipal.Backend.HOGLAKE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatNullPointerException;
 
 class TestAuthenticatedPasswordPrincipal
@@ -37,6 +38,24 @@ class TestAuthenticatedPasswordPrincipal
         assertThat(principal).isNotEqualTo(AuthenticatedPasswordPrincipal.operator("example-db.alice"));
         assertThat(principal).isNotEqualTo(new BasicPrincipal("example-db.alice"));
         assertThat(principal).isNotEqualTo(null);
+    }
+
+    @Test
+    void testSharedHoglakeRead()
+    {
+        var marked = AuthenticatedPasswordPrincipal.tenant("legacy-db.alice", DUCKLAKE, true);
+        assertThat(marked.backend()).contains(DUCKLAKE);
+        assertThat(marked.isSharedHoglakeRead()).isTrue();
+        assertThat(marked.isOperator()).isFalse();
+        assertThat(marked.toString()).isEqualTo("legacy-db.alice");
+        assertThat(marked).isEqualTo(AuthenticatedPasswordPrincipal.tenant("legacy-db.alice", DUCKLAKE, true));
+        assertThat(marked.hashCode()).isEqualTo(AuthenticatedPasswordPrincipal.tenant("legacy-db.alice", DUCKLAKE, true).hashCode());
+        assertThat(marked).isNotEqualTo(AuthenticatedPasswordPrincipal.tenant("legacy-db.alice", DUCKLAKE));
+        assertThat(AuthenticatedPasswordPrincipal.tenant("legacy-db.alice", DUCKLAKE, false)).isEqualTo(AuthenticatedPasswordPrincipal.tenant("legacy-db.alice", DUCKLAKE));
+        assertThat(AuthenticatedPasswordPrincipal.tenant("legacy-db.alice", DUCKLAKE).isSharedHoglakeRead()).isFalse();
+        assertThat(AuthenticatedPasswordPrincipal.tenant("example-db.bob", HOGLAKE).isSharedHoglakeRead()).isFalse();
+        assertThat(AuthenticatedPasswordPrincipal.operator("__trino_ops").isSharedHoglakeRead()).isFalse();
+        assertThatIllegalArgumentException().isThrownBy(() -> AuthenticatedPasswordPrincipal.tenant("example-db.bob", HOGLAKE, true));
     }
 
     @Test

@@ -86,10 +86,13 @@ public final class TrinoCallerTokenClient
     private final Path cellTokenFile;
     private final Duration timeout;
     private final DataSize maxResponseSize;
+    private final Duration softTimeout;
     private final long reusePeriodNanos;
     private final Ticker ticker;
     // Present only with a reuse period. A key holds no password, see evidence().
     private final Optional<Cache<Evidence, ReusableToken>> reusableTokens;
+    // Present only with a soft failure hold period. A key holds no password, see evidence().
+    private final Optional<Cache<Evidence, Boolean>> softFailures;
     private final HashFunction evidenceHasher;
 
     @Inject
@@ -119,8 +122,28 @@ public final class TrinoCallerTokenClient
         if (reusePeriod.getValue(MILLISECONDS) < 0 || reusePeriod.getValue(SECONDS) > 300) {
             throw new IllegalArgumentException("Invalid caller token reuse period");
         }
+        Duration configuredSoftTimeout = requireNonNull(config.getSoftTimeout(), "softTimeout is null");
+        if (configuredSoftTimeout.getValue(MILLISECONDS) < 1 || configuredSoftTimeout.getValue(MILLISECONDS) > 30_000) {
+            throw new IllegalArgumentException("Invalid caller token soft timeout");
+        }
+        softTimeout = configuredSoftTimeout.compareTo(timeout) < 0 ? configuredSoftTimeout : timeout;
+        Duration softFailureHoldPeriod = requireNonNull(config.getSoftFailureHoldPeriod(), "softFailureHoldPeriod is null");
+        if (softFailureHoldPeriod.getValue(MILLISECONDS) < 0 || softFailureHoldPeriod.getValue(SECONDS) > 300) {
+            throw new IllegalArgumentException("Invalid caller token soft failure hold period");
+        }
         this.ticker = requireNonNull(ticker, "ticker is null");
         reusePeriodNanos = reusePeriod.roundTo(NANOSECONDS);
+        long softFailureHoldNanos = softFailureHoldPeriod.roundTo(NANOSECONDS);
+        if (softFailureHoldNanos == 0) {
+            softFailures = Optional.empty();
+        }
+        else {
+            softFailures = Optional.of(EvictableCacheBuilder.newBuilder()
+                    .maximumSize(MAX_REUSED_TOKENS)
+                    .expireAfterWrite(softFailureHoldNanos, NANOSECONDS)
+                    .ticker(ticker)
+                    .build());
+        }
         evidenceHasher = createEvidenceHasher();
         if (reusePeriodNanos == 0) {
             reusableTokens = Optional.empty();
@@ -142,11 +165,40 @@ public final class TrinoCallerTokenClient
      */
     public String acquire(String verifiedQualifiedLogin, String requestPassword)
     {
+        return acquire(verifiedQualifiedLogin, requestPassword, timeout);
+    }
+
+    /**
+     * A token for a login that works without one. The request waits for the lower of the
+     * soft timeout and the timeout. After a failure, the same login and password are not
+     * requested again until the soft failure hold period has passed, and the call fails
+     * at once. The hold keeps no password and no token.
+     */
+    public String acquireSoft(String verifiedQualifiedLogin, String requestPassword)
+    {
+        if (!enabled || verifiedQualifiedLogin == null || verifiedQualifiedLogin.isEmpty() || requestPassword == null || requestPassword.isEmpty()) {
+            throw new AcquisitionException();
+        }
+        Optional<Evidence> evidence = softFailures.map(_ -> evidence(verifiedQualifiedLogin, requestPassword));
+        if (evidence.isPresent() && softFailures.orElseThrow().getIfPresent(evidence.get()) != null) {
+            throw new AcquisitionException();
+        }
+        try {
+            return acquire(verifiedQualifiedLogin, requestPassword, softTimeout);
+        }
+        catch (AcquisitionException e) {
+            evidence.ifPresent(failed -> uncheckedCacheGet(softFailures.orElseThrow(), failed, () -> true));
+            throw e;
+        }
+    }
+
+    private String acquire(String verifiedQualifiedLogin, String requestPassword, Duration requestTimeout)
+    {
         if (!enabled || verifiedQualifiedLogin == null || verifiedQualifiedLogin.isEmpty() || requestPassword == null || requestPassword.isEmpty()) {
             throw new AcquisitionException();
         }
         if (reusableTokens.isEmpty()) {
-            return request(verifiedQualifiedLogin, requestPassword).token();
+            return request(verifiedQualifiedLogin, requestPassword, requestTimeout).token();
         }
         Cache<Evidence, ReusableToken> tokens = reusableTokens.get();
         try {
@@ -162,7 +214,7 @@ public final class TrinoCallerTokenClient
             }
             // The loader holds the password only for the grant request. A token that
             // this call or a concurrent one was just granted is returned as it is.
-            return uncheckedCacheGet(tokens, evidence, () -> request(verifiedQualifiedLogin, requestPassword)).token();
+            return uncheckedCacheGet(tokens, evidence, () -> request(verifiedQualifiedLogin, requestPassword, requestTimeout)).token();
         }
         catch (RuntimeException _) {
             // Do not retain the loader's failure.
@@ -177,6 +229,13 @@ public final class TrinoCallerTokenClient
                         .addAll(tokens.asMap().keySet())
                         .addAll(tokens.asMap().values())
                         .build())
+                .orElse(ImmutableSet.of());
+    }
+
+    @VisibleForTesting
+    Set<Object> softFailureEntries()
+    {
+        return softFailures.map(failures -> ImmutableSet.<Object>copyOf(failures.asMap().keySet()))
                 .orElse(ImmutableSet.of());
     }
 
@@ -204,7 +263,7 @@ public final class TrinoCallerTokenClient
         }
     }
 
-    private ReusableToken request(String verifiedQualifiedLogin, String requestPassword)
+    private ReusableToken request(String verifiedQualifiedLogin, String requestPassword, Duration requestTimeout)
     {
         try {
             String form = "grant_type=" + encode(GRANT_TYPE) +
@@ -227,8 +286,8 @@ public final class TrinoCallerTokenClient
                         .setHeader(ACCEPT_ENCODING, "identity")
                         .setVersion(HTTP_1)
                         .setFollowRedirects(false)
-                        .setRequestTimeout(timeout)
-                        .setIdleTimeout(timeout)
+                        .setRequestTimeout(requestTimeout)
+                        .setIdleTimeout(requestTimeout)
                         .setMaxResponseContentLength(maxResponseSize)
                         .setBodyGenerator(streamingBodyGenerator(FORM, body))
                         .build();
