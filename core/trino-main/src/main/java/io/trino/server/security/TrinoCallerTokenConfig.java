@@ -40,6 +40,8 @@ public class TrinoCallerTokenConfig
     private DataSize maxResponseSize = DataSize.of(64, KILOBYTE);
     private boolean allowInsecureHttpForDevelopment;
     private Duration reusePeriod = new Duration(0, SECONDS);
+    private Duration softTimeout = new Duration(2, SECONDS);
+    private Duration softFailureHoldPeriod = new Duration(30, SECONDS);
 
     public boolean isEnabled()
     {
@@ -138,6 +140,38 @@ public class TrinoCallerTokenConfig
     public TrinoCallerTokenConfig setReusePeriod(Duration reusePeriod)
     {
         this.reusePeriod = reusePeriod;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("1ms")
+    @MaxDuration("30s")
+    public Duration getSoftTimeout()
+    {
+        return softTimeout;
+    }
+
+    @Config("http-server.authentication.password.caller-token.soft-timeout")
+    @ConfigDescription("Maximum duration of one caller grant request for a login that works without a token; the lower of this and the timeout applies")
+    public TrinoCallerTokenConfig setSoftTimeout(Duration softTimeout)
+    {
+        this.softTimeout = softTimeout;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("0s")
+    @MaxDuration("5m")
+    public Duration getSoftFailureHoldPeriod()
+    {
+        return softFailureHoldPeriod;
+    }
+
+    @Config("http-server.authentication.password.caller-token.soft-failure-hold-period")
+    @ConfigDescription("Time after a failed grant request for a login that works without a token before the same login and password requests again; zero requests every time")
+    public TrinoCallerTokenConfig setSoftFailureHoldPeriod(Duration softFailureHoldPeriod)
+    {
+        this.softFailureHoldPeriod = softFailureHoldPeriod;
         return this;
     }
 

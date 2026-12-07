@@ -97,10 +97,38 @@ Metadata does not change username validation.
 
 Each target record identifies an exact credential principal.
 It requires exactly one recognized backend: `hoglake` or `ducklake`.
+Under header version 1, a target record contains exactly `principal` and `backend`.
 The operator record identifies only `__trino_ops`.
 It supplies operator evidence instead of tenant backend evidence.
 The reader rejects duplicate, conflicting, orphan, malformed, or unsupported metadata.
 It also rejects a target record for the operator.
+
+### Header version 2 and the shared Hoglake marker
+
+The reader accepts the header `# trufflehog-auth:1` or `# trufflehog-auth:2`.
+Any other version makes the file invalid.
+An older reader rejects a version 2 file, so deploy the version 2 reader to every coordinator before a version 2 file is published.
+
+Under version 2, a target record contains `principal` and `backend`, and may also contain `shared_hoglake`:
+
+```text
+# trufflehog-auth:2
+# trufflehog-target {"principal":"legacy-db.alice","backend":"ducklake","shared_hoglake":"read"}
+legacy-db.alice:<hash>
+# trufflehog-target {"principal":"example-db.bob","backend":"hoglake"}
+example-db.bob:<hash>
+# trufflehog-operator {"principal":"__trino_ops"}
+__trino_ops:<hash>
+```
+
+The only valid value of `shared_hoglake` is the JSON string `"read"`.
+The field is valid only with `"backend":"ducklake"`.
+Another value, another JSON type, a duplicate key, the field on a `hoglake` record, the field under a version 1 header, or the field on the operator record makes the file invalid.
+Every other rule above applies to both versions.
+
+The marker lets a DuckLake login request a caller token without requiring one.
+See {doc}`caller-tokens` for the behavior.
+The marker creates no group, no catalog restriction and no default catalog.
 
 A legacy file without metadata remains supported.
 Its credentials have UNKNOWN classification.

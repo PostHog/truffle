@@ -28,6 +28,8 @@ The properties use the `http-server.authentication.password.caller-token.` prefi
 | `http-server.authentication.password.caller-token.max-response-size` | `64KiB` | Response limit. Inclusive bounds: `1B` through `1MiB`. |
 | `http-server.authentication.password.caller-token.allow-insecure-http-for-development` | `false` | Permit HTTP only for explicit development or test use. |
 | `http-server.authentication.password.caller-token.reuse-period` | `0s` | Time a token is reused for the same login and password. `0s` acquires a token for every request. Inclusive bounds: `0s` through `5m`. |
+| `http-server.authentication.password.caller-token.soft-timeout` | `2s` | Request timeout for a login that works without a token. The lower of this value and `timeout` applies. Inclusive bounds: `1ms` through `30s`. |
+| `http-server.authentication.password.caller-token.soft-failure-hold-period` | `30s` | Time after a failed request for such a login before the same login and password request again. `0s` requests every time. Inclusive bounds: `0s` through `5m`. |
 
 The issuer URI must be absolute.
 It requires a host without user information, query parameters, or a fragment.
@@ -96,6 +98,7 @@ A plain Principal supplies UNKNOWN.
 | --- | --- |
 | Explicit Hoglake | Require a successful caller grant. |
 | Explicit DuckLake | Preserve the legacy path with zero issuer calls. |
+| Explicit DuckLake with the `shared_hoglake` marker | Request a caller grant. Attach the token on success. Continue without a token on any failure. |
 | Authenticated ops evidence | Preserve the operational exemption without a tenant JWT. |
 | UNKNOWN or conflicting evidence | Terminate authentication without fallback. |
 
@@ -117,7 +120,30 @@ The mapped name must also remain `__trino_ops`.
 A mapped tenant alias never establishes the exemption.
 Existing OPA authorization remains unchanged.
 
-Selected-path issuance failures terminate authentication.
+### Marked DuckLake logins
+
+A DuckLake login can carry the `shared_hoglake` marker in the {doc}`password file <password-file>` (header version 2).
+Such a login keeps working when the issuer does not.
+Core requests a token with the same client, request and reuse cache as for a Hoglake login.
+On success, core attaches the token exactly as it does for Hoglake.
+On any failure, core authenticates the login without a token.
+A failure is a refusal, a timeout, a malformed response, an empty token, or any exception.
+A failure never terminates authentication and never stops the authenticator loop.
+A query on the Hoglake catalog then fails at the connector, which requires the token.
+The marker changes no group, catalog restriction or default catalog.
+The service credential callback never carries the marker.
+
+A request for a marked login waits for at most `soft-timeout`.
+After a failed request, the same login and password are not requested again for `soft-failure-hold-period`, and the login authenticates without a token.
+Without this hold, an unreachable issuer would delay every DuckLake statement of a marked login.
+The hold keeps a keyed HMAC of the login and password, never the password or a token.
+It applies only to marked logins.
+A Hoglake login is not held and still requires a successful grant.
+The hold holds at most 10,000 entries.
+
+### Failures of required acquisition
+
+Selected-path issuance failures of a Hoglake login terminate authentication.
 Neither authentication loop tries another authenticator.
 Timeouts, disabled issuance, malformed responses, and `invalid_grant` never select legacy fallback.
 Failures expose no passwords, hashes, tokens, or issuer response bodies.

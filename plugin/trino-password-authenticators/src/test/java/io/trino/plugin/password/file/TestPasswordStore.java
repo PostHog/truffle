@@ -404,6 +404,92 @@ public class TestPasswordStore
     }
 
     @Test
+    public void testVersionTwoSharedHoglakeMarker()
+    {
+        PasswordStore store = metadataStore(
+                "# trufflehog-auth:2",
+                "# trufflehog-target {\"principal\":\"legacy-db.alice\",\"backend\":\"ducklake\",\"shared_hoglake\":\"read\"}",
+                "# trufflehog-target {\"shared_hoglake\":\"read\",\"backend\":\"ducklake\",\"principal\":\"legacy-db.carol\"}",
+                "# trufflehog-target {\"principal\":\"legacy-db.bob\",\"backend\":\"ducklake\"}",
+                "# trufflehog-target {\"principal\":\"example-db.dave\",\"backend\":\"hoglake\"}",
+                "# trufflehog-operator {\"principal\":\"__trino_ops\"}",
+                "legacy-db.alice:" + BCRYPT_PASSWORD,
+                "legacy-db.carol:" + BCRYPT_PASSWORD,
+                "legacy-db.bob:" + BCRYPT_PASSWORD,
+                "example-db.dave:" + BCRYPT_PASSWORD,
+                "__trino_ops:" + BCRYPT_PASSWORD);
+
+        assertThat(store.principal("legacy-db.alice")).isEqualTo(AuthenticatedPasswordPrincipal.tenant("legacy-db.alice", DUCKLAKE, true));
+        assertThat(store.principal("legacy-db.carol")).isEqualTo(AuthenticatedPasswordPrincipal.tenant("legacy-db.carol", DUCKLAKE, true));
+        assertThat(store.principal("legacy-db.bob")).isEqualTo(AuthenticatedPasswordPrincipal.tenant("legacy-db.bob", DUCKLAKE));
+        assertThat(((AuthenticatedPasswordPrincipal) store.principal("legacy-db.bob")).isSharedHoglakeRead()).isFalse();
+        assertThat(store.principal("example-db.dave")).isEqualTo(AuthenticatedPasswordPrincipal.tenant("example-db.dave", HOGLAKE));
+        assertThat(store.principal("__trino_ops")).isEqualTo(AuthenticatedPasswordPrincipal.operator("__trino_ops"));
+    }
+
+    @Test
+    public void testVersionTwoWithoutMarkerParsesLikeVersionOne()
+    {
+        PasswordStore store = metadataStore(
+                "# trufflehog-auth:2",
+                "# trufflehog-target {\"principal\":\"example-db.alice\",\"backend\":\"hoglake\"}",
+                "# trufflehog-target {\"principal\":\"legacy-db.root\",\"backend\":\"ducklake\"}",
+                "example-db.alice:" + BCRYPT_PASSWORD,
+                "legacy-db.root:" + BCRYPT_PASSWORD);
+        assertThat(store.principal("example-db.alice")).isEqualTo(AuthenticatedPasswordPrincipal.tenant("example-db.alice", HOGLAKE));
+        assertThat(store.principal("legacy-db.root")).isEqualTo(AuthenticatedPasswordPrincipal.tenant("legacy-db.root", DUCKLAKE));
+    }
+
+    @Test
+    public void testInvalidSharedHoglakeMarker()
+    {
+        List<String> invalidVersionTwoTargets = ImmutableList.of(
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":\"write\"}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":\"READ\"}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":\"\"}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":true}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":null}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":1}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":[\"read\"]}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":{}}",
+                "{\"principal\":\"user\",\"backend\":\"hoglake\",\"shared_hoglake\":\"read\"}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":\"read\",\"shared_hoglake\":\"read\"}",
+                "{\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":\"read\",\"extra\":\"value\"}",
+                "{\"principal\":\"user\",\"shared_hoglake\":\"read\"}",
+                "{\"principal\":\"__trino_ops\",\"backend\":\"ducklake\",\"shared_hoglake\":\"read\"}");
+        for (String json : invalidVersionTwoTargets) {
+            assertThatThrownBy(() -> metadataStore(
+                    "# trufflehog-auth:2",
+                    "# trufflehog-target " + json,
+                    "user:" + BCRYPT_PASSWORD,
+                    "__trino_ops:" + BCRYPT_PASSWORD))
+                    .isInstanceOf(TrinoException.class)
+                    .hasMessage("Error in password file line 2: Invalid authentication metadata");
+        }
+        // Version 1 keeps the exact two-field grammar
+        assertThatThrownBy(() -> metadataStore(
+                "# trufflehog-auth:1",
+                "# trufflehog-target {\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":\"read\"}",
+                "user:" + BCRYPT_PASSWORD))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Error in password file line 2: Invalid authentication metadata");
+        // The operator record is unchanged in version 2
+        assertThatThrownBy(() -> metadataStore(
+                "# trufflehog-auth:2",
+                "# trufflehog-operator {\"principal\":\"__trino_ops\",\"shared_hoglake\":\"read\"}",
+                "__trino_ops:" + BCRYPT_PASSWORD))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Error in password file line 2: Invalid authentication metadata");
+        assertThatThrownBy(() -> metadataStore(
+                "# trufflehog-auth:2",
+                "# trufflehog-target {\"principal\":\"user\",\"backend\":\"ducklake\"}",
+                "# trufflehog-target {\"principal\":\"user\",\"backend\":\"ducklake\",\"shared_hoglake\":\"read\"}",
+                "user:" + BCRYPT_PASSWORD))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Error in password file line 3: Invalid authentication metadata");
+    }
+
+    @Test
     public void testInvalidMetadataJson()
     {
         List<String> invalidTargets = ImmutableList.of(
@@ -479,7 +565,9 @@ public class TestPasswordStore
         String target = "# trufflehog-target {\"principal\":\"user\",\"backend\":\"hoglake\"}";
         String operator = "# trufflehog-operator {\"principal\":\"__trino_ops\"}";
         List<List<String>> invalidFiles = ImmutableList.of(
-                ImmutableList.of("# trufflehog-auth:2", "user:" + BCRYPT_PASSWORD),
+                ImmutableList.of("# trufflehog-auth:3", "user:" + BCRYPT_PASSWORD),
+                ImmutableList.of("# trufflehog-auth:02", "user:" + BCRYPT_PASSWORD),
+                ImmutableList.of("# trufflehog-auth:2 ", "user:" + BCRYPT_PASSWORD),
                 ImmutableList.of("# trufflehog-auth:01", "user:" + BCRYPT_PASSWORD),
                 ImmutableList.of("# trufflehog-auth:1 ", "user:" + BCRYPT_PASSWORD),
                 ImmutableList.of("# trufflehog-auth:1", "# trufflehog-auth:1"),

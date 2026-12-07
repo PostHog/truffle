@@ -55,7 +55,9 @@ class TestTrinoCallerTokenConfig
                 .setTimeout(new Duration(5, SECONDS))
                 .setMaxResponseSize(DataSize.of(64, KILOBYTE))
                 .setAllowInsecureHttpForDevelopment(false)
-                .setReusePeriod(new Duration(0, SECONDS)));
+                .setReusePeriod(new Duration(0, SECONDS))
+                .setSoftTimeout(new Duration(2, SECONDS))
+                .setSoftFailureHoldPeriod(new Duration(30, SECONDS)));
         assertValidates(new TrinoCallerTokenConfig());
     }
 
@@ -72,6 +74,8 @@ class TestTrinoCallerTokenConfig
                 .put("http-server.authentication.password.caller-token.max-response-size", "32kB")
                 .put("http-server.authentication.password.caller-token.allow-insecure-http-for-development", "true")
                 .put("http-server.authentication.password.caller-token.reuse-period", "60s")
+                .put("http-server.authentication.password.caller-token.soft-timeout", "1s")
+                .put("http-server.authentication.password.caller-token.soft-failure-hold-period", "45s")
                 .buildOrThrow();
 
         assertFullMapping(properties, new TrinoCallerTokenConfig()
@@ -81,7 +85,9 @@ class TestTrinoCallerTokenConfig
                 .setTimeout(new Duration(3, SECONDS))
                 .setMaxResponseSize(DataSize.of(32, KILOBYTE))
                 .setAllowInsecureHttpForDevelopment(true)
-                .setReusePeriod(new Duration(60, SECONDS)));
+                .setReusePeriod(new Duration(60, SECONDS))
+                .setSoftTimeout(new Duration(1, SECONDS))
+                .setSoftFailureHoldPeriod(new Duration(45, SECONDS)));
     }
 
     @Test
@@ -90,6 +96,17 @@ class TestTrinoCallerTokenConfig
         assertValidates(new TrinoCallerTokenConfig().setReusePeriod(new Duration(5, MINUTES)));
         assertFailsValidation(new TrinoCallerTokenConfig().setReusePeriod(new Duration(301, SECONDS)), "reusePeriod", "must be less than or equal to 5m", MaxDuration.class);
         assertFailsValidation(new TrinoCallerTokenConfig().setReusePeriod(null), "reusePeriod", "must not be null", NotNull.class);
+    }
+
+    @Test
+    void testSoftSettingBounds()
+    {
+        assertValidates(new TrinoCallerTokenConfig().setSoftFailureHoldPeriod(new Duration(0, SECONDS)).setSoftTimeout(new Duration(30, SECONDS)));
+        assertFailsValidation(new TrinoCallerTokenConfig().setSoftTimeout(new Duration(0, MILLISECONDS)), "softTimeout", "must be greater than or equal to 1ms", MinDuration.class);
+        assertFailsValidation(new TrinoCallerTokenConfig().setSoftTimeout(new Duration(31, SECONDS)), "softTimeout", "must be less than or equal to 30s", MaxDuration.class);
+        assertFailsValidation(new TrinoCallerTokenConfig().setSoftTimeout(null), "softTimeout", "must not be null", NotNull.class);
+        assertFailsValidation(new TrinoCallerTokenConfig().setSoftFailureHoldPeriod(new Duration(301, SECONDS)), "softFailureHoldPeriod", "must be less than or equal to 5m", MaxDuration.class);
+        assertFailsValidation(new TrinoCallerTokenConfig().setSoftFailureHoldPeriod(null), "softFailureHoldPeriod", "must not be null", NotNull.class);
     }
 
     @Test
