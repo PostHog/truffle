@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.Objects;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static io.trino.server.security.ProtectedCredentials.withoutCallerToken;
 import static java.util.Objects.requireNonNull;
 
 public class SecurityContext
@@ -63,7 +64,8 @@ public class SecurityContext
 
     public SystemSecurityContext toSystemSecurityContext()
     {
-        return new SystemSecurityContext(identity, queryId, queryStart);
+        // System access control never sees a forwarded caller token
+        return new SystemSecurityContext(withoutCallerToken(identity), queryId, queryStart);
     }
 
     @Override

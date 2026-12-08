@@ -37,6 +37,8 @@ import io.trino.spi.connector.CatalogSchemaName;
 import io.trino.spi.connector.CatalogSchemaRoutineName;
 import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ConnectorAccessControl;
+import io.trino.spi.connector.ConnectorSecurityContext;
+import io.trino.spi.connector.SchemaRoutineName;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.eventlistener.EventListener;
 import io.trino.spi.function.FunctionKind;
@@ -59,10 +61,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Principal;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -189,6 +194,91 @@ public class TestAccessControlManager
     {
         assertAccessControl(new AllowAllSystemAccessControl(), new AllowAllAccessControl(), (accessControlManager, securityContext) ->
                 accessControlManager.checkCanExecuteProcedure(securityContext, new QualifiedObjectName(TEST_CATALOG_NAME, "schema", "procedure")));
+    }
+
+    @Test
+    public void testCallerTokenReachesOnlyItsCatalogsAccessControl()
+    {
+        AtomicReference<Map<String, String>> systemCredentials = new AtomicReference<>();
+        AtomicReference<Map<String, String>> systemIdentityCredentials = new AtomicReference<>();
+        AtomicReference<Map<String, String>> connectorCredentials = new AtomicReference<>();
+        SystemAccessControl system = new AllowAllSystemAccessControl()
+        {
+            @Override
+            public void checkCanExecuteProcedure(SystemSecurityContext context, CatalogSchemaRoutineName procedure)
+            {
+                systemCredentials.set(context.getIdentity().getExtraCredentials());
+            }
+
+            @Override
+            public void checkCanExecuteQuery(Identity identity, QueryId queryId)
+            {
+                systemIdentityCredentials.set(identity.getExtraCredentials());
+            }
+        };
+        ConnectorAccessControl connector = new AllowAllAccessControl()
+        {
+            @Override
+            public void checkCanExecuteProcedure(ConnectorSecurityContext context, SchemaRoutineName procedure)
+            {
+                connectorCredentials.set(context.getIdentity().getExtraCredentials());
+            }
+        };
+        Map<String, String> ordinary = ImmutableMap.of("ordinary", "value");
+        String token = "synthetic.caller-token.signature";
+        for (String catalogs : List.of(TEST_CATALOG_NAME, "other," + TEST_CATALOG_NAME + "x")) {
+            Identity identity = Identity.forUser(USER_NAME)
+                    .withPrincipal(PRINCIPAL)
+                    .withExtraCredentials(ImmutableMap.<String, String>builder()
+                            .putAll(ordinary)
+                            .put("internal$caller_token", token)
+                            .put("internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt")
+                            .put("internal$caller_token_catalogs", catalogs)
+                            .buildOrThrow())
+                    .build();
+            assertAccessControl(system, connector, identity, (accessControlManager, securityContext) -> {
+                accessControlManager.checkCanExecuteProcedure(securityContext, new QualifiedObjectName(TEST_CATALOG_NAME, "schema", "procedure"));
+                accessControlManager.checkCanExecuteQuery(identity, queryId);
+            });
+            // A catalog the token is forwarded to sees it; any other does not, and the list itself reaches none
+            assertThat(connectorCredentials.get()).isEqualTo(catalogs.equals(TEST_CATALOG_NAME)
+                    ? ImmutableMap.of("ordinary", "value", "internal$caller_token", token, "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt")
+                    : ordinary);
+            // System access control never sees it
+            assertThat(systemCredentials.get()).isEqualTo(ordinary);
+            assertThat(systemIdentityCredentials.get()).isEqualTo(ordinary);
+        }
+    }
+
+    @Test
+    public void testQueryOwnersReachSystemAccessControlWithoutCallerTokens()
+    {
+        List<Map<String, String>> seenOwnerCredentials = new ArrayList<>();
+        try (QueryRunner queryRunner = new StandaloneQueryRunner(TEST_SESSION)) {
+            AccessControlManager accessControlManager = createAccessControlManager(queryRunner.getTransactionManager());
+            accessControlManager.setSystemAccessControls(ImmutableList.of(new AllowAllSystemAccessControl()
+            {
+                @Override
+                public Collection<Identity> filterViewQueryOwnedBy(Identity identity, Collection<Identity> queryOwners)
+                {
+                    queryOwners.forEach(owner -> seenOwnerCredentials.add(owner.getExtraCredentials()));
+                    return queryOwners;
+                }
+            }));
+            Identity owner = Identity.forUser("owner")
+                    .withExtraCredentials(ImmutableMap.of(
+                            "internal$caller_token", "synthetic.owner-token.signature",
+                            "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt",
+                            "internal$caller_token_catalogs", "lake",
+                            "ordinary", "value"))
+                    .build();
+            Identity plainOwner = Identity.ofUser("plain");
+            Collection<Identity> visible = accessControlManager.filterQueriesOwnedBy(Identity.ofUser(USER_NAME), List.of(owner, plainOwner));
+            assertThat(seenOwnerCredentials).containsExactly(ImmutableMap.of("ordinary", "value"), ImmutableMap.of());
+            // The caller gets back the owners it passed in
+            assertThat(visible).containsExactly(owner, plainOwner);
+            assertThat(visible.iterator().next()).isSameAs(owner);
+        }
     }
 
     @Test
@@ -355,6 +445,11 @@ public class TestAccessControlManager
 
     private static void assertAccessControl(SystemAccessControl systemAccessControl, ConnectorAccessControl accessControl, BiConsumer<AccessControlManager, SecurityContext> test)
     {
+        assertAccessControl(systemAccessControl, accessControl, Identity.forUser(USER_NAME).withPrincipal(PRINCIPAL).build(), test);
+    }
+
+    private static void assertAccessControl(SystemAccessControl systemAccessControl, ConnectorAccessControl accessControl, Identity identity, BiConsumer<AccessControlManager, SecurityContext> test)
+    {
         try (QueryRunner queryRunner = new StandaloneQueryRunner(TEST_SESSION)) {
             TransactionManager transactionManager = queryRunner.getTransactionManager();
             AccessControlManager accessControlManager = createAccessControlManager(transactionManager);
@@ -366,7 +461,7 @@ public class TestAccessControlManager
             queryRunner.inTransaction(transactionSession -> {
                 CatalogHandle catalogHandle = queryRunner.getPlannerContext().getMetadata().getCatalogHandle(transactionSession, TEST_CATALOG_NAME).orElseThrow();
                 accessControlManager.setConnectorAccessControlProvider(CatalogServiceProvider.singleton(catalogHandle, Optional.of(accessControl)));
-                test.accept(accessControlManager, context(transactionSession.getRequiredTransactionId()));
+                test.accept(accessControlManager, new SecurityContext(transactionSession.getRequiredTransactionId(), identity, queryId, queryStart));
                 return null;
             });
         }

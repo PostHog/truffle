@@ -99,6 +99,7 @@ public class MockConnectorFactory
     private final List<PropertyMetadata<?>> sessionProperties;
     private final Function<ConnectorMetadata, ConnectorMetadata> metadataWrapper;
     private final Consumer<ConnectorSession> cleanupQuery;
+    private final Consumer<ConnectorSession> beginQuery;
     private final Function<ConnectorSession, List<String>> listSchemaNames;
     private final BiFunction<ConnectorSession, String, List<String>> listTables;
     private final Optional<BiFunction<ConnectorSession, SchemaTablePrefix, Iterator<TableColumnsMetadata>>> streamTableColumns;
@@ -159,6 +160,7 @@ public class MockConnectorFactory
             List<PropertyMetadata<?>> sessionProperties,
             Function<ConnectorMetadata, ConnectorMetadata> metadataWrapper,
             Consumer<ConnectorSession> cleanupQuery,
+            Consumer<ConnectorSession> beginQuery,
             Function<ConnectorSession, List<String>> listSchemaNames,
             BiFunction<ConnectorSession, String, List<String>> listTables,
             Optional<BiFunction<ConnectorSession, SchemaTablePrefix, Iterator<TableColumnsMetadata>>> streamTableColumns,
@@ -215,6 +217,7 @@ public class MockConnectorFactory
         this.sessionProperties = ImmutableList.copyOf(requireNonNull(sessionProperties, "sessionProperties is null"));
         this.metadataWrapper = requireNonNull(metadataWrapper, "metadataWrapper is null");
         this.cleanupQuery = requireNonNull(cleanupQuery, "cleanupQuery is null");
+        this.beginQuery = requireNonNull(beginQuery, "beginQuery is null");
         this.listSchemaNames = requireNonNull(listSchemaNames, "listSchemaNames is null");
         this.listTables = requireNonNull(listTables, "listTables is null");
         this.streamTableColumns = requireNonNull(streamTableColumns, "streamTableColumns is null");
@@ -281,6 +284,7 @@ public class MockConnectorFactory
                 sessionProperties,
                 metadataWrapper,
                 cleanupQuery,
+                beginQuery,
                 listSchemaNames,
                 listTables,
                 streamTableColumns,
@@ -433,6 +437,7 @@ public class MockConnectorFactory
         private String name = "mock";
         private final List<PropertyMetadata<?>> sessionProperties = new ArrayList<>();
         private Consumer<ConnectorSession> cleanupQuery = _ -> {};
+        private Consumer<ConnectorSession> beginQuery = _ -> {};
         private Function<ConnectorMetadata, ConnectorMetadata> metadataWrapper = identity();
         private Function<ConnectorSession, List<String>> listSchemaNames = defaultListSchemaNames();
         private BiFunction<ConnectorSession, String, List<String>> listTables = defaultListTables();
@@ -520,6 +525,12 @@ public class MockConnectorFactory
         public Builder withCleanupQuery(Consumer<ConnectorSession> cleanupQuery)
         {
             this.cleanupQuery = cleanupQuery;
+            return this;
+        }
+
+        public Builder withBeginQuery(Consumer<ConnectorSession> beginQuery)
+        {
+            this.beginQuery = beginQuery;
             return this;
         }
 
@@ -872,6 +883,7 @@ public class MockConnectorFactory
                     sessionProperties,
                     metadataWrapper,
                     cleanupQuery,
+                    beginQuery,
                     listSchemaNames,
                     listTables,
                     streamTableColumns,

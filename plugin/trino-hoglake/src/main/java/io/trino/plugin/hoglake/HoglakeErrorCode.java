@@ -66,7 +66,17 @@ public enum HoglakeErrorCode
      * The {@code type_params.shredding} of a VARIANT column is not a valid
      * declaration of a shredded layout.
      */
-    HOGLAKE_INVALID_VARIANT_SHREDDING(7, USER_ERROR);
+    HOGLAKE_INVALID_VARIANT_SHREDDING(7, USER_ERROR),
+    /**
+     * The catalog acts as the caller, and the session carries no caller token
+     * to exchange, or the request belongs to no session.
+     */
+    HOGLAKE_CALLER_TOKEN_MISSING(8, USER_ERROR),
+    /**
+     * The token exchange endpoint refused the caller's token: it expired, or the
+     * caller is not allowed a Hoglake token.
+     */
+    HOGLAKE_CALLER_TOKEN_REFUSED(9, USER_ERROR);
 
     // Arbitrary plugin-private range; only uniqueness within this
     // connector matters (external plugins pick their own base).

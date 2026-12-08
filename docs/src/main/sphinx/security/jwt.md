@@ -101,6 +101,17 @@ The following configuration properties are available:
 * - `http-server.authentication.jwt.user-mapping.file`
   - The path to a JSON file that contains a set of [user mapping
     rules](/security/user-mapping) for this authentication system.
+* - `http-server.authentication.jwt.forward-token`
+  - Attach the verified JWT to the session, so a connector can act as the
+    caller. See [](security-forward-caller-token). Defaults to `false`.
+* - `http-server.authentication.forward-token.catalogs`
+  - Comma-separated catalogs whose connector sessions receive a forwarded
+    token, from this or the OAuth 2.0 authenticator. Required with
+    `forward-token`. See [](security-forward-caller-token). Defaults to none.
+* - `http-server.authentication.jwt.min-remaining-lifetime`
+  - Refuse a JWT whose `exp` claim is less than this duration away, as if it
+    had expired. A JWT without `exp` is not refused. Defaults to `0s`, which
+    disables the check.
 :::
 
 Use the `http-server.authentication.jwt.key-file` property to specify
@@ -121,6 +132,61 @@ either:
   If the file path contains `${KID}`, then Trino interpolates the `kid`
   from the JWT header into the file path before loading this key. This enables support
   for setups with multiple keys.
+
+(security-forward-caller-token)=
+## Forwarding the caller's token
+
+With `http-server.authentication.jwt.forward-token=true`, the coordinator
+attaches the JWT it verified to the session as the extra credential
+`internal$caller_token`, and its type,
+`urn:ietf:params:oauth:token-type:jwt`, as `internal$caller_token_type`.
+The {ref}`OAuth 2.0 authenticator <trino-oauth2-forward-access-token>`
+attaches its access token under the same names. A connector that acts as the
+caller, such as the [Hoglake connector](hoglake-caller-exchange), exchanges
+the token for its own credential.
+
+Only the catalogs named in `http-server.authentication.forward-token.catalogs`
+receive the token. Every other catalog's connector sessions, and its access
+control, hold no trace of it, so a connector that can read any named extra
+credential, such as a JDBC catalog's `password-credential-name`, cannot read
+it. System access control never sees it either. This protects the token from
+connectors that read the credentials they are given; it is not a boundary
+against a malicious plugin running in the coordinator process. The coordinator does not start
+with either forwarding property set and no catalogs named. As the catalogs' own
+properties decide where the token goes, forwarding also requires
+`catalog.management=static`: the coordinator does not start with dynamic
+catalog management, under which any user allowed `CREATE CATALOG` could define
+such a catalog.
+
+```text
+http-server.authentication.jwt.forward-token=true
+http-server.authentication.forward-token.catalogs=lake
+```
+
+The credential is protected like other `internal$` credentials:
+
+- A client cannot set it. The extra credential header refuses every
+  `internal$` name.
+- It belongs to the authenticated user only. It is removed when the session
+  user or the original user differs from the authenticated user, and from
+  any identity derived from the session, such as a view owner's.
+- Only the coordinator holds it. No task update carries it, and any node
+  drops it from a task update it receives. A task of the coordinator's own
+  process, such as the one that reads `information_schema`, receives it in
+  memory, not over internal HTTP, and its connector sessions filter it by
+  catalog like the query's. Whether an update goes to the coordinator's own
+  process is decided for each update, from the address it is sent to. A node is
+  the coordinator only if it matches the coordinator's own identity and
+  address, so a node announcing the coordinator's id does not receive it.
+
+A JWT without an `exp` claim still authenticates, but is not forwarded: it
+would act as the user indefinitely wherever it went. A catalog that acts as the
+caller then fails closed for that session.
+
+`http-server.authentication.jwt.min-remaining-lifetime` keeps a query from
+starting on a token that may expire before the connector exchanges it. Set it
+to the longest time a query takes to reach its last exchange, and below the
+lifetime of the tokens the issuer mints, or every token is refused.
 
 ## Using JWTs with clients
 

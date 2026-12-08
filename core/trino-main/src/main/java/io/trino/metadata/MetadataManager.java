@@ -169,6 +169,7 @@ import static io.trino.metadata.RedirectionAwareTableHandle.withRedirectionTo;
 import static io.trino.metadata.SignatureBinder.applyBoundVariables;
 import static io.trino.plugin.base.expression.ConnectorExpressions.extractVariables;
 import static io.trino.spi.ErrorType.EXTERNAL;
+import static io.trino.spi.ErrorType.USER_ERROR;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_COLUMN_NAME;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_MISSING;
@@ -223,7 +224,8 @@ public final class MetadataManager
         functionResolver = new BuiltinFunctionResolver(this, typeManager, globalFunctionCatalog);
         this.catalogManager = requireNonNull(catalogManager, "catalogManager is null");
 
-        this.systemSecurityMetadata = requireNonNull(systemSecurityMetadata, "systemSecurityMetadata is null");
+        // System security metadata never sees a forwarded caller token, whichever implementation is bound
+        this.systemSecurityMetadata = new CallerTokenStrippingSystemSecurityMetadata(requireNonNull(systemSecurityMetadata, "systemSecurityMetadata is null"));
         this.transactionManager = requireNonNull(transactionManager, "transactionManager is null");
         this.languageFunctionManager = requireNonNull(languageFunctionManager, "languageFunctionManager is null");
         this.tableFunctionRegistry = requireNonNull(tableFunctionRegistry, "tableFunctionRegistry is null");
@@ -782,7 +784,10 @@ public final class MetadataManager
                         errorCode.equals(TABLE_NOT_FOUND.toErrorCode()) ||
                         errorCode.equals(NOT_FOUND.toErrorCode()) ||
                         // e.g. Iceberg/Delta table being deleted concurrently resulting in failure to load metadata from filesystem
-                        errorCode.getType() == EXTERNAL)
+                        errorCode.getType() == EXTERNAL ||
+                        // the user's own condition, not a server fault, e.g. a catalog that acts as the
+                        // caller and the session has no token for it
+                        errorCode.getType() == USER_ERROR)
                 .orElse(false);
         if (silent) {
             log.debug(e, "Failed to get metadata for table: %s", tablePrefix);
@@ -3025,7 +3030,14 @@ public final class MetadataManager
             checkState(!finished, "Query is already finished");
             if (catalogs.putIfAbsent(catalogMetadata.getCatalogHandle(), catalogMetadata) == null) {
                 ConnectorSession connectorSession = session.toConnectorSession(catalogMetadata.getCatalogHandle());
-                catalogMetadata.getMetadata(session).beginQuery(connectorSession);
+                try {
+                    catalogMetadata.getMetadata(session).beginQuery(connectorSession);
+                }
+                catch (RuntimeException | Error e) {
+                    // A query the connector refused never began there, so it is not cleaned up there
+                    catalogs.remove(catalogMetadata.getCatalogHandle());
+                    throw e;
+                }
             }
         }
 

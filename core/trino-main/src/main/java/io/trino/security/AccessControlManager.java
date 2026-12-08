@@ -71,6 +71,7 @@ import java.security.Principal;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -89,6 +90,8 @@ import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.configuration.ConfigurationLoader.loadPropertiesFrom;
+import static io.trino.server.security.ProtectedCredentials.forCatalog;
+import static io.trino.server.security.ProtectedCredentials.withoutCallerToken;
 import static io.trino.spi.StandardErrorCode.INVALID_COLUMN_MASK;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.SERVER_STARTING_UP;
@@ -329,7 +332,7 @@ public class AccessControlManager
         requireNonNull(identity, "identity is null");
         requireNonNull(userName, "userName is null");
 
-        systemAuthorizationCheck(control -> control.checkCanImpersonateUser(identity, userName));
+        systemAuthorizationCheck(control -> control.checkCanImpersonateUser(withoutCallerToken(identity), userName));
     }
 
     @Override
@@ -347,7 +350,7 @@ public class AccessControlManager
     {
         requireNonNull(identity, "identity is null");
 
-        systemAuthorizationCheck(control -> control.checkCanReadSystemInformation(identity));
+        systemAuthorizationCheck(control -> control.checkCanReadSystemInformation(withoutCallerToken(identity)));
     }
 
     @Override
@@ -355,7 +358,7 @@ public class AccessControlManager
     {
         requireNonNull(identity, "identity is null");
 
-        systemAuthorizationCheck(control -> control.checkCanWriteSystemInformation(identity));
+        systemAuthorizationCheck(control -> control.checkCanWriteSystemInformation(withoutCallerToken(identity)));
     }
 
     @Override
@@ -363,7 +366,7 @@ public class AccessControlManager
     {
         requireNonNull(identity, "identity is null");
 
-        systemAuthorizationCheck(control -> control.checkCanExecuteQuery(identity, queryId));
+        systemAuthorizationCheck(control -> control.checkCanExecuteQuery(withoutCallerToken(identity), queryId));
     }
 
     @Override
@@ -371,7 +374,7 @@ public class AccessControlManager
     {
         requireNonNull(identity, "identity is null");
 
-        systemAuthorizationCheck(control -> control.checkCanViewQueryOwnedBy(identity, queryOwner));
+        systemAuthorizationCheck(control -> control.checkCanViewQueryOwnedBy(withoutCallerToken(identity), withoutCallerToken(queryOwner)));
     }
 
     @Override
@@ -381,10 +384,22 @@ public class AccessControlManager
             // Do not call plugin-provided implementation unnecessarily.
             return ImmutableSet.of();
         }
+        // System access control sees the owners without their forwarded caller tokens; the
+        // owners it keeps are returned as they were given
+        Map<Identity, Identity> originals = new IdentityHashMap<>();
+        Collection<Identity> owners = queryOwners.stream()
+                .map(owner -> {
+                    Identity stripped = withoutCallerToken(owner);
+                    originals.put(stripped, owner);
+                    return stripped;
+                })
+                .collect(toImmutableList());
         for (SystemAccessControl systemAccessControl : getSystemAccessControls()) {
-            queryOwners = systemAccessControl.filterViewQueryOwnedBy(identity, queryOwners);
+            owners = systemAccessControl.filterViewQueryOwnedBy(withoutCallerToken(identity), owners);
         }
-        return queryOwners;
+        return owners.stream()
+                .map(owner -> originals.getOrDefault(owner, owner))
+                .collect(toImmutableList());
     }
 
     @Override
@@ -393,7 +408,7 @@ public class AccessControlManager
         requireNonNull(identity, "identity is null");
         requireNonNull(queryOwner, "queryOwner is null");
 
-        systemAuthorizationCheck(control -> control.checkCanKillQueryOwnedBy(identity, queryOwner));
+        systemAuthorizationCheck(control -> control.checkCanKillQueryOwnedBy(withoutCallerToken(identity), withoutCallerToken(queryOwner)));
     }
 
     @Override
@@ -1152,7 +1167,7 @@ public class AccessControlManager
         requireNonNull(identity, "identity is null");
         requireNonNull(propertyName, "propertyName is null");
 
-        systemAuthorizationCheck(control -> control.checkCanSetSystemSessionProperty(identity, queryId, propertyName));
+        systemAuthorizationCheck(control -> control.checkCanSetSystemSessionProperty(withoutCallerToken(identity), queryId, propertyName));
     }
 
     @Override
@@ -1735,7 +1750,8 @@ public class AccessControlManager
     {
         return new ConnectorSecurityContext(
                 transactionManager.getRequiredCatalogMetadata(requiredTransactionId, catalogName).getTransactionHandleFor(CatalogHandleType.NORMAL),
-                identity.toConnectorIdentity(catalogName),
+                // A connector's access control sees a forwarded caller token only as its sessions do
+                forCatalog(identity, Optional.of(catalogName)).toConnectorIdentity(catalogName),
                 queryId);
     }
 

@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.log.Logger;
 import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
@@ -149,6 +150,8 @@ public class HoglakeClient
     private final boolean localOnly;
     private final boolean ownsHttpClient;
     private final Optional<String> queryId;
+    // With caller exchange, each session's requests carry a token exchanged for its user
+    private final Optional<HoglakeCallerTokenExchange> callerTokenExchange;
 
     public HoglakeClient(String baseUri, String catalog)
     {
@@ -171,8 +174,23 @@ public class HoglakeClient
         this(baseUri, catalog, requestTimeout, Ticker.systemTicker(), tokenSource);
     }
 
+    /**
+     * The catalog's client. With {@code callerTokenExchange}, {@link #forSession} gives each
+     * session a client that sends a token exchanged for the session's user, and
+     * {@code tokenSource} serves only the requests that belong to no session.
+     */
+    public HoglakeClient(String baseUri, String catalog, Duration requestTimeout, HoglakeTokenSource tokenSource, Optional<HoglakeCallerTokenExchange> callerTokenExchange)
+    {
+        this(baseUri, catalog, requestTimeout, Ticker.systemTicker(), tokenSource, callerTokenExchange);
+    }
+
     @VisibleForTesting
     public HoglakeClient(String baseUri, String catalog, Duration requestTimeout, Ticker ticker, HoglakeTokenSource tokenSource)
+    {
+        this(baseUri, catalog, requestTimeout, ticker, tokenSource, Optional.empty());
+    }
+
+    private HoglakeClient(String baseUri, String catalog, Duration requestTimeout, Ticker ticker, HoglakeTokenSource tokenSource, Optional<HoglakeCallerTokenExchange> callerTokenExchange)
     {
         this.columnStatsSupport = new ScanIncludeSupport(COLUMN_STATS);
         this.splitOffsetsSupport = new ScanIncludeSupport(SPLIT_OFFSETS);
@@ -189,6 +207,7 @@ public class HoglakeClient
         this.routeGuard = RouteGuard.ALLOW_ALL;
         this.localOnly = false;
         this.queryId = Optional.empty();
+        this.callerTokenExchange = requireNonNull(callerTokenExchange, "callerTokenExchange is null");
         this.mapper = new ObjectMapper()
                 .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     }
@@ -222,11 +241,12 @@ public class HoglakeClient
         this.routeGuard = requireNonNull(routeGuard, "routeGuard is null");
         this.localOnly = localOnly;
         this.queryId = Optional.empty();
+        this.callerTokenExchange = Optional.empty();
         this.mapper = new ObjectMapper()
                 .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     }
 
-    private HoglakeClient(HoglakeClient client, String queryId)
+    private HoglakeClient(HoglakeClient client, Optional<String> queryId, HoglakeTokenSource tokenSource)
     {
         this.columnStatsSupport = client.columnStatsSupport;
         this.splitOffsetsSupport = client.splitOffsetsSupport;
@@ -234,13 +254,14 @@ public class HoglakeClient
         this.catalog = client.catalog;
         this.requestTimeout = client.requestTimeout;
         this.ticker = client.ticker;
-        this.tokenSource = client.tokenSource;
+        this.tokenSource = requireNonNull(tokenSource, "tokenSource is null");
         this.httpClient = client.httpClient;
         this.ownsHttpClient = false;
         this.routeGuard = client.routeGuard;
         this.localOnly = client.localOnly;
-        this.queryId = Optional.of(requireNonNull(queryId, "queryId is null"));
+        this.queryId = requireNonNull(queryId, "queryId is null");
         this.mapper = client.mapper;
+        this.callerTokenExchange = client.callerTokenExchange;
     }
 
     /**
@@ -250,7 +271,38 @@ public class HoglakeClient
      */
     public HoglakeClient forQuery(String queryId)
     {
-        return new HoglakeClient(this, queryId);
+        return new HoglakeClient(this, Optional.of(requireNonNull(queryId, "queryId is null")), tokenSource);
+    }
+
+    /**
+     * This client sending the tokens of {@code tokenSource}. It shares everything else
+     * with this client, and closing it closes nothing.
+     */
+    public HoglakeClient withTokenSource(HoglakeTokenSource tokenSource)
+    {
+        return new HoglakeClient(this, queryId, tokenSource);
+    }
+
+    /**
+     * Whether this catalog acts as each query's user ({@code hoglake.auth.caller-exchange-uri}).
+     */
+    public boolean actsAsCaller()
+    {
+        return callerTokenExchange.isPresent();
+    }
+
+    /**
+     * This client for the session's query, as {@link #forQuery}. In a catalog that
+     * exchanges its callers' tokens, it also sends the session user's own Hoglake
+     * token, and refuses every request when the session carries no access token.
+     */
+    public HoglakeClient forSession(ConnectorSession session)
+    {
+        HoglakeClient client = forQuery(session.getQueryId());
+        if (callerTokenExchange.isEmpty()) {
+            return client;
+        }
+        return client.withTokenSource(callerTokenExchange.get().forCaller(session.getIdentity().getExtraCredentials()));
     }
 
     /**

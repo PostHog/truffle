@@ -14,6 +14,7 @@
 package io.trino.server.security.jwt;
 
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -24,6 +25,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TestJwtAuthenticatorConfig
 {
@@ -36,7 +39,9 @@ public class TestJwtAuthenticatorConfig
                 .setRequiredIssuer(null)
                 .setPrincipalField("sub")
                 .setUserMappingPattern(null)
-                .setUserMappingFile(null));
+                .setUserMappingFile(null)
+                .setForwardToken(false)
+                .setMinRemainingLifetime(new Duration(0, SECONDS)));
     }
 
     @Test
@@ -53,6 +58,8 @@ public class TestJwtAuthenticatorConfig
                 .put("http-server.authentication.jwt.principal-field", "some-field")
                 .put("http-server.authentication.jwt.user-mapping.pattern", "(.*)@something")
                 .put("http-server.authentication.jwt.user-mapping.file", userMappingFile.toString())
+                .put("http-server.authentication.jwt.forward-token", "true")
+                .put("http-server.authentication.jwt.min-remaining-lifetime", "2m")
                 .buildOrThrow();
 
         JwtAuthenticatorConfig expected = new JwtAuthenticatorConfig()
@@ -61,7 +68,9 @@ public class TestJwtAuthenticatorConfig
                 .setRequiredIssuer("some-issuer")
                 .setPrincipalField("some-field")
                 .setUserMappingPattern("(.*)@something")
-                .setUserMappingFile(userMappingFile.toFile());
+                .setUserMappingFile(userMappingFile.toFile())
+                .setForwardToken(true)
+                .setMinRemainingLifetime(new Duration(2, MINUTES));
 
         assertFullMapping(properties, expected);
     }

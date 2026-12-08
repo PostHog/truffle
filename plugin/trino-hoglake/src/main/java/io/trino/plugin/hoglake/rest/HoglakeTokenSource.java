@@ -17,6 +17,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
+import io.trino.spi.ErrorCodeSupplier;
 import io.trino.spi.TrinoException;
 
 import java.io.IOException;
@@ -225,19 +226,55 @@ public interface HoglakeTokenSource
                 if (token.isEmpty() || expiresIn <= 0) {
                     throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "Hoglake token endpoint returned no usable token");
                 }
-                Duration lifetime = Duration.ofSeconds(expiresIn);
-                Duration margin = REFRESH_MARGIN.compareTo(lifetime.dividedBy(5)) < 0 ? REFRESH_MARGIN : lifetime.dividedBy(5);
-                return new Cached(token, ticker.read() + lifetime.minus(margin).toNanos());
+                return new Cached(token, ticker.read() + reuseFor(Duration.ofSeconds(expiresIn)).toNanos());
             }
             catch (IOException e) {
                 throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "malformed response from the Hoglake token endpoint", e);
             }
         }
 
-        private static String form(String value)
+        /**
+         * How long a token with this lifetime is used before a new one is minted: until
+         * {@link #REFRESH_MARGIN} before expiry, or a fifth of the lifetime before it for
+         * a token shorter than five margins.
+         */
+        static Duration reuseFor(Duration lifetime)
+        {
+            Duration margin = REFRESH_MARGIN.compareTo(lifetime.dividedBy(5)) < 0 ? REFRESH_MARGIN : lifetime.dividedBy(5);
+            return lifetime.minus(margin);
+        }
+
+        static String form(String value)
         {
             return URLEncoder.encode(value, UTF_8);
         }
+    }
+
+    /**
+     * Refuses every request, before anything is sent. What a caller-exchange catalog
+     * uses where there is no caller: a request outside any session, or a session
+     * without the caller's forwarded access token.
+     */
+    final class Refusing
+            implements HoglakeTokenSource
+    {
+        private final ErrorCodeSupplier errorCode;
+        private final String message;
+
+        public Refusing(ErrorCodeSupplier errorCode, String message)
+        {
+            this.errorCode = requireNonNull(errorCode, "errorCode is null");
+            this.message = requireNonNull(message, "message is null");
+        }
+
+        @Override
+        public Optional<String> token(Duration timeout)
+        {
+            throw new TrinoException(errorCode, message);
+        }
+
+        @Override
+        public void invalidate(String token) {}
     }
 
     /**

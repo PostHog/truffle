@@ -28,6 +28,7 @@ import io.trino.connector.CatalogHandle;
 import io.trino.metadata.SessionPropertyManager;
 import io.trino.security.AccessControl;
 import io.trino.security.SecurityContext;
+import io.trino.server.security.ProtectedCredentials;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.CatalogSchemaName;
@@ -58,6 +59,9 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
+import static io.trino.server.security.ProtectedCredentials.forCatalog;
+import static io.trino.server.security.ProtectedCredentials.hasCallerToken;
+import static io.trino.server.security.ProtectedCredentials.withoutCallerBoundCredentials;
 import static io.trino.spi.StandardErrorCode.CATALOG_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_FOUND;
 import static io.trino.sql.SqlPath.EMPTY_PATH;
@@ -66,8 +70,6 @@ import static java.util.Objects.requireNonNull;
 
 public final class Session
 {
-    private static final String HOGLAKE_SESSION_JWT = "internal$hoglake_session_jwt";
-
     private final QueryId queryId;
     private final Span querySpan;
     private final Optional<TransactionId> transactionId;
@@ -557,9 +559,50 @@ public final class Session
                 Optional.empty());
     }
 
+    /**
+     * This session without the forwarded caller token, for code that must never see it,
+     * such as system security metadata.
+     */
+    public Session withoutCallerToken()
+    {
+        if (!hasCallerToken(identity) && !hasCallerToken(originalIdentity)) {
+            return this;
+        }
+        return new Session(
+                queryId,
+                querySpan,
+                transactionId,
+                clientTransactionSupport,
+                ProtectedCredentials.withoutCallerToken(identity),
+                ProtectedCredentials.withoutCallerToken(originalIdentity),
+                source,
+                catalog,
+                schema,
+                path,
+                traceToken,
+                timeZoneKey,
+                locale,
+                remoteUserAddress,
+                userAgent,
+                clientInfo,
+                clientTags,
+                clientCapabilities,
+                resourceEstimates,
+                start,
+                systemProperties,
+                defaultedSystemProperties,
+                catalogProperties,
+                defaultedCatalogProperties,
+                sessionPropertyManager,
+                preparedStatements,
+                protocolHeaders,
+                exchangeEncryptionKey,
+                queryDataEncoding);
+    }
+
     public ConnectorSession toConnectorSession()
     {
-        return new FullConnectorSession(this, connectorSessionIdentity().toConnectorIdentity());
+        return new FullConnectorSession(this, forCatalog(connectorSessionIdentity(), Optional.empty()).toConnectorIdentity());
     }
 
     public ConnectorSession toConnectorSession(CatalogHandle catalogHandle)
@@ -569,7 +612,7 @@ public final class Session
         String catalogName = catalogHandle.getCatalogName().toString();
         return new FullConnectorSession(
                 this,
-                connectorSessionIdentity().toConnectorIdentity(catalogName),
+                forCatalog(connectorSessionIdentity(), Optional.of(catalogName)).toConnectorIdentity(catalogName),
                 catalogProperties.getOrDefault(catalogName, ImmutableMap.of()),
                 catalogHandle,
                 catalogName,
@@ -578,16 +621,12 @@ public final class Session
 
     private Identity connectorSessionIdentity()
     {
-        if (identity.getUser().equals(originalIdentity.getUser()) || !identity.getExtraCredentials().containsKey(HOGLAKE_SESSION_JWT)) {
+        if (identity.getUser().equals(originalIdentity.getUser())) {
             return identity;
         }
 
-        // Derived users must not reuse the original caller's Hoglake token.
-        Map<String, String> credentials = new HashMap<>(identity.getExtraCredentials());
-        credentials.remove(HOGLAKE_SESSION_JWT);
-        return Identity.from(identity)
-                .withExtraCredentials(credentials)
-                .build();
+        // Derived users must not reuse the original caller's tokens.
+        return withoutCallerBoundCredentials(identity);
     }
 
     public SessionRepresentation toSessionRepresentation()
