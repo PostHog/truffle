@@ -50,6 +50,7 @@ public class PasswordAuthenticator
     private final Optional<String> alternateHeaderName;
     private final boolean callerTokensEnabled;
     private final BiFunction<String, String, String> callerTokenAcquirer;
+    private final BiFunction<String, String, String> softCallerTokenAcquirer;
 
     @Inject
     public PasswordAuthenticator(
@@ -62,7 +63,8 @@ public class PasswordAuthenticator
                 config,
                 protocolConfig,
                 callerTokenClient.isPresent(),
-                (user, password) -> callerTokenClient.orElseThrow().acquire(user, password));
+                (user, password) -> callerTokenClient.orElseThrow().acquire(user, password),
+                (user, password) -> callerTokenClient.orElseThrow().acquireSoft(user, password));
     }
 
     @VisibleForTesting
@@ -73,6 +75,18 @@ public class PasswordAuthenticator
             boolean callerTokensEnabled,
             BiFunction<String, String, String> callerTokenAcquirer)
     {
+        this(authenticatorManager, config, protocolConfig, callerTokensEnabled, callerTokenAcquirer, callerTokenAcquirer);
+    }
+
+    @VisibleForTesting
+    PasswordAuthenticator(
+            PasswordAuthenticatorManager authenticatorManager,
+            PasswordAuthenticatorConfig config,
+            ProtocolConfig protocolConfig,
+            boolean callerTokensEnabled,
+            BiFunction<String, String, String> callerTokenAcquirer,
+            BiFunction<String, String, String> softCallerTokenAcquirer)
+    {
         this.userMapping = createUserMapping(config.getUserMappingPattern(), config.getUserMappingFile());
         this.hostQualifiedUsers = config.createHostQualifiedUsers();
         this.authenticatorManager = requireNonNull(authenticatorManager, "authenticatorManager is null");
@@ -80,6 +94,7 @@ public class PasswordAuthenticator
         this.alternateHeaderName = protocolConfig.getAlternateHeaderName();
         this.callerTokensEnabled = callerTokensEnabled;
         this.callerTokenAcquirer = requireNonNull(callerTokenAcquirer, "callerTokenAcquirer is null");
+        this.softCallerTokenAcquirer = requireNonNull(softCallerTokenAcquirer, "softCallerTokenAcquirer is null");
     }
 
     @Override
@@ -186,7 +201,17 @@ public class PasswordAuthenticator
         }
         switch (evidence.backend().orElseThrow()) {
             case DUCKLAKE -> {
-                return identity;
+                if (!evidence.isSharedHoglakeRead()) {
+                    return identity;
+                }
+                // The login works without a token, so no failure of the issuer may refuse it.
+                Optional<String> token = acquireSoftCallerToken(evidence.getName(), password);
+                if (token.isEmpty()) {
+                    return identity;
+                }
+                return Identity.from(identity)
+                        .withAdditionalExtraCredentials(Map.of(HOGLAKE_SESSION_JWT, token.get()))
+                        .build();
             }
             case HOGLAKE -> {
                 String token;
@@ -206,6 +231,21 @@ public class PasswordAuthenticator
             }
         }
         throw new TerminalAuthenticationException();
+    }
+
+    private Optional<String> acquireSoftCallerToken(String qualifiedUser, String password)
+    {
+        try {
+            String token = softCallerTokenAcquirer.apply(qualifiedUser, password);
+            if (token == null || token.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(token);
+        }
+        catch (RuntimeException _) {
+            // Issuer failures can contain caller evidence or response bodies.
+            return Optional.empty();
+        }
     }
 
     private static Optional<String> qualifiedDatabase(String user)

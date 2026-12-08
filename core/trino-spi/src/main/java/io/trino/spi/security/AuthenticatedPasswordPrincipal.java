@@ -31,22 +31,37 @@ public final class AuthenticatedPasswordPrincipal
     private final String name;
     private final Optional<Backend> backend;
     private final boolean operator;
+    private final boolean sharedHoglakeRead;
 
-    private AuthenticatedPasswordPrincipal(String name, Optional<Backend> backend, boolean operator)
+    private AuthenticatedPasswordPrincipal(String name, Optional<Backend> backend, boolean operator, boolean sharedHoglakeRead)
     {
         this.name = requireNonNull(name, "name is null");
         this.backend = requireNonNull(backend, "backend is null");
         this.operator = operator;
+        this.sharedHoglakeRead = sharedHoglakeRead;
     }
 
     public static AuthenticatedPasswordPrincipal tenant(String verifiedPrincipal, Backend backend)
     {
-        return new AuthenticatedPasswordPrincipal(verifiedPrincipal, Optional.of(backend), false);
+        return new AuthenticatedPasswordPrincipal(verifiedPrincipal, Optional.of(backend), false, false);
+    }
+
+    /**
+     * A tenant login that may also read the shared Hoglake catalog. The marker is valid
+     * only for a DuckLake login, and it grants no catalog, group or default catalog.
+     */
+    public static AuthenticatedPasswordPrincipal tenant(String verifiedPrincipal, Backend backend, boolean sharedHoglakeRead)
+    {
+        requireNonNull(backend, "backend is null");
+        if (sharedHoglakeRead && backend != Backend.DUCKLAKE) {
+            throw new IllegalArgumentException("Shared Hoglake read requires the DuckLake backend");
+        }
+        return new AuthenticatedPasswordPrincipal(verifiedPrincipal, Optional.of(backend), false, sharedHoglakeRead);
     }
 
     public static AuthenticatedPasswordPrincipal operator(String verifiedPrincipal)
     {
-        return new AuthenticatedPasswordPrincipal(verifiedPrincipal, Optional.empty(), true);
+        return new AuthenticatedPasswordPrincipal(verifiedPrincipal, Optional.empty(), true, false);
     }
 
     @Override
@@ -58,6 +73,11 @@ public final class AuthenticatedPasswordPrincipal
     public Optional<Backend> backend()
     {
         return backend;
+    }
+
+    public boolean isSharedHoglakeRead()
+    {
+        return sharedHoglakeRead;
     }
 
     public boolean isOperator()
@@ -81,12 +101,12 @@ public final class AuthenticatedPasswordPrincipal
             return false;
         }
         AuthenticatedPasswordPrincipal that = (AuthenticatedPasswordPrincipal) object;
-        return operator == that.operator && name.equals(that.name) && backend.equals(that.backend);
+        return operator == that.operator && sharedHoglakeRead == that.sharedHoglakeRead && name.equals(that.name) && backend.equals(that.backend);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(name, backend, operator);
+        return Objects.hash(name, backend, operator, sharedHoglakeRead);
     }
 }

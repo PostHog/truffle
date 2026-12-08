@@ -34,7 +34,10 @@ import static io.trino.spi.security.AuthenticatedPasswordPrincipal.Backend.HOGLA
 record PasswordFileMetadata(List<String> credentialLines, Map<String, AuthenticatedPasswordPrincipal> classifications)
 {
     private static final String HEADER_PREFIX = "# trufflehog-auth:";
-    private static final String HEADER = HEADER_PREFIX + "1";
+    private static final String HEADER_VERSION_1 = HEADER_PREFIX + "1";
+    private static final String HEADER_VERSION_2 = HEADER_PREFIX + "2";
+    private static final String SHARED_HOGLAKE_FIELD = "shared_hoglake";
+    private static final String SHARED_HOGLAKE_READ = "read";
     private static final String TARGET_PREFIX = "# trufflehog-target ";
     private static final String OPERATOR_PREFIX = "# trufflehog-operator ";
     private static final String OPERATOR = "__trino_ops";
@@ -52,22 +55,24 @@ record PasswordFileMetadata(List<String> credentialLines, Map<String, Authentica
         Map<String, AuthenticatedPasswordPrincipal> classifications = new HashMap<>();
         boolean firstNonemptyLine = true;
         boolean headerPresent = false;
+        boolean sharedHoglakeAllowed = false;
         for (int index = 0; index < lines.size(); index++) {
             String line = lines.get(index);
             boolean header = line.startsWith(HEADER_PREFIX);
             boolean target = line.startsWith(TARGET_PREFIX);
             boolean operator = line.startsWith(OPERATOR_PREFIX);
             if (header) {
-                if (!firstNonemptyLine || headerPresent || !line.equals(HEADER)) {
+                if (!firstNonemptyLine || headerPresent || !(line.equals(HEADER_VERSION_1) || line.equals(HEADER_VERSION_2))) {
                     throw invalidMetadata(index + 1);
                 }
                 headerPresent = true;
+                sharedHoglakeAllowed = line.equals(HEADER_VERSION_2);
             }
             else if (target || operator) {
                 if (!headerPresent) {
                     throw invalidMetadata(index + 1);
                 }
-                AuthenticatedPasswordPrincipal principal = parseRecord(line, target, index + 1);
+                AuthenticatedPasswordPrincipal principal = parseRecord(line, target, sharedHoglakeAllowed, index + 1);
                 if (classifications.putIfAbsent(principal.getName(), principal) != null) {
                     throw invalidMetadata(index + 1);
                 }
@@ -86,7 +91,7 @@ record PasswordFileMetadata(List<String> credentialLines, Map<String, Authentica
         return new PasswordFileMetadata(credentials.build(), classifications);
     }
 
-    private static AuthenticatedPasswordPrincipal parseRecord(String line, boolean target, int lineNumber)
+    private static AuthenticatedPasswordPrincipal parseRecord(String line, boolean target, boolean sharedHoglakeAllowed, int lineNumber)
     {
         JsonRecord record;
         try {
@@ -110,7 +115,9 @@ record PasswordFileMetadata(List<String> credentialLines, Map<String, Authentica
             }
             return AuthenticatedPasswordPrincipal.operator(principal);
         }
-        if (!fields.keySet().equals(Set.of("principal", "backend")) || principal.equals(OPERATOR)) {
+        boolean sharedHoglakeRead = fields.containsKey(SHARED_HOGLAKE_FIELD);
+        Set<String> expectedFields = sharedHoglakeRead ? Set.of("principal", "backend", SHARED_HOGLAKE_FIELD) : Set.of("principal", "backend");
+        if (!fields.keySet().equals(expectedFields) || principal.equals(OPERATOR)) {
             throw invalidMetadata(lineNumber);
         }
         Backend backend = switch (fields.get("backend")) {
@@ -118,7 +125,10 @@ record PasswordFileMetadata(List<String> credentialLines, Map<String, Authentica
             case "ducklake" -> DUCKLAKE;
             default -> throw invalidMetadata(lineNumber);
         };
-        return AuthenticatedPasswordPrincipal.tenant(principal, backend);
+        if (sharedHoglakeRead && (!sharedHoglakeAllowed || backend != DUCKLAKE || !SHARED_HOGLAKE_READ.equals(fields.get(SHARED_HOGLAKE_FIELD)))) {
+            throw invalidMetadata(lineNumber);
+        }
+        return AuthenticatedPasswordPrincipal.tenant(principal, backend, sharedHoglakeRead);
     }
 
     private static TrinoException invalidMetadata(int lineNumber)
@@ -133,7 +143,7 @@ record PasswordFileMetadata(List<String> credentialLines, Map<String, Authentica
         @JsonAnySetter
         public void addField(String name, Object value)
         {
-            if ((!name.equals("principal") && !name.equals("backend")) ||
+            if ((!name.equals("principal") && !name.equals("backend") && !name.equals(SHARED_HOGLAKE_FIELD)) ||
                     !(value instanceof String text) ||
                     fields.putIfAbsent(name, text) != null) {
                 throw new IllegalArgumentException("Invalid authentication metadata field");
