@@ -64,6 +64,7 @@ import io.trino.operator.TaskStats;
 import io.trino.server.DynamicFilterService;
 import io.trino.server.FailTaskRequest;
 import io.trino.server.TaskUpdateRequest;
+import io.trino.server.security.CoordinatorTaskCredentials;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
 import io.trino.spi.TrinoTransportException;
@@ -123,7 +124,7 @@ import static io.trino.execution.TaskInfo.createInitialTask;
 import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskStatus.failWith;
 import static io.trino.server.remotetask.RequestErrorTracker.logError;
-import static io.trino.server.security.ProtectedCredentials.taskCredentials;
+import static io.trino.server.security.ProtectedCredentials.workerCredentials;
 import static io.trino.spi.HostAddress.fromUri;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_ERROR;
@@ -146,8 +147,10 @@ public final class HttpRemoteTask
     private final Span stageSpan;
     private final String nodeId;
     // This coordinator's internal URI when the task was created for its own node: the
-    // caller-token credentials go only to an update whose URI is still that node
+    // caller-token credentials are handed over in memory only for an update whose URI is
+    // still that node, and never sent in a task update
     private final Optional<URI> localCoordinatorUri;
+    private final CoordinatorTaskCredentials coordinatorTaskCredentials;
     private final AtomicBoolean speculative;
     private final PlanFragment planFragment;
     private final Map<PlanNodeId, ConnectorTableCredentials> tableCredentials;
@@ -248,7 +251,8 @@ public final class HttpRemoteTask
             DynamicFilterService dynamicFilterService,
             Set<DynamicFilterId> outboundDynamicFilterIds,
             Optional<DataSize> estimatedMemory,
-            Optional<URI> localCoordinatorUri)
+            Optional<URI> localCoordinatorUri,
+            CoordinatorTaskCredentials coordinatorTaskCredentials)
     {
         requireNonNull(session, "session is null");
         requireNonNull(stageSpan, "stageSpan is null");
@@ -274,6 +278,7 @@ public final class HttpRemoteTask
             this.stageSpan = stageSpan;
             this.nodeId = node.getNodeIdentifier();
             this.localCoordinatorUri = requireNonNull(localCoordinatorUri, "localCoordinatorUri is null");
+            this.coordinatorTaskCredentials = requireNonNull(coordinatorTaskCredentials, "coordinatorTaskCredentials is null");
             this.speculative = new AtomicBoolean(speculative);
             this.planFragment = planFragment;
             this.tableCredentials = ImmutableMap.copyOf(tableCredentials);
@@ -784,9 +789,22 @@ public final class HttpRemoteTask
 
         Optional<PlanFragment> fragment = sendPlan.get() ? Optional.of(planFragment) : Optional.empty();
         URI updateUri = getHttpUriBuilder(taskStatus).build();
+        if (isLocalCoordinator(updateUri)) {
+            coordinatorTaskCredentials.register(taskId, session.getIdentity());
+            // Termination removes them after setting its state: checked after registering, so
+            // a termination racing this update cannot leave them registered
+            if (terminating.get() || getTaskStatus().state().isTerminatingOrDone()) {
+                coordinatorTaskCredentials.remove(taskId);
+                return;
+            }
+        }
+        else {
+            coordinatorTaskCredentials.remove(taskId);
+        }
         TaskUpdateRequest updateRequest = new TaskUpdateRequest(
                 session.toSessionRepresentation(),
-                taskCredentials(session.getIdentity().getExtraCredentials(), isLocalCoordinator(updateUri)),
+                // Never the caller-token credentials, whichever node the task is on
+                workerCredentials(session.getIdentity().getExtraCredentials()),
                 stageSpan,
                 fragment,
                 tableCredentials,
@@ -869,6 +887,7 @@ public final class HttpRemoteTask
         if (!terminating.compareAndSet(false, true)) {
             return;
         }
+        coordinatorTaskCredentials.remove(taskId);
 
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
@@ -886,6 +905,7 @@ public final class HttpRemoteTask
         if (!terminating.compareAndSet(false, true)) {
             return;
         }
+        coordinatorTaskCredentials.remove(taskId);
 
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
@@ -900,6 +920,9 @@ public final class HttpRemoteTask
     private void cleanUpTask(TaskState taskState)
     {
         checkState(taskState.isTerminatingOrDone(), "attempt to clean up a task that is not terminating or done: %s", taskState);
+
+        // No further update is sent: the task no longer needs the caller-token credentials
+        coordinatorTaskCredentials.remove(taskId);
 
         // clear pending splits to free memory
         synchronized (this) {
@@ -1161,6 +1184,7 @@ public final class HttpRemoteTask
         if (!terminating.compareAndSet(false, true)) {
             return;
         }
+        coordinatorTaskCredentials.remove(taskId);
 
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
@@ -1186,6 +1210,7 @@ public final class HttpRemoteTask
         requireNonNull(cause, "cause is null");
         // Prevent concurrent abort commands after this point
         terminating.set(true);
+        coordinatorTaskCredentials.remove(taskId);
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
                 TaskStatus taskStatus = getTaskStatus();

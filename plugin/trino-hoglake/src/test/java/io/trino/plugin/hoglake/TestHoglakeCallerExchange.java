@@ -445,7 +445,7 @@ final class TestHoglakeCallerExchange
                 "lake",
                 Duration.ofSeconds(10),
                 HoglakeCallerTokenExchange.noCaller(),
-                Optional.of(new HoglakeCallerTokenExchange(URI.create(uri + "/oauth/exchange"), "hoglake-test", HttpClient.newHttpClient())));
+                Optional.of(new HoglakeCallerTokenExchange(URI.create(uri + "/oauth/exchange"), "hoglake-test", HttpClient.newHttpClient(), HoglakeCallerTokenExchange.DEFAULT_MAX_CONCURRENT_EXCHANGES)));
     }
 
     private static Map<String, String> callerCredentials(String token)

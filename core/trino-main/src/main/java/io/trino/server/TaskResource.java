@@ -35,6 +35,7 @@ import io.trino.execution.TaskStatus;
 import io.trino.execution.buffer.BufferResult;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.metadata.SessionPropertyManager;
+import io.trino.server.security.CoordinatorTaskCredentials;
 import io.trino.server.security.ResourceSecurity;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -60,6 +61,7 @@ import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -81,7 +83,7 @@ import static io.trino.server.InternalHeaders.TRINO_PAGE_NEXT_TOKEN;
 import static io.trino.server.InternalHeaders.TRINO_PAGE_TOKEN;
 import static io.trino.server.InternalHeaders.TRINO_TASK_FAILED;
 import static io.trino.server.InternalHeaders.TRINO_TASK_INSTANCE_ID;
-import static io.trino.server.security.ProtectedCredentials.receivedTaskCredentials;
+import static io.trino.server.security.ProtectedCredentials.callerTokenCredentials;
 import static io.trino.server.security.ResourceSecurity.AccessType.INTERNAL_ONLY;
 import static jakarta.ws.rs.core.Response.status;
 import static java.util.Objects.requireNonNull;
@@ -109,7 +111,7 @@ public class TaskResource
     private final FailureInjector failureInjector;
     private final TimeStat readFromOutputBufferTime = new TimeStat();
     private final TimeStat resultsRequestTime = new TimeStat();
-    private final boolean coordinator;
+    private final CoordinatorTaskCredentials coordinatorTaskCredentials;
 
     @Inject
     public TaskResource(
@@ -120,9 +122,9 @@ public class TaskResource
             @ForAsyncHttp BoundedExecutor responseExecutor,
             @ForAsyncHttp ScheduledExecutorService timeoutExecutor,
             FailureInjector failureInjector,
-            ServerConfig serverConfig)
+            CoordinatorTaskCredentials coordinatorTaskCredentials)
     {
-        this.coordinator = serverConfig.isCoordinator();
+        this.coordinatorTaskCredentials = requireNonNull(coordinatorTaskCredentials, "coordinatorTaskCredentials is null");
         this.startupStatus = requireNonNull(startupStatus, "startupStatus is null");
         this.taskManager = requireNonNull(taskManager, "taskManager is null");
         this.sessionPropertyManager = requireNonNull(sessionPropertyManager, "sessionPropertyManager is null");
@@ -158,23 +160,42 @@ public class TaskResource
             return;
         }
 
-        // A worker never holds the caller-token credentials, whatever a task update carries
-        Session session = taskUpdateRequest.session().toSession(sessionPropertyManager, receivedTaskCredentials(taskUpdateRequest.extraCredentials(), coordinator), taskUpdateRequest.exchangeEncryptionKey());
-
-        if (injectFailure(session.getTraceToken(), taskId, RequestType.CREATE_OR_UPDATE_TASK, asyncResponse)) {
-            return;
-        }
-
-        TaskInfo taskInfo = taskManager.updateTask(
-                session,
+        // Caller-token credentials never come from a task update, whatever it carries: only
+        // the coordinator's own tasks get them, handed over in memory to the update that
+        // creates the task
+        Map<String, String> credentials = coordinatorTaskCredentials.received(
                 taskId,
-                taskUpdateRequest.stageSpan(),
-                taskUpdateRequest.fragment(),
-                taskUpdateRequest.tableCredentials(),
-                taskUpdateRequest.splitAssignments(),
-                taskUpdateRequest.outputIds(),
-                taskUpdateRequest.dynamicFilterDomains(),
-                taskUpdateRequest.speculative());
+                taskUpdateRequest.session(),
+                taskUpdateRequest.extraCredentials(),
+                taskUpdateRequest.fragment().isPresent());
+        boolean claimed = !callerTokenCredentials(credentials).isEmpty();
+        boolean updated = false;
+        TaskInfo taskInfo;
+        try {
+            Session session = taskUpdateRequest.session().toSession(sessionPropertyManager, credentials, taskUpdateRequest.exchangeEncryptionKey());
+
+            if (injectFailure(session.getTraceToken(), taskId, RequestType.CREATE_OR_UPDATE_TASK, asyncResponse)) {
+                return;
+            }
+
+            taskInfo = taskManager.updateTask(
+                    session,
+                    taskId,
+                    taskUpdateRequest.stageSpan(),
+                    taskUpdateRequest.fragment(),
+                    taskUpdateRequest.tableCredentials(),
+                    taskUpdateRequest.splitAssignments(),
+                    taskUpdateRequest.outputIds(),
+                    taskUpdateRequest.dynamicFilterDomains(),
+                    taskUpdateRequest.speculative());
+            updated = true;
+        }
+        finally {
+            if (claimed && !updated) {
+                // The task was not created with them: a retry of this update may be
+                coordinatorTaskCredentials.release(taskId);
+            }
+        }
 
         if (shouldSummarize(uriInfo)) {
             taskInfo = taskInfo.summarize();

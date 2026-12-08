@@ -28,6 +28,7 @@ import io.trino.connector.CatalogHandle;
 import io.trino.metadata.SessionPropertyManager;
 import io.trino.security.AccessControl;
 import io.trino.security.SecurityContext;
+import io.trino.server.security.ProtectedCredentials;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.CatalogSchemaName;
@@ -59,6 +60,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
 import static io.trino.server.security.ProtectedCredentials.forCatalog;
+import static io.trino.server.security.ProtectedCredentials.hasCallerToken;
 import static io.trino.server.security.ProtectedCredentials.withoutCallerBoundCredentials;
 import static io.trino.spi.StandardErrorCode.CATALOG_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_FOUND;
@@ -555,6 +557,47 @@ public final class Session
                 protocolHeaders,
                 exchangeEncryptionKey,
                 Optional.empty());
+    }
+
+    /**
+     * This session without the forwarded caller token, for code that must never see it,
+     * such as system security metadata.
+     */
+    public Session withoutCallerToken()
+    {
+        if (!hasCallerToken(identity) && !hasCallerToken(originalIdentity)) {
+            return this;
+        }
+        return new Session(
+                queryId,
+                querySpan,
+                transactionId,
+                clientTransactionSupport,
+                ProtectedCredentials.withoutCallerToken(identity),
+                ProtectedCredentials.withoutCallerToken(originalIdentity),
+                source,
+                catalog,
+                schema,
+                path,
+                traceToken,
+                timeZoneKey,
+                locale,
+                remoteUserAddress,
+                userAgent,
+                clientInfo,
+                clientTags,
+                clientCapabilities,
+                resourceEstimates,
+                start,
+                systemProperties,
+                defaultedSystemProperties,
+                catalogProperties,
+                defaultedCatalogProperties,
+                sessionPropertyManager,
+                preparedStatements,
+                protocolHeaders,
+                exchangeEncryptionKey,
+                queryDataEncoding);
     }
 
     public ConnectorSession toConnectorSession()

@@ -18,7 +18,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Map;
 
-import static io.trino.server.security.ProtectedCredentials.receivedTaskCredentials;
+import static io.trino.server.security.ProtectedCredentials.callerTokenCredentials;
+import static io.trino.server.security.ProtectedCredentials.workerCredentials;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestProtectedCredentials
@@ -31,13 +32,14 @@ final class TestProtectedCredentials
             "ordinary", "value");
 
     @Test
-    void testAWorkerDropsCallerTokensWhateverItReceives()
+    void testTaskUpdateCredentialsNeverHaveTheCallerToken()
     {
-        // A task update sent to a worker by mistake, or by a misbehaving coordinator
-        assertThat(receivedTaskCredentials(CREDENTIALS, false)).isEqualTo(ImmutableMap.of(
+        assertThat(workerCredentials(CREDENTIALS)).isEqualTo(ImmutableMap.of(
                 "internal$hoglake_session_jwt", "synthetic.session-jwt.signature",
                 "ordinary", "value"));
-        // The coordinator's own task keeps them; its connector sessions filter by catalog
-        assertThat(receivedTaskCredentials(CREDENTIALS, true)).isEqualTo(CREDENTIALS);
+        assertThat(callerTokenCredentials(CREDENTIALS)).isEqualTo(ImmutableMap.of(
+                "internal$caller_token", "synthetic.caller-token.signature",
+                "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt",
+                "internal$caller_token_catalogs", "lake"));
     }
 }

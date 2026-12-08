@@ -41,6 +41,7 @@ import io.trino.node.InternalNode;
 import io.trino.operator.ForScheduler;
 import io.trino.server.remotetask.HttpRemoteTask;
 import io.trino.server.remotetask.RemoteTaskStats;
+import io.trino.server.security.CoordinatorTaskCredentials;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
@@ -88,6 +89,7 @@ public class HttpRemoteTaskFactory
     private final DynamicFilterService dynamicFilterService;
     // This node: only its own tasks may receive the caller-token credentials
     private final InternalNode currentNode;
+    private final CoordinatorTaskCredentials coordinatorTaskCredentials;
     @SuppressWarnings("UnstableApiUsage")
     private final RateLimiter impostorWarning = RateLimiter.create(1.0 / 60);
 
@@ -105,9 +107,11 @@ public class HttpRemoteTaskFactory
             Tracer tracer,
             RemoteTaskStats stats,
             DynamicFilterService dynamicFilterService,
-            InternalNode currentNode)
+            InternalNode currentNode,
+            CoordinatorTaskCredentials coordinatorTaskCredentials)
     {
         this.currentNode = requireNonNull(currentNode, "currentNode is null");
+        this.coordinatorTaskCredentials = requireNonNull(coordinatorTaskCredentials, "coordinatorTaskCredentials is null");
         this.httpClient = httpClient;
         this.locationFactory = locationFactory;
         this.taskStatusCodec = taskStatusCodec;
@@ -192,7 +196,8 @@ public class HttpRemoteTaskFactory
                 dynamicFilterService,
                 outboundDynamicFilterIds,
                 estimatedMemory,
-                isLocalCoordinator(node) ? Optional.of(currentNode.getInternalUri()) : Optional.empty());
+                isLocalCoordinator(node) ? Optional.of(currentNode.getInternalUri()) : Optional.empty(),
+                coordinatorTaskCredentials);
     }
 
     // The task runs in this coordinator's own process. The whole node, not only its id,

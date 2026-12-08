@@ -40,9 +40,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.hash.Hashing.sha256;
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_CALLER_TOKEN_MISSING;
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_CALLER_TOKEN_REFUSED;
@@ -97,6 +99,7 @@ public final class HoglakeCallerTokenExchange
 
     @VisibleForTesting
     static final int MAX_CACHED_TOKENS = 1_000;
+    public static final int DEFAULT_MAX_CONCURRENT_EXCHANGES = 64;
     private static final Duration EXCHANGE_TIMEOUT = Duration.ofSeconds(10);
     // A token exchange answer is a few hundred bytes; anything far larger is refused
     // before it is buffered or parsed
@@ -129,6 +132,10 @@ public final class HoglakeCallerTokenExchange
     private final Map<String, Refusal> refusals;
     // Requests waiting on another request's exchange, for tests
     private final AtomicInteger joiners = new AtomicInteger();
+    // Bounds the exchanges in flight at once, whatever the number of distinct caller
+    // tokens: each holds a connection to the endpoint
+    private final int maxConcurrentExchanges;
+    private final Semaphore exchangePermits;
 
     private record Refusal(String message, long refusedUntilNanos) {}
 
@@ -142,11 +149,23 @@ public final class HoglakeCallerTokenExchange
         }
     }
 
+    // No exchange could start within the request's time budget: the catalog's limit of
+    // exchanges in flight was reached. Not a decision about the caller's token, so it is
+    // never remembered as a refusal, and a request waiting on it with time left tries again.
+    private static final class ExchangeCapacityExceeded
+            extends TrinoException
+    {
+        private ExchangeCapacityExceeded(String message)
+        {
+            super(HOGLAKE_CATALOG_UNAVAILABLE, message);
+        }
+    }
+
     private record Cached(String token, long refreshAtNanos) {}
 
-    public HoglakeCallerTokenExchange(URI exchangeUri, String audience, HttpClient httpClient)
+    public HoglakeCallerTokenExchange(URI exchangeUri, String audience, HttpClient httpClient, int maxConcurrentExchanges)
     {
-        this(exchangeUri, audience, httpClient, Ticker.systemTicker(), MAX_CACHED_TOKENS);
+        this(exchangeUri, audience, httpClient, Ticker.systemTicker(), Clock.systemUTC(), MAX_CACHED_TOKENS, maxConcurrentExchanges);
     }
 
     @VisibleForTesting
@@ -158,6 +177,15 @@ public final class HoglakeCallerTokenExchange
     @VisibleForTesting
     HoglakeCallerTokenExchange(URI exchangeUri, String audience, HttpClient httpClient, Ticker ticker, Clock clock, int maxCachedTokens)
     {
+        this(exchangeUri, audience, httpClient, ticker, clock, maxCachedTokens, DEFAULT_MAX_CONCURRENT_EXCHANGES);
+    }
+
+    @VisibleForTesting
+    HoglakeCallerTokenExchange(URI exchangeUri, String audience, HttpClient httpClient, Ticker ticker, Clock clock, int maxCachedTokens, int maxConcurrentExchanges)
+    {
+        checkArgument(maxConcurrentExchanges >= 1, "maxConcurrentExchanges must be at least 1");
+        this.maxConcurrentExchanges = maxConcurrentExchanges;
+        this.exchangePermits = new Semaphore(maxConcurrentExchanges, true);
         this.clock = requireNonNull(clock, "clock is null");
         this.exchangeUri = requireNonNull(exchangeUri, "exchangeUri is null");
         this.displayUri = displayUri(exchangeUri);
@@ -228,6 +256,18 @@ public final class HoglakeCallerTokenExchange
     int joiners()
     {
         return joiners.get();
+    }
+
+    @VisibleForTesting
+    int availableExchangePermits()
+    {
+        return exchangePermits.availablePermits();
+    }
+
+    @VisibleForTesting
+    int waitingForExchangePermit()
+    {
+        return exchangePermits.getQueueLength();
     }
 
     private void checkRecentRefusal(String key)
@@ -368,7 +408,9 @@ public final class HoglakeCallerTokenExchange
             }
             catch (CancellationException | ExecutionException e) {
                 Throwable cause = e instanceof ExecutionException ? e.getCause() : e;
-                // The endpoint's refusal is about the caller's token, so it is every request's answer
+                // The endpoint's refusal is about the caller's token, so it is every request's
+                // answer. A full catalog is not: with time left, this request queues for a
+                // permit itself, within its own budget.
                 if (cause instanceof TrinoException trinoException && isRefusal(trinoException)) {
                     throw trinoException;
                 }
@@ -441,10 +483,37 @@ public final class HoglakeCallerTokenExchange
 
     private Cached exchange(String subjectToken, String subjectTokenType, Duration remaining)
     {
-        Duration timeout = remaining.compareTo(EXCHANGE_TIMEOUT) < 0 ? remaining : EXCHANGE_TIMEOUT;
-        if (timeout.isNegative() || timeout.isZero()) {
+        Duration budget = remaining.compareTo(EXCHANGE_TIMEOUT) < 0 ? remaining : EXCHANGE_TIMEOUT;
+        if (budget.isNegative() || budget.isZero()) {
             throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "timed out waiting for a Hoglake access token");
         }
+        // Waiting for a permit spends the same budget as the exchange itself
+        long budgetEnd = System.nanoTime() + budget.toNanos();
+        try {
+            if (!exchangePermits.tryAcquire(budget.toNanos(), NANOSECONDS)) {
+                throw new ExchangeCapacityExceeded("Too many Hoglake token exchanges in flight for this catalog: " + maxConcurrentExchanges +
+                        " (hoglake.auth.caller-exchange-max-concurrent) did not finish within " + budget.toMillis() + "ms");
+            }
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "interrupted waiting to exchange the caller's token for a Hoglake token", e);
+        }
+        try {
+            Duration timeout = Duration.ofNanos(budgetEnd - System.nanoTime());
+            if (timeout.isNegative() || timeout.isZero()) {
+                throw new TrinoException(HOGLAKE_CATALOG_UNAVAILABLE, "timed out waiting for a Hoglake access token");
+            }
+            return exchangeWithPermit(subjectToken, subjectTokenType, timeout);
+        }
+        finally {
+            exchangePermits.release();
+        }
+    }
+
+    // The HTTP exchange, while holding one of the catalog's permits
+    private Cached exchangeWithPermit(String subjectToken, String subjectTokenType, Duration timeout)
+    {
         // RFC 8693 §2.1. The caller's token authenticates the request; there is no client credential.
         String form = "grant_type=" + form(GRANT_TYPE) +
                 "&subject_token=" + form(subjectToken) +

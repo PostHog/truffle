@@ -14,6 +14,7 @@
 package io.trino.server.security;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -32,6 +33,10 @@ import io.airlift.security.pem.PemReader;
 import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.JwtParser;
 import io.trino.connector.CatalogManagerConfig.CatalogMangerKind;
+import io.trino.connector.ConnectorServicesProvider;
+import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
+import io.trino.operator.Driver;
 import io.trino.plugin.base.security.AllowAllSystemAccessControl;
 import io.trino.security.AccessControl;
 import io.trino.server.HttpRequestSessionContextFactory;
@@ -90,6 +95,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -97,6 +103,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static com.google.common.hash.Hashing.sha256;
+import static com.google.common.io.MoreFiles.deleteRecursively;
+import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static com.google.common.net.HttpHeaders.AUTHORIZATION;
 import static com.google.inject.multibindings.MapBinder.newMapBinder;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
@@ -727,6 +735,89 @@ public class TestResourceSecurity
                 .setCatalogMangerKind(CatalogMangerKind.STATIC)
                 .build()) {
             assertThat(server.getInstance(Key.get(CallerTokenForwardingConfig.class)).getCatalogs()).containsExactly("lake");
+        }
+    }
+
+    @Test
+    public void testForwardedJwtReachesCoordinatorTasksInMemoryOnly()
+            throws Exception
+    {
+        // The listings a task of the coordinator's own process makes, with the credentials its
+        // connector session has
+        List<Map<String, String>> taskListings = new CopyOnWriteArrayList<>();
+        MockConnectorFactory lake = MockConnectorFactory.builder()
+                .withListSchemaNames(_ -> ImmutableList.of("default"))
+                .withListTables((session, _) -> {
+                    if (StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName().equals(Driver.class.getName())))) {
+                        taskListings.add(session.getIdentity().getExtraCredentials());
+                    }
+                    return ImmutableList.of("orders");
+                })
+                .build();
+        // Forwarding requires static catalogs: the catalog is a file, loaded once its plugin is installed
+        Path catalogDir = Files.createTempDirectory("catalog");
+        Files.writeString(catalogDir.resolve("lake.properties"), "connector.name=mock\n");
+        try (TestingTrinoServer server = TestingTrinoServer.builder()
+                .setProperties(ImmutableMap.<String, String>builder()
+                        .putAll(SECURE_PROPERTIES)
+                        .put("http-server.authentication.type", "jwt")
+                        .put("http-server.authentication.jwt.key-file", HMAC_KEY)
+                        .put("http-server.authentication.jwt.forward-token", "true")
+                        .put("http-server.authentication.forward-token.catalogs", "lake")
+                        .put("catalog.config-dir", catalogDir.toString())
+                        .buildOrThrow())
+                .setCatalogMangerKind(CatalogMangerKind.STATIC)
+                .setSystemAccessControl(TestSystemAccessControl.NO_IMPERSONATION)
+                .build()) {
+            server.installPlugin(new MockConnectorPlugin(lake));
+            server.getInstance(Key.get(ConnectorServicesProvider.class)).loadInitialCatalogs();
+            URI baseUri = server.getInstance(Key.get(HttpServerInfo.class)).getHttpsUri();
+            SecretKey hmac = hmacShaKeyFor(Base64.getDecoder().decode(Files.readString(Path.of(HMAC_KEY)).trim()));
+            String token = newJwtBuilder()
+                    .signWith(hmac)
+                    .subject(TEST_USER)
+                    .expiration(Date.from(ZonedDateTime.now().plusHours(1).toInstant()))
+                    .compact();
+
+            Request request = new Request.Builder()
+                    .url(getLocation(baseUri, "/v1/statement"))
+                    .header(AUTHORIZATION, "Bearer " + token)
+                    .post(RequestBody.create("SELECT table_name FROM lake.information_schema.tables WHERE table_schema = 'default'", MediaType.get("text/plain")))
+                    .build();
+            while (true) {
+                JsonNode results;
+                try (Response response = client.newCall(request).execute()) {
+                    assertThat(response.code()).isEqualTo(SC_OK);
+                    results = json.readTree(response.body().string());
+                }
+                assertThat(results.has("error")).as("query error: %s", results.path("error")).isFalse();
+                if (!results.hasNonNull("nextUri")) {
+                    break;
+                }
+                request = new Request.Builder()
+                        .url(results.get("nextUri").asText())
+                        .header(AUTHORIZATION, "Bearer " + token)
+                        .build();
+            }
+
+            // The listing ran in a task of the coordinator's own process, and its session had
+            // the token, which no task update carried
+            assertThat(taskListings)
+                    .isNotEmpty()
+                    .allSatisfy(credentials -> assertThat(credentials)
+                            .containsEntry("internal$caller_token", token)
+                            .containsEntry("internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt")
+                            .doesNotContainKey("internal$caller_token_catalogs"));
+            // Nothing is left once the query's tasks are over
+            CoordinatorTaskCredentials coordinatorTaskCredentials = server.getInstance(Key.get(CoordinatorTaskCredentials.class));
+            long deadline = System.nanoTime() + SECONDS.toNanos(10);
+            while (coordinatorTaskCredentials.size() > 0) {
+                assertThat(System.nanoTime() - deadline).as("coordinator task credentials removed").isNegative();
+                Thread.sleep(10);
+            }
+        }
+        finally {
+            deleteRecursively(catalogDir, ALLOW_INSECURE);
         }
     }
 

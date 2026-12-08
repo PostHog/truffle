@@ -72,6 +72,7 @@ import io.trino.server.SessionContext;
 import io.trino.server.TaskUpdateRequest;
 import io.trino.server.protocol.PreparedStatementEncoder;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
+import io.trino.server.security.CoordinatorTaskCredentials;
 import io.trino.simd.BlockEncodingSimdSupport;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.NodeVersion;
@@ -126,6 +127,10 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -173,6 +178,15 @@ public class TestHttpRemoteTask
     // The coordinator running the test's tasks, and a worker
     private static final InternalNode COORDINATOR_NODE = new InternalNode("coordinator-id", URI.create("http://fake.invalid/"), NodeVersion.UNKNOWN, true);
     private static final InternalNode WORKER_NODE = new InternalNode("node-id", URI.create("http://fake.invalid/"), NodeVersion.UNKNOWN, false);
+    private static final String SESSION_JWT = "synthetic.HeAdEr_Session.Session-Signature_01";
+    private static final Identity CALLER_IDENTITY = Identity.forUser("caller")
+            .withExtraCredentials(ImmutableMap.of(
+                    "internal$caller_token", "synthetic.HeAdEr_Access.Access-Signature_01",
+                    "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt",
+                    "internal$caller_token_catalogs", "hoglake",
+                    "internal$hoglake_session_jwt", SESSION_JWT,
+                    "ordinary", "client-value"))
+            .build();
 
     // This 30 sec per-test timeout should never be reached because the test should fail and do proper cleanup after 20 sec.
     private static final Duration POLL_TIMEOUT = new Duration(100, MILLISECONDS);
@@ -337,58 +351,148 @@ public class TestHttpRemoteTask
 
     @Test
     @Timeout(30)
-    public void testCallerTokenOnlyDispatchedToTheLocalCoordinator()
+    public void testCallerTokenNeverInATaskUpdate()
             throws Exception
     {
-        String accessToken = "synthetic.HeAdEr_Access.Access-Signature_01";
-        String sessionJwt = "synthetic.HeAdEr_Session.Session-Signature_01";
-        Identity identity = Identity.forUser("caller")
-                .withExtraCredentials(ImmutableMap.of(
-                        "internal$caller_token", accessToken,
-                        "internal$caller_token_type", "urn:ietf:params:oauth:token-type:jwt",
-                        "internal$caller_token_catalogs", "hoglake",
-                        "internal$hoglake_session_jwt", sessionJwt,
-                        "ordinary", "client-value"))
-                .build();
-        Session session = testSessionBuilder()
-                .setIdentity(identity)
-                .setOriginalIdentity(identity)
-                .build();
-        // Workers still receive every other credential, the caller's Hoglake JWT included
-        Map<String, String> workerCredentials = ImmutableMap.of(
-                "internal$hoglake_session_jwt", sessionJwt,
+        // Workers, and every other node, still receive every other credential, the caller's Hoglake JWT included
+        Map<String, String> updateCredentials = ImmutableMap.of(
+                "internal$hoglake_session_jwt", SESSION_JWT,
                 "ordinary", "client-value");
-        // Not this coordinator: a worker, and nodes that announce its id or address
+        // Not this coordinator: a worker, and nodes that announce its id or address. Nothing
+        // is handed over in memory either
         for (InternalNode node : ImmutableList.of(
                 WORKER_NODE,
                 new InternalNode(COORDINATOR_NODE.getNodeIdentifier(), COORDINATOR_NODE.getInternalUri(), NodeVersion.UNKNOWN, false),
                 new InternalNode(COORDINATOR_NODE.getNodeIdentifier(), URI.create("http://other.invalid/"), NodeVersion.UNKNOWN, true),
                 new InternalNode(COORDINATOR_NODE.getNodeIdentifier(), COORDINATOR_NODE.getInternalUri(), new NodeVersion("other-version"), true))) {
-            assertTaskUpdateCredentials(session, node, workerCredentials);
+            assertTaskUpdateCredentials(node, COORDINATOR_NODE, updateCredentials, updateCredentials);
         }
         // This coordinator's own node, but the task's location is not its address when the
         // update is sent: the check is made for each update, on the URI it goes to
         InternalNode moved = new InternalNode(COORDINATOR_NODE.getNodeIdentifier(), URI.create("http://moved.invalid/"), NodeVersion.UNKNOWN, true);
-        assertTaskUpdateCredentials(session, moved, moved, workerCredentials);
-        // A task in the coordinator's own process keeps them; its connector sessions still
-        // filter the token by catalog
-        assertTaskUpdateCredentials(session, COORDINATOR_NODE, identity.getExtraCredentials());
-        assertThat(session.getIdentity().getExtraCredentials()).containsEntry("internal$caller_token", accessToken);
+        assertTaskUpdateCredentials(moved, moved, updateCredentials, updateCredentials);
+        // A task in the coordinator's own process: the update still has no caller token, but
+        // the task's session, built in the same process, gets it in memory. Its connector
+        // sessions still filter the token by catalog
+        assertTaskUpdateCredentials(COORDINATOR_NODE, COORDINATOR_NODE, updateCredentials, CALLER_IDENTITY.getExtraCredentials());
     }
 
-    private void assertTaskUpdateCredentials(Session session, InternalNode node, Map<String, String> expectedCredentials)
+    @Test
+    @Timeout(30)
+    public void testCoordinatorTaskCredentialsRemovedWhenTheTaskFails()
             throws Exception
     {
-        assertTaskUpdateCredentials(session, node, COORDINATOR_NODE, expectedCredentials);
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.TASK_MISMATCH);
+        CoordinatorTaskCredentials coordinatorTaskCredentials = new CoordinatorTaskCredentials(true);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), TASK_MANAGER_CONFIG, COORDINATOR_NODE, coordinatorTaskCredentials);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), callerSession(), new TaskId(new StageId("test", 1), 2, 0), COORDINATOR_NODE);
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            remoteTask.start();
+            // Failed by the node, not cancelled or aborted by the coordinator
+            poll(() -> remoteTask.getTaskStatus().state().isDone());
+            waitUntilIdle(lastActivityNanos);
+            // An update was sent, so the credentials were registered for it
+            assertThat(testingTaskResource.getTaskUpdateRequests()).isNotEmpty();
+            assertThat(coordinatorTaskCredentials.size()).isZero();
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
     }
 
-    private void assertTaskUpdateCredentials(Session session, InternalNode node, InternalNode currentNode, Map<String, String> expectedCredentials)
+    @Test
+    @Timeout(30)
+    public void testCoordinatorTaskCredentialsRemovedWhenAbortedBeforeAnyUpdate()
             throws Exception
     {
         TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
-        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), TASK_MANAGER_CONFIG, currentNode);
+        CoordinatorTaskCredentials coordinatorTaskCredentials = new CoordinatorTaskCredentials(true);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), TASK_MANAGER_CONFIG, COORDINATOR_NODE, coordinatorTaskCredentials);
         try {
-            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session, new TaskId(new StageId("test", 1), 2, 0), node);
+            TaskId taskId = new TaskId(new StageId("test", 1), 2, 0);
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), callerSession(), taskId, COORDINATOR_NODE);
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            // Registered by an earlier update whose request never reached the task
+            coordinatorTaskCredentials.register(taskId, CALLER_IDENTITY);
+            remoteTask.abort();
+            assertThat(coordinatorTaskCredentials.registered(taskId)).isEmpty();
+            // A terminated task sends no further update, so nothing is registered again
+            remoteTask.start();
+            remoteTask.addSplits(ImmutableMultimap.of(TABLE_SCAN_NODE_ID, new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit())));
+            poll(() -> remoteTask.getTaskStatus().state().isDone());
+            assertThat(coordinatorTaskCredentials.size()).isZero();
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(120)
+    public void testTerminationRacingUpdatesLeavesNoCoordinatorTaskCredentials()
+            throws Exception
+    {
+        CoordinatorTaskCredentials coordinatorTaskCredentials = new CoordinatorTaskCredentials(true);
+        int updatesSent = 0;
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            for (int attempt = 0; attempt < 30; attempt++) {
+                TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+                HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), TASK_MANAGER_CONFIG, COORDINATOR_NODE, coordinatorTaskCredentials);
+                try {
+                    RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), callerSession(), new TaskId(new StageId("race", 1), attempt, 0), COORDINATOR_NODE);
+                    testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+                    remoteTask.start();
+                    // Updates are sent while the task is aborted or cancelled
+                    CountDownLatch go = new CountDownLatch(1);
+                    Future<?> updates = executor.submit(() -> {
+                        go.await();
+                        for (int split = 0; split < 20; split++) {
+                            remoteTask.addSplits(ImmutableMultimap.of(TABLE_SCAN_NODE_ID, new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit())));
+                        }
+                        return null;
+                    });
+                    boolean abort = attempt % 2 == 0;
+                    Future<?> termination = executor.submit(() -> {
+                        go.await();
+                        if (abort) {
+                            remoteTask.abort();
+                        }
+                        else {
+                            remoteTask.cancel();
+                        }
+                        return null;
+                    });
+                    go.countDown();
+                    updates.get(10, SECONDS);
+                    termination.get(10, SECONDS);
+                    poll(() -> remoteTask.getTaskStatus().state().isDone());
+                    // A leaked entry is never removed, so this fails rather than waits forever
+                    poll(() -> coordinatorTaskCredentials.size() == 0);
+                    updatesSent += testingTaskResource.getTaskUpdateRequests().size();
+                }
+                finally {
+                    httpRemoteTaskFactory.stop();
+                }
+            }
+        }
+        // Some updates got through before termination, so entries were registered and removed
+        assertThat(updatesSent).isPositive();
+        assertThat(coordinatorTaskCredentials.size()).isZero();
+    }
+
+    private void assertTaskUpdateCredentials(InternalNode node, InternalNode currentNode, Map<String, String> expectedUpdateCredentials, Map<String, String> expectedSessionCredentials)
+            throws Exception
+    {
+        TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        CoordinatorTaskCredentials coordinatorTaskCredentials = new CoordinatorTaskCredentials(true);
+        // The task resource builds the task's session as TaskResource does, in this process
+        testingTaskResource.setCoordinatorTaskCredentials(coordinatorTaskCredentials);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), TASK_MANAGER_CONFIG, currentNode, coordinatorTaskCredentials);
+        try {
+            TaskId taskId = new TaskId(new StageId("test", 1), 2, 0);
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), callerSession(), taskId, node);
             testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
             try {
                 remoteTask.start();
@@ -396,17 +500,33 @@ public class TestHttpRemoteTask
                 poll(() -> testingTaskResource.getTaskUpdateRequests().stream().anyMatch(request -> !request.splitAssignments().isEmpty()));
                 assertThat(testingTaskResource.getTaskUpdateRequests()).isNotEmpty();
                 for (TaskUpdateRequest request : testingTaskResource.getTaskUpdateRequests()) {
-                    assertThat(request.extraCredentials()).as("task update to %s", node).isEqualTo(expectedCredentials);
+                    assertThat(request.extraCredentials()).as("task update to %s", node).isEqualTo(expectedUpdateCredentials);
                 }
+                // The update that creates the task gets them; one that repeats the plan does not
+                List<Map<String, String>> received = testingTaskResource.getReceivedCredentials();
+                assertThat(received).as("task session on %s", node).isNotEmpty();
+                assertThat(received.getFirst()).as("task session on %s", node).isEqualTo(expectedSessionCredentials);
+                assertThat(received.subList(1, received.size())).allSatisfy(credentials -> assertThat(credentials).isEqualTo(expectedUpdateCredentials));
             }
             finally {
                 remoteTask.cancel();
                 poll(() -> remoteTask.getTaskStatus().state().isDone());
             }
+            // The task is over: nothing is left registered
+            assertThat(coordinatorTaskCredentials.registered(taskId)).isEmpty();
+            assertThat(coordinatorTaskCredentials.size()).isZero();
         }
         finally {
             httpRemoteTaskFactory.stop();
         }
+    }
+
+    private static Session callerSession()
+    {
+        return testSessionBuilder()
+                .setIdentity(CALLER_IDENTITY)
+                .setOriginalIdentity(CALLER_IDENTITY)
+                .build();
     }
 
     @Test
@@ -905,7 +1025,7 @@ public class TestHttpRemoteTask
             QueryManagerConfig config,
             TaskManagerConfig taskManagerConfig)
     {
-        return createHttpRemoteTaskFactory(testingTaskResource, dynamicFilterService, config, taskManagerConfig, COORDINATOR_NODE);
+        return createHttpRemoteTaskFactory(testingTaskResource, dynamicFilterService, config, taskManagerConfig, COORDINATOR_NODE, new CoordinatorTaskCredentials(true));
     }
 
     private static HttpRemoteTaskFactory createHttpRemoteTaskFactory(
@@ -913,7 +1033,8 @@ public class TestHttpRemoteTask
             DynamicFilterService dynamicFilterService,
             QueryManagerConfig config,
             TaskManagerConfig taskManagerConfig,
-            InternalNode currentNode)
+            InternalNode currentNode,
+            CoordinatorTaskCredentials coordinatorTaskCredentials)
     {
         Bootstrap app = new Bootstrap(
                 new JsonModule(),
@@ -972,7 +1093,8 @@ public class TestHttpRemoteTask
                                 noopTracer(),
                                 new RemoteTaskStats(),
                                 dynamicFilterService,
-                                currentNode);
+                                currentNode,
+                                coordinatorTaskCredentials);
                     }
                 });
         Injector injector = app
@@ -1052,11 +1174,18 @@ public class TestHttpRemoteTask
         private long dynamicFiltersSentCounter;
         private final List<DynamicFiltersFetchRequest> dynamicFiltersFetchRequests = new ArrayList<>();
         private final List<TaskUpdateRequest> taskUpdateRequests = new ArrayList<>();
+        private final List<Map<String, String>> receivedCredentials = new ArrayList<>();
+        private Optional<CoordinatorTaskCredentials> coordinatorTaskCredentials = Optional.empty();
 
         public TestingTaskResource(AtomicLong lastActivityNanos, FailureScenario failureScenario)
         {
             this.lastActivityNanos = requireNonNull(lastActivityNanos, "lastActivityNanos is null");
             this.failureScenario = requireNonNull(failureScenario, "failureScenario is null");
+        }
+
+        public synchronized void setCoordinatorTaskCredentials(CoordinatorTaskCredentials coordinatorTaskCredentials)
+        {
+            this.coordinatorTaskCredentials = Optional.of(coordinatorTaskCredentials);
         }
 
         public void setHttpClient(TestingHttpClient newValue)
@@ -1089,6 +1218,10 @@ public class TestHttpRemoteTask
                 @Context UriInfo uriInfo)
         {
             taskUpdateRequests.add(taskUpdateRequest);
+            // The sessions a task is created with, built as TaskResource builds them
+            if (taskUpdateRequest.fragment().isPresent()) {
+                coordinatorTaskCredentials.ifPresent(credentials -> receivedCredentials.add(credentials.received(taskId, taskUpdateRequest.session(), taskUpdateRequest.extraCredentials(), true)));
+            }
             for (SplitAssignment splitAssignment : taskUpdateRequest.splitAssignments()) {
                 taskSplitAssignmentMap.compute(splitAssignment.getPlanNodeId(), (_, taskSplitAssignment) -> taskSplitAssignment == null ? splitAssignment : taskSplitAssignment.update(splitAssignment));
             }
@@ -1104,6 +1237,11 @@ public class TestHttpRemoteTask
         public synchronized List<TaskUpdateRequest> getTaskUpdateRequests()
         {
             return ImmutableList.copyOf(taskUpdateRequests);
+        }
+
+        public synchronized List<Map<String, String>> getReceivedCredentials()
+        {
+            return ImmutableList.copyOf(receivedCredentials);
         }
 
         public synchronized SplitAssignment getTaskSplitAssignment(PlanNodeId planNodeId)

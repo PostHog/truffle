@@ -286,6 +286,7 @@ the catalog's files.
 | `hoglake.auth.token-file` | Path of a file holding one bearer token, re-read whenever the file changes, so the token is rotated by rewriting the file. Mutually exclusive with `hoglake.auth.token-uri` and `hoglake.auth.token`. | None |
 | `hoglake.auth.caller-exchange-uri` | OAuth 2.0 token exchange endpoint (RFC 8693) that trades the query user's forwarded token for a Hoglake token: `https`, or `http` to a loopback host, with no user information, query or fragment. Mutually exclusive with the other authentication properties. See [](hoglake-caller-exchange). | None |
 | `hoglake.auth.caller-exchange-allow-insecure-http` | In caller-exchange mode, allow an `http` `hoglake.auth.caller-exchange-uri` or `hoglake.uri` beyond a loopback host, which sends users' tokens or their exchanged Hoglake tokens in cleartext; only for endpoints on a trusted, encrypted network. Refused when neither URI needs it. See [](hoglake-caller-exchange). | `false` |
+| `hoglake.auth.caller-exchange-max-concurrent` | In caller-exchange mode, the most token exchanges the catalog runs at once, across all users. A request that cannot start one within its exchange timeout fails with `HOGLAKE_CATALOG_UNAVAILABLE`. Must be at least `1`. See [](hoglake-caller-exchange). | `64` |
 | `hoglake.client.request-timeout` | Positive request timeout, with `ms`, `s`, `m`, `h`, or `d` suffix. | `2m` |
 | `hoglake.max-split-size` | Largest byte range of one Parquet file assigned to a single split; at least `1MB`. See [](hoglake-split-planning). Use the `max_split_size` catalog session property to change it for a session. | `256MB` |
 | `hoglake.parquet-footer-cache.max-size` | Serialized size of the parsed Parquet footers each worker keeps for the catalog; `0B` disables the cache. See [](hoglake-split-planning). | `64MB` |
@@ -398,6 +399,15 @@ it, and the request is sent once more with a newly exchanged one. Concurrent
 requests of one token share one exchange, and each waits for it no longer than
 its own request timeout. When that exchange fails for any reason but the
 endpoint's refusal, a waiting request with time left tries again itself.
+
+At most `hoglake.auth.caller-exchange-max-concurrent` exchanges, 64 by default,
+are in flight at once for the catalog, however many distinct tokens ask. A
+request that would start one waits for a free slot within the time it has for
+its exchange, at most 10 seconds, and otherwise fails with
+`HOGLAKE_CATALOG_UNAVAILABLE`. A request of the same token waiting on it then
+waits for a slot itself, within its own time, and fails only once that has run
+out. This is not remembered as a refusal: the token's next request exchanges it
+again.
 
 The connector fails closed. A query whose session carries no forwarded token,
 because the user authenticated another way, the coordinator does not forward

@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -539,7 +540,8 @@ class TestHoglakeCallerTokenExchange
         HoglakeCallerTokenExchange exchange = new HoglakeCallerTokenExchange(
                 URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/oauth/malformed"),
                 "hoglake-test",
-                HttpClient.newHttpClient());
+                HttpClient.newHttpClient(),
+                HoglakeCallerTokenExchange.DEFAULT_MAX_CONCURRENT_EXCHANGES);
         server.createContext("/oauth/malformed", httpExchange -> {
             try (httpExchange) {
                 httpExchange.getRequestBody().readAllBytes();
@@ -549,6 +551,123 @@ class TestHoglakeCallerTokenExchange
         assertRefused(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5)), HOGLAKE_CATALOG_UNAVAILABLE)
                 .hasMessageNotContaining(ALICE)
                 .hasNoCause();
+    }
+
+    @Test
+    void aFullCatalogFailsOnlyRequestsOutOfTimeWithoutRememberingARefusal()
+            throws Exception
+    {
+        HoglakeCallerTokenExchange exchange = exchange(1);
+        CountDownLatch gate = new CountDownLatch(1);
+        exchangeGate = gate;
+        try (ExecutorService executor = Executors.newFixedThreadPool(3)) {
+            // Alice's exchange holds the catalog's only permit
+            Future<Optional<String>> alice = executor.submit(() -> exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(60)));
+            assertThat(exchangeEntered.await(10, SECONDS)).isTrue();
+            assertThat(exchange.availableExchangePermits()).isZero();
+
+            // Bob's leader waits for a permit within its budget; a second request of Bob, with
+            // much more time, joins it. The budgets leave seconds for this ordering.
+            Future<Optional<String>> bobLeader = executor.submit(() -> exchange.forCaller(credentials(BOB)).token(Duration.ofSeconds(4)));
+            awaitWaitingForPermit(exchange, 1);
+            Future<Optional<String>> bobFollower = executor.submit(() -> exchange.forCaller(credentials(BOB)).token(Duration.ofSeconds(60)));
+            awaitJoiners(exchange, 1);
+
+            // The leader runs out of time
+            assertThat(failure(bobLeader))
+                    .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_CATALOG_UNAVAILABLE.toErrorCode()))
+                    .hasMessageContaining("Too many Hoglake token exchanges in flight for this catalog: 1 (hoglake.auth.caller-exchange-max-concurrent)")
+                    .hasMessageNotContaining(BOB);
+            // The follower, with time left, queues for a permit itself rather than fail
+            awaitWaitingForPermit(exchange, 1);
+            assertThat(bobFollower).isNotDone();
+            // Bob's token has not reached the endpoint
+            assertThat(exchangeRequests).extracting(request -> request.form().get("subject_token")).containsExactly(ALICE);
+
+            gate.countDown();
+            assertThat(alice.get(10, SECONDS)).contains("h1");
+            // Not a refusal of Bob's token: the follower exchanges it once the permit is free
+            assertThat(bobFollower.get(10, SECONDS)).contains("h2");
+            assertThat(exchange.availableExchangePermits()).isEqualTo(1);
+            assertThat(exchange.forCaller(credentials(BOB)).token(Duration.ofSeconds(5))).contains("h2");
+            assertThat(exchangeRequests).extracting(request -> request.form().get("subject_token")).containsExactly(ALICE, BOB);
+        }
+        finally {
+            exchangeGate = null;
+            gate.countDown();
+        }
+    }
+
+    @Test
+    void theExchangePermitIsReleasedWhateverTheOutcome()
+            throws Exception
+    {
+        HoglakeCallerTokenExchange exchange = exchange(1);
+        // Success
+        assertThat(exchange.forCaller(credentials(ALICE)).token(Duration.ofSeconds(5))).contains("h1");
+        assertThat(exchange.availableExchangePermits()).isEqualTo(1);
+        // An endpoint failure
+        exchangeStatus = 503;
+        assertRefused(() -> exchange.forCaller(credentials(BOB)).token(Duration.ofSeconds(5)), HOGLAKE_CATALOG_UNAVAILABLE);
+        assertThat(exchange.availableExchangePermits()).isEqualTo(1);
+        // A refusal
+        exchangeStatus = 401;
+        assertRefused(() -> exchange.forCaller(credentials(BOB)).token(Duration.ofSeconds(5)), HOGLAKE_CALLER_TOKEN_REFUSED);
+        assertThat(exchange.availableExchangePermits()).isEqualTo(1);
+        exchangeStatus = 200;
+
+        CountDownLatch gate = new CountDownLatch(1);
+        exchangeGate = gate;
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            // A timeout: the request's own timeout or the wait for its answer, whichever ends first
+            assertRefused(() -> exchange.forCaller(credentials("synthetic.carol.signature")).token(Duration.ofMillis(300)), HOGLAKE_CATALOG_UNAVAILABLE);
+            assertThat(exchange.availableExchangePermits()).isEqualTo(1);
+            // An interrupted exchange, held at the endpoint like the one before
+            gatedOne.set(false);
+            Future<Optional<String>> interrupted = executor.submit(() -> exchange.forCaller(credentials("synthetic.dave.signature")).token(Duration.ofSeconds(30)));
+            awaitAvailablePermits(exchange, 0);
+            interrupted.cancel(true);
+            awaitAvailablePermits(exchange, 1);
+        }
+        finally {
+            exchangeGate = null;
+            gate.countDown();
+        }
+        // The permit serves the next exchange
+        assertThat(exchange.forCaller(credentials("synthetic.erin.signature")).token(Duration.ofSeconds(5))).isPresent();
+        assertThat(exchange.availableExchangePermits()).isEqualTo(1);
+    }
+
+    private static Throwable failure(Future<?> future)
+            throws Exception
+    {
+        try {
+            future.get(15, SECONDS);
+        }
+        catch (ExecutionException e) {
+            return e.getCause();
+        }
+        throw new AssertionError("expected a failure");
+    }
+
+    private static void awaitWaitingForPermit(HoglakeCallerTokenExchange exchange, int waiting)
+            throws InterruptedException
+    {
+        long deadline = System.nanoTime() + SECONDS.toNanos(10);
+        while (exchange.waitingForExchangePermit() < waiting) {
+            assertThat(System.nanoTime() - deadline).as("requests waiting for a permit").isNegative();
+            Thread.sleep(10);
+        }
+    }
+
+    private static void awaitAvailablePermits(HoglakeCallerTokenExchange exchange, int permits)
+            throws InterruptedException
+    {
+        long deadline = System.nanoTime() + SECONDS.toNanos(10);
+        while (exchange.availableExchangePermits() != permits) {
+            assertThat(System.nanoTime() - deadline).as("available permits").isNegative();
+            Thread.sleep(10);
+        }
     }
 
     private static void awaitJoiners(HoglakeCallerTokenExchange exchange, int joiners)
@@ -570,6 +689,11 @@ class TestHoglakeCallerTokenExchange
     private HoglakeCallerTokenExchange exchange()
     {
         return new HoglakeCallerTokenExchange(exchangeUri(), "hoglake-test", HttpClient.newHttpClient(), ticker, HoglakeCallerTokenExchange.MAX_CACHED_TOKENS);
+    }
+
+    private HoglakeCallerTokenExchange exchange(int maxConcurrentExchanges)
+    {
+        return new HoglakeCallerTokenExchange(exchangeUri(), "hoglake-test", HttpClient.newHttpClient(), ticker, Clock.systemUTC(), HoglakeCallerTokenExchange.MAX_CACHED_TOKENS, maxConcurrentExchanges);
     }
 
     private URI exchangeUri()

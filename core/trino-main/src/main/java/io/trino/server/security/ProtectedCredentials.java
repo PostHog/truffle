@@ -69,8 +69,8 @@ public final class ProtectedCredentials
     public static final Set<String> CALLER_BOUND = ImmutableSet.of(HOGLAKE_SESSION_JWT, CALLER_TOKEN, CALLER_TOKEN_TYPE, CALLER_TOKEN_CATALOGS);
 
     /**
-     * Credentials only the coordinator uses, never sent to workers in a task update. A
-     * task of the coordinator's own process receives them; its sessions still give the
+     * Credentials only the coordinator uses, never in any task update. A task of the
+     * coordinator's own process receives them in memory; its sessions still give the
      * caller token only to the catalogs it is forwarded to.
      */
     public static final Set<String> COORDINATOR_ONLY = CALLER_TOKEN_CREDENTIALS;
@@ -116,6 +116,11 @@ public final class ProtectedCredentials
                 .build();
     }
 
+    public static boolean hasCallerToken(Identity identity)
+    {
+        return identity.getExtraCredentials().keySet().stream().anyMatch(CALLER_TOKEN_CREDENTIALS::contains);
+    }
+
     public static boolean hasCallerBoundCredentials(Identity identity)
     {
         return identity.getExtraCredentials().keySet().stream().anyMatch(CALLER_BOUND::contains);
@@ -132,23 +137,20 @@ public final class ProtectedCredentials
     }
 
     /**
-     * The credentials of a task update: all of them for a task in this coordinator's own
-     * process, and without {@link #COORDINATOR_ONLY} for any other node.
+     * The {@link #COORDINATOR_ONLY} credentials of {@code extraCredentials}.
      */
-    public static Map<String, String> taskCredentials(Map<String, String> extraCredentials, boolean localCoordinatorTask)
+    public static Map<String, String> callerTokenCredentials(Map<String, String> extraCredentials)
     {
-        return localCoordinatorTask ? extraCredentials : workerCredentials(extraCredentials);
+        return extraCredentials.entrySet().stream()
+                .filter(entry -> COORDINATOR_ONLY.contains(entry.getKey()))
+                .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 
     /**
-     * The credentials a task's session is built with on the receiving node: on a worker,
-     * never {@link #COORDINATOR_ONLY}, whatever the task update carries.
+     * The credentials of a task update, and of a task's session on a worker: never
+     * {@link #COORDINATOR_ONLY}. A task in the coordinator's own process receives those
+     * in memory, through {@link CoordinatorTaskCredentials}.
      */
-    public static Map<String, String> receivedTaskCredentials(Map<String, String> extraCredentials, boolean coordinator)
-    {
-        return coordinator ? extraCredentials : workerCredentials(extraCredentials);
-    }
-
     public static Map<String, String> workerCredentials(Map<String, String> extraCredentials)
     {
         if (extraCredentials.keySet().stream().noneMatch(COORDINATOR_ONLY::contains)) {

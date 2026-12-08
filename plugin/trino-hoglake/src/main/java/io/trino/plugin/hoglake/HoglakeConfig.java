@@ -22,6 +22,7 @@ import io.airlift.units.MinDataSize;
 import io.trino.plugin.hoglake.rest.HoglakeCallerTokenExchange;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
 import java.net.InetAddress;
@@ -61,6 +62,7 @@ public class HoglakeConfig
     private String authTokenFile;
     private String authCallerExchangeUri;
     private boolean authCallerExchangeAllowInsecureHttp;
+    private int authCallerExchangeMaxConcurrent = 64;
 
     @NotNull
     public String getUri()
@@ -316,6 +318,20 @@ public class HoglakeConfig
     public HoglakeConfig setAuthCallerExchangeAllowInsecureHttp(boolean authCallerExchangeAllowInsecureHttp)
     {
         this.authCallerExchangeAllowInsecureHttp = authCallerExchangeAllowInsecureHttp;
+        return this;
+    }
+
+    @Min(1)
+    public int getAuthCallerExchangeMaxConcurrent()
+    {
+        return authCallerExchangeMaxConcurrent;
+    }
+
+    @Config("hoglake.auth.caller-exchange-max-concurrent")
+    @ConfigDescription("In caller-exchange mode, the most token exchanges this catalog runs at once; a request that cannot start one within the exchange timeout fails")
+    public HoglakeConfig setAuthCallerExchangeMaxConcurrent(int authCallerExchangeMaxConcurrent)
+    {
+        this.authCallerExchangeMaxConcurrent = authCallerExchangeMaxConcurrent;
         return this;
     }
 

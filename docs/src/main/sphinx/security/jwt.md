@@ -170,18 +170,14 @@ The credential is protected like other `internal$` credentials:
 - It belongs to the authenticated user only. It is removed when the session
   user or the original user differs from the authenticated user, and from
   any identity derived from the session, such as a view owner's.
-- Only the coordinator holds it. It is removed from the task updates sent
-  to workers, and a node that is not a coordinator drops it from any task
-  update it receives. A task of the coordinator's own process, such as the one
-  that reads `information_schema`, receives it, and its connector sessions
-  filter it by catalog like the query's. Whether an update goes to the
-  coordinator's own process is decided for each update, from the address it is
-  sent to. That task update travels over the coordinator's
-  internal HTTP to its own internal address, authenticated with
-  `internal-communication.shared-secret`; enable internal HTTPS
-  (`internal-communication.https.required`) for it to be encrypted. A node is the
-  coordinator only if it matches the coordinator's own identity and address, so
-  a node announcing the coordinator's id does not receive it.
+- Only the coordinator holds it. No task update carries it, and any node
+  drops it from a task update it receives. A task of the coordinator's own
+  process, such as the one that reads `information_schema`, receives it in
+  memory, not over internal HTTP, and its connector sessions filter it by
+  catalog like the query's. Whether an update goes to the coordinator's own
+  process is decided for each update, from the address it is sent to. A node is
+  the coordinator only if it matches the coordinator's own identity and
+  address, so a node announcing the coordinator's id does not receive it.
 
 A JWT without an `exp` claim still authenticates, but is not forwarded: it
 would act as the user indefinitely wherever it went. A catalog that acts as the

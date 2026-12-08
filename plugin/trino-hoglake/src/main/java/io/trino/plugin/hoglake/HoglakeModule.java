@@ -100,7 +100,8 @@ public class HoglakeModule
                 .map(exchangeUri -> new HoglakeCallerTokenExchange(
                         URI.create(exchangeUri),
                         config.getAuthAudience(),
-                        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()));
+                        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build(),
+                        config.getAuthCallerExchangeMaxConcurrent()));
     }
 
     @Provides

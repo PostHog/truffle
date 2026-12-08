@@ -55,7 +55,8 @@ class TestHoglakeConfig
                 .setAuthToken(null)
                 .setAuthTokenFile(null)
                 .setAuthCallerExchangeUri(null)
-                .setAuthCallerExchangeAllowInsecureHttp(false));
+                .setAuthCallerExchangeAllowInsecureHttp(false)
+                .setAuthCallerExchangeMaxConcurrent(64));
     }
 
     @Test
@@ -79,6 +80,7 @@ class TestHoglakeConfig
                         .put("hoglake.auth.token-file", "/etc/trino/hoglake.token")
                         .put("hoglake.auth.caller-exchange-uri", "http://hogtower.hogtower.svc.cluster.local:8083/internal/gigahog/trino-token")
                         .put("hoglake.auth.caller-exchange-allow-insecure-http", "true")
+                        .put("hoglake.auth.caller-exchange-max-concurrent", "8")
                         .buildOrThrow(),
                 new HoglakeConfig()
                         .setUri("http://localhost:8080")
@@ -97,7 +99,24 @@ class TestHoglakeConfig
                         .setAuthToken("eyJhbGciOiJFUzI1NiJ9.e30.sig")
                         .setAuthTokenFile("/etc/trino/hoglake.token")
                         .setAuthCallerExchangeUri("http://hogtower.hogtower.svc.cluster.local:8083/internal/gigahog/trino-token")
-                        .setAuthCallerExchangeAllowInsecureHttp(true));
+                        .setAuthCallerExchangeAllowInsecureHttp(true)
+                        .setAuthCallerExchangeMaxConcurrent(8));
+    }
+
+    @Test
+    void callerExchangeMaxConcurrentIsAtLeastOne()
+    {
+        for (String value : List.of("0", "-1")) {
+            assertThatThrownBy(() -> parse(Map.of(
+                    "hoglake.uri", "http://h:1",
+                    "hoglake.auth.caller-exchange-max-concurrent", value)))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasStackTraceContaining("authCallerExchangeMaxConcurrent")
+                    .hasStackTraceContaining("must be greater than or equal to 1");
+        }
+        assertThat(parse(Map.of(
+                "hoglake.uri", "http://h:1",
+                "hoglake.auth.caller-exchange-max-concurrent", "1")).getAuthCallerExchangeMaxConcurrent()).isEqualTo(1);
     }
 
     @Test

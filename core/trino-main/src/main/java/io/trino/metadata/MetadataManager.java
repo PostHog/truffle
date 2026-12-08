@@ -168,7 +168,6 @@ import static io.trino.metadata.RedirectionAwareTableHandle.noRedirection;
 import static io.trino.metadata.RedirectionAwareTableHandle.withRedirectionTo;
 import static io.trino.metadata.SignatureBinder.applyBoundVariables;
 import static io.trino.plugin.base.expression.ConnectorExpressions.extractVariables;
-import static io.trino.server.security.ProtectedCredentials.withoutCallerToken;
 import static io.trino.spi.ErrorType.EXTERNAL;
 import static io.trino.spi.ErrorType.USER_ERROR;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_COLUMN_NAME;
@@ -225,7 +224,8 @@ public final class MetadataManager
         functionResolver = new BuiltinFunctionResolver(this, typeManager, globalFunctionCatalog);
         this.catalogManager = requireNonNull(catalogManager, "catalogManager is null");
 
-        this.systemSecurityMetadata = requireNonNull(systemSecurityMetadata, "systemSecurityMetadata is null");
+        // System security metadata never sees a forwarded caller token, whichever implementation is bound
+        this.systemSecurityMetadata = new CallerTokenStrippingSystemSecurityMetadata(requireNonNull(systemSecurityMetadata, "systemSecurityMetadata is null"));
         this.transactionManager = requireNonNull(transactionManager, "transactionManager is null");
         this.languageFunctionManager = requireNonNull(languageFunctionManager, "languageFunctionManager is null");
         this.tableFunctionRegistry = requireNonNull(tableFunctionRegistry, "tableFunctionRegistry is null");
@@ -2463,8 +2463,7 @@ public final class MetadataManager
     @Override
     public Set<String> listEnabledRoles(Identity identity)
     {
-        // System security metadata never sees a forwarded caller token
-        return systemSecurityMetadata.listEnabledRoles(withoutCallerToken(identity));
+        return systemSecurityMetadata.listEnabledRoles(identity);
     }
 
     @Override
@@ -2477,7 +2476,7 @@ public final class MetadataManager
         // If the connector is using system security management, we fall through to the system call
         // instead of returning nothing, so information schema role tables will work properly
         if (catalogMetadata.get().getSecurityManagement() == SYSTEM) {
-            return systemSecurityMetadata.listEnabledRoles(withoutCallerToken(session.getIdentity()));
+            return systemSecurityMetadata.listEnabledRoles(session.getIdentity());
         }
 
         CatalogHandle catalogHandle = catalogMetadata.get().getCatalogHandle();
