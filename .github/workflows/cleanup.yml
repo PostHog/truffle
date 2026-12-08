@@ -2,10 +2,12 @@ name: cleanup
 
 # Cancels the ci.yml runs of a pull request that has closed. GitHub no longer
 # starts pull_request_target workflows on public repositories by default, so this
-# runs on pull_request. That event gives a pull request from a fork only a
-# read-only token, which cannot cancel runs, so those are skipped. Nothing is
-# checked out and no code from the pull request is executed; permissions are
-# scoped to actions alone.
+# runs on pull_request. That event gives a read-only token, which cannot cancel
+# runs, to pull requests from forks and to runs Dependabot triggers, so those are
+# skipped. Best effort: GitHub starts no pull_request workflow for a pull request
+# with merge conflicts, so closing one leaves its ci.yml runs to finish on their
+# own. Nothing is checked out and no code from the pull request is executed;
+# permissions are scoped to actions alone.
 on:
   pull_request:
     types:
@@ -16,7 +18,9 @@ permissions:
 
 jobs:
   cancel:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

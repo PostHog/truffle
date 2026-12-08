@@ -2,10 +2,11 @@ name: "Pull Request Labeler"
 
 # Labels pull requests by the paths they change. GitHub no longer starts
 # pull_request_target workflows on public repositories by default, so this runs
-# on pull_request. That event gives a pull request from a fork only a read-only
-# token, which cannot add labels, so those are skipped. Nothing is checked out
-# and no code from the pull request is executed; permissions are contents read
-# and pull requests write.
+# on pull_request. That event gives a read-only token, which cannot add labels,
+# to pull requests from forks and to runs Dependabot triggers, so those are
+# skipped; a pull request with merge conflicts is labelled once they are
+# resolved. Nothing is checked out and no code from the pull request is
+# executed; permissions are contents read and pull requests write.
 on:
   pull_request:
 
@@ -15,7 +16,9 @@ permissions:
 
 jobs:
   triage:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0

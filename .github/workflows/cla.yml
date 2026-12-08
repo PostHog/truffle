@@ -1,13 +1,12 @@
 name: CLA
 
 # Checks the CLA on trinodb/trino only; the job is gated to that repository, so
-# in this fork it is always skipped. GitHub no longer starts pull_request_target
-# workflows on public repositories by default, so this runs on pull_request,
-# which lets the workflow start and the gated job skip. It checks out
+# in this fork it is always skipped. Its pull_request_target trigger is removed:
+# GitHub no longer starts those workflows on public repositories by default, so
+# every pull request here got a startup failure, and check-cla.js does not
+# support pull_request, so that is no replacement. It checks out
 # github.workflow_sha with persist-credentials off.
 on:
-  pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
   # Safe: the job runs only in trinodb/trino and checks out github.workflow_sha, which for
   # issue_comment is the default branch, never the pull request head.
   issue_comment: # zizmor: ignore[dangerous-triggers]
