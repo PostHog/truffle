@@ -20,11 +20,14 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.airlift.bootstrap.Bootstrap;
 import io.airlift.bootstrap.LifeCycleManager;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
+import io.trino.parquet.writer.ParquetWriter;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.rest.HoglakeDtos;
@@ -32,6 +35,8 @@ import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures.FileColumn;
 import io.trino.spi.Page;
 import io.trino.spi.Plugin;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorContext;
@@ -40,9 +45,12 @@ import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.security.Identity;
+import io.trino.spi.variant.Metadata;
+import io.trino.spi.variant.Variant;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
+import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.format.FieldRepetitionType;
 import org.apache.parquet.format.LogicalTypes;
 import org.apache.parquet.format.SchemaElement;
@@ -53,6 +61,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
@@ -67,12 +76,21 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.hoglake.HoglakeConfig.DEFAULT_MAX_SPLIT_SIZE;
+import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
 import static io.trino.spi.StandardErrorCode.INVALID_COLUMN_PROPERTY;
+import static io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VariantType.VARIANT;
+import static io.trino.spi.variant.Header.metadataHeader;
+import static io.trino.spi.variant.Header.metadataOffsetSize;
+import static io.trino.spi.variant.VariantEncoder.encodeObject;
+import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.Assert.assertEventually;
@@ -99,6 +117,7 @@ final class TestHoglakeWrites
     private long snapshot = 1;
     private long nextFileId = 1;
     private volatile int commitStatus = 200;
+    private volatile String commitError = "synthetic_failure";
     private volatile int commits;
     private volatile boolean atomicCreation = true;
     private volatile boolean recursiveWriteSchema = true;
@@ -315,7 +334,7 @@ final class TestHoglakeWrites
             else if (path.equals("/v1/catalogs/lake/commit/mutations/prepared")) {
                 HoglakeDtos.Commit request = mapper.readValue(exchange.getRequestBody(), HoglakeDtos.Commit.class);
                 if (commitStatus != 200) {
-                    respond(exchange, commitStatus, Map.of("error", "synthetic_failure"));
+                    respond(exchange, commitStatus, Map.of("error", commitError));
                     return;
                 }
                 if (refuseUncontained(exchange, request)) {
@@ -364,7 +383,7 @@ final class TestHoglakeWrites
                 commits++;
                 HoglakeDtos.Commit request = mapper.readValue(exchange.getRequestBody(), HoglakeDtos.Commit.class);
                 if (commitStatus != 200) {
-                    respond(exchange, commitStatus, Map.of("error", "synthetic_failure"));
+                    respond(exchange, commitStatus, Map.of("error", commitError));
                     return;
                 }
                 if (refuseUncontained(exchange, request)) {
@@ -507,7 +526,7 @@ final class TestHoglakeWrites
         else if (suffix.endsWith("/commit") && creation.state().equals("prepared")) {
             commits++;
             if (commitStatus != 200) {
-                respond(exchange, commitStatus, Map.of("error", "synthetic_failure"));
+                respond(exchange, commitStatus, Map.of("error", commitError));
                 return;
             }
             HoglakeDtos.ReplacementTarget replacement = replacementTargets.get(operation);
@@ -708,6 +727,177 @@ final class TestHoglakeWrites
         finally {
             idempotentMutation = false;
         }
+    }
+
+    @Test
+    void testVariantNullsInEveryPosition()
+    {
+        // SQL NULL and variant null stay distinct, top-level and in a ROW, declared or not, and a
+        // NOT NULL column refuses a SQL NULL but accepts a variant null
+        idempotentMutation = true;
+        try {
+            Map<String, Object> declaration = Map.of("type", "object", "fields", List.of(Map.of("name", "a", "type", "int64")));
+            for (boolean declared : List.of(false, true)) {
+                for (boolean nullable : List.of(true, false)) {
+                    String table = "variant_nulls_%s_%s".formatted(declared ? "declared" : "undeclared", nullable ? "nullable" : "required");
+                    String notNull = nullable ? "" : " NOT NULL";
+                    runner.execute("CREATE TABLE %s (id bigint, v variant%s, r row(v variant), l array(variant), m map(varchar, variant))".formatted(table, notNull));
+                    if (declared) {
+                        declareShredding(table, List.of("v"), declaration);
+                    }
+                    // A variant null, an object, and, if the column allows it, a SQL NULL
+                    String rows = nullable
+                            ? "(1, 'null'), (2, '{\"a\": 1}'), (3, NULL)"
+                            : "(1, 'null'), (2, '{\"a\": 1}')";
+                    // The list and the map hold the value beside a SQL NULL
+                    runner.execute(("INSERT INTO %s SELECT id, CAST(json_parse(json) AS variant), CAST(ROW(CAST(json_parse(json) AS variant)) AS row(v variant)), " +
+                            "ARRAY[CAST(json_parse(json) AS variant), NULL], MAP(ARRAY['k', 'n'], ARRAY[CAST(json_parse(json) AS variant), NULL]) " +
+                            "FROM (VALUES %s) AS t(id, json)").formatted(table, rows));
+                    String variantNull = "'null', false, 'null', false, 'null', true, false, 'null', true";
+                    String object = "'{\"a\":1}', false, '{\"a\":1}', false, '{\"a\":1}', true, false, '{\"a\":1}', true";
+                    String sqlNull = "NULL, true, NULL, true, NULL, true, true, NULL, true";
+                    assertQuery(
+                            "SELECT id, v IS NULL, json_format(CAST(v AS json)), r.v IS NULL, json_format(CAST(r.v AS json)), " +
+                                    "l[1] IS NULL, json_format(CAST(l[1] AS json)), l[2] IS NULL, m['k'] IS NULL, json_format(CAST(m['k'] AS json)), m['n'] IS NULL FROM " + table,
+                            ("VALUES (BIGINT '1', false, %s), (2, false, %s)" + (nullable ? ", (3, true, %s)" : "")).formatted(variantNull, object, sqlNull));
+                    if (!nullable) {
+                        assertTrinoExceptionThrownBy(() -> runner.execute("INSERT INTO %s VALUES (4, NULL, NULL, NULL, NULL)".formatted(table)))
+                                .hasErrorCode(CONSTRAINT_VIOLATION)
+                                .hasMessageContaining("NULL");
+                        assertThat(runner.execute("SELECT count(*) FROM " + table).getOnlyValue()).isEqualTo(2L);
+                    }
+                }
+            }
+        }
+        finally {
+            idempotentMutation = false;
+        }
+    }
+
+    @Test
+    void testWritesRepairValuesOfOtherWriters()
+            throws IOException
+    {
+        // Files of other writers, such as DuckDB, can hold objects in field id order with a
+        // dictionary that claims to be sorted; lookups in an object of more than 64 fields miss keys
+        idempotentMutation = true;
+        try {
+            String columns = "(id bigint, v variant, r row(v variant))";
+            runner.execute("CREATE TABLE foreign_values " + columns);
+            registerVariantFile("foreign_values", List.of(wideObjectInFieldIdOrder(), wideObjectInFieldIdOrder()), List.of(wideObjectInFieldIdOrder(), wideObjectInFieldIdOrder()));
+            assertQuery("SELECT id, CAST(v['k00'] AS integer), CAST(r.v['k00'] AS integer) FROM foreign_values", "VALUES (BIGINT '1', CAST(NULL AS integer), CAST(NULL AS integer)), (2, NULL, NULL)");
+
+            // A write repairs them, in every write path
+            runner.execute("CREATE TABLE repaired_values " + columns);
+            runner.execute("INSERT INTO repaired_values SELECT * FROM foreign_values");
+            runner.execute("CREATE TABLE repaired_ctas AS SELECT * FROM foreign_values");
+            runner.execute("UPDATE foreign_values SET id = id + 10 WHERE id = 1");
+            runner.execute("MERGE INTO foreign_values t USING (VALUES 2) s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET id = 12");
+            for (String table : List.of("repaired_values", "repaired_ctas")) {
+                assertQuery("SELECT id, CAST(v['k00'] AS integer), CAST(v['k69'] AS integer), CAST(r.v['k00'] AS integer) FROM " + table, "VALUES (BIGINT '1', 0, 69, 0), (2, 0, 69, 0)");
+            }
+            assertQuery("SELECT id, CAST(v['k00'] AS integer), CAST(r.v['k00'] AS integer) FROM foreign_values", "VALUES (BIGINT '11', 0, 0), (12, 0, 0)");
+
+            // A value that cannot be repaired fails each write path, and registers no file
+            runner.execute("CREATE TABLE invalid_values " + columns);
+            registerVariantFile("invalid_values", List.of(Variant.ofInt(1), Variant.ofInt(2)), List.of(Variant.ofInt(1), duplicateField()));
+            int invalidFiles = files.get("invalid_values").size();
+            int repairedFiles = files.get("repaired_values").size();
+            for (String sql : List.of(
+                    "INSERT INTO repaired_values SELECT * FROM invalid_values",
+                    "CREATE TABLE invalid_ctas AS SELECT * FROM invalid_values",
+                    "UPDATE invalid_values SET id = id + 10 WHERE id = 2",
+                    "MERGE INTO invalid_values t USING (VALUES 2) s(id) ON t.id = s.id WHEN MATCHED THEN UPDATE SET id = 20",
+                    "MERGE INTO repaired_values t USING invalid_values s ON t.id = s.id + 100 WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v, s.r)")) {
+                assertTrinoExceptionThrownBy(() -> runner.execute(sql))
+                        .hasErrorCode(CONSTRAINT_VIOLATION)
+                        .hasMessage("Invalid VARIANT value: r.v: VARIANT object has duplicate field k");
+            }
+            assertThat(tables).doesNotContainKey("invalid_ctas");
+            assertThat(files.get("invalid_values")).hasSize(invalidFiles);
+            assertThat(files.get("repaired_values")).hasSize(repairedFiles);
+            // Without the invalid row, the write succeeds
+            runner.execute("INSERT INTO repaired_values SELECT * FROM invalid_values WHERE id <> 2");
+            assertThat(runner.execute("SELECT count(*) FROM repaired_values").getOnlyValue()).isEqualTo(3L);
+        }
+        finally {
+            idempotentMutation = false;
+        }
+    }
+
+    /// Registers a file of `(id bigint, v variant, r row(v variant))` with ids from 1, written
+    /// without the sink, so that its values are as they are given
+    private void registerVariantFile(String table, List<Variant> values, List<Variant> rowValues)
+            throws IOException
+    {
+        List<HoglakeColumnHandle> columns = tables.get(table).columns().stream().map(HoglakeMetadata::toColumnHandle).toList();
+        BlockBuilder ids = BIGINT.createBlockBuilder(null, values.size());
+        BlockBuilder variants = VARIANT.createBlockBuilder(null, values.size());
+        RowBlockBuilder rows = (RowBlockBuilder) columns.get(2).type().createBlockBuilder(null, values.size());
+        for (int index = 0; index < values.size(); index++) {
+            BIGINT.writeLong(ids, index + 1);
+            VARIANT.writeObject(variants, values.get(index));
+            Variant rowValue = rowValues.get(index);
+            rows.buildEntry(fields -> VARIANT.writeObject(fields.get(0), rowValue));
+        }
+        HoglakeParquetSchema schema = HoglakeParquetSchema.create(columns);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (ParquetWriter writer = new ParquetWriter(output, schema.messageType(), schema.primitiveTypes(), ParquetWriterOptions.builder().build(), CompressionCodec.UNCOMPRESSED, "test", Optional.empty(), Optional.empty())) {
+            writer.write(new Page(values.size(), ids.build(), variants.build(), rows.build()));
+        }
+        byte[] file = output.toByteArray();
+        String path = "memory:///warehouse/data/test/%s/%s.parquet".formatted(table, UUID.randomUUID());
+        storage.create(ConnectorIdentity.ofUser("test")).newOutputFile(Location.of(path)).createOrOverwrite(file);
+        files.get(table).add(new HoglakeDtos.ScanFile(
+                new HoglakeDtos.DataFile(nextFileId++, path, "parquet", values.size(), file.length, ConnectorTestFixtures.footerSize(file), 0, "provided", snapshot, ConnectorTestFixtures.rowGroupOffsets(file)),
+                null));
+    }
+
+    /// An object of the keys k00 to k69 with their numbers as values, in field id order, over a
+    /// dictionary in descending order that claims to be sorted
+    private static Variant wideObjectInFieldIdOrder()
+    {
+        List<Slice> names = IntStream.range(0, 70).mapToObj(key -> utf8Slice("k%02d".formatted(69 - key))).toList();
+        List<Slice> values = IntStream.range(0, 70).mapToObj(id -> Variant.ofInt(69 - id).data()).toList();
+        Slice data = Slices.allocate(encodedObjectSize(69, 70, values.stream().mapToInt(Slice::length).sum()));
+        encodeObject(70, id -> id, values::get, data, 0);
+        Slice metadata = Metadata.of(names).toSlice().copy();
+        metadata.setByte(0, metadataHeader(true, metadataOffsetSize(metadata.getByte(0))));
+        return Variant.from(Metadata.from(metadata), data);
+    }
+
+    /// An object with two fields named k, over the dictionary ["k","k"]
+    private static Variant duplicateField()
+    {
+        return Variant.from(
+                Metadata.from(Slices.wrappedBuffer(new byte[] {0x01, 0x02, 0x00, 0x01, 0x02, 'k', 'k'})),
+                Slices.wrappedBuffer(new byte[] {0x02, 0x02, 0x00, 0x01, 0x00, 0x05, 0x0A, 0x14, 0x02, 0x00, 0x00, 0x00, 0x14, 0x01, 0x00, 0x00, 0x00}));
+    }
+
+    @Test
+    void testDeclarationChangeDuringInsert()
+            throws IOException
+    {
+        // The server refuses a commit whose read snapshot is older than a DDL change, such as a
+        // new declaration: the write fails without a retry, and no file is registered
+        runner.execute("CREATE TABLE declaration_race (id bigint, v variant)");
+        runner.execute("INSERT INTO declaration_race VALUES (1, CAST(1 AS variant))");
+        int filesBefore = files.get("declaration_race").size();
+        int commitsBefore = commits;
+        commitStatus = 409;
+        commitError = "ddl_since_read_snapshot";
+        try {
+            assertTrinoExceptionThrownBy(() -> runner.execute("INSERT INTO declaration_race VALUES (2, CAST(2 AS variant))"))
+                    .hasErrorCode(TRANSACTION_CONFLICT)
+                    .hasMessageContaining("ddl_since_read_snapshot");
+        }
+        finally {
+            commitStatus = 200;
+            commitError = "synthetic_failure";
+        }
+        assertThat(commits).isEqualTo(commitsBefore + 1);
+        assertThat(files.get("declaration_race")).hasSize(filesBefore);
+        assertThat(runner.execute("SELECT count(*) FROM declaration_race").getOnlyValue()).isEqualTo(1L);
     }
 
     @Test
