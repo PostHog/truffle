@@ -1,23 +1,26 @@
 name: cleanup
 
-# Cancels the runs of a pull request that has closed, which needs a token the
-# pull_request trigger does not carry for forks. Nothing is checked out and no
-# code from the pull request is executed; permissions are scoped to actions
-# alone.
-# nosemgrep: dotgithub-repo..semgrep.rules.github-actions-pull-request-target
+# Cancels the ci.yml runs of a pull request that has closed. GitHub no longer
+# starts pull_request_target workflows on public repositories by default, so this
+# runs on pull_request. That event gives a read-only token, which cannot cancel
+# runs, to pull requests from forks and to runs Dependabot triggers, so those are
+# skipped. Best effort: GitHub starts no pull_request workflow for a pull request
+# with merge conflicts, so closing one leaves its ci.yml runs to finish on their
+# own. Nothing is checked out and no code from the pull request is executed;
+# permissions are scoped to actions alone.
 on:
-  # Triggered on every PR merge or close (but with the code and workflow as present in the base of the merge instead of the merge commmit)
-  # Safe despite the read-write token: no code from the PR is checked out or executed, see NOTE below
-  pull_request_target: # zizmor: ignore[dangerous-triggers]
+  pull_request:
     types:
       - closed
 
 permissions:
   actions: write # to cancel workflow runs of closed PRs
 
-# NOTE: Do not check out/execute code from the PR since a read-write token is present due to pull_request_target
 jobs:
   cancel:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

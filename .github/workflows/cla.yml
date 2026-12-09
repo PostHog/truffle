@@ -1,20 +1,15 @@
 name: CLA
 
-# Needs the base repository's token to post CLA status on pull requests from
-# forks, which is what pull_request_target exists for. It checks out
-# github.workflow_sha rather than the pull request head, so no attacker
-# controlled code runs, and persist-credentials is off. The job is also gated to
-# trinodb/trino, so it never runs in this fork at all.
-# nosemgrep: dotgithub-repo..semgrep.rules.github-actions-pull-request-target
+# Checks the CLA on trinodb/trino only; the job is gated to that repository, so
+# in this fork it is always skipped. Its pull_request_target trigger is removed:
+# GitHub no longer starts those workflows on public repositories by default, so
+# every pull request here got a startup failure, and check-cla.js does not
+# support pull_request, so that is no replacement. It checks out
+# github.workflow_sha with persist-credentials off.
 on:
-  # Safe despite the read-write token: no code from the PR is checked out or executed.
-  # The checkout below is pinned to github.workflow_sha, the commit this workflow file was
-  # loaded from. For pull_request_target and issue_comment events workflows are loaded from
-  # a branch of the base repository (the PR base branch or the default branch respectively),
-  # so that commit is never the PR head.
-  pull_request_target: # zizmor: ignore[dangerous-triggers]
-    types: [opened, reopened, synchronize, ready_for_review]
-  issue_comment:
+  # Safe: the job runs only in trinodb/trino and checks out github.workflow_sha, which for
+  # issue_comment is the default branch, never the pull request head.
+  issue_comment: # zizmor: ignore[dangerous-triggers]
     types: [created]
   merge_group:
     types: [checks_requested]
