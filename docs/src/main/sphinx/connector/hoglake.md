@@ -1197,8 +1197,19 @@ it. `CREATE TABLE ... AS SELECT` cannot declare a layout, so a replacement with
 one; to keep a layout, create the table with its columns, then insert. A
 declaration cannot change after the column is created: no `ALTER` statement
 changes it, and a different layout needs a new column. Files written before
-keep their layout, because reads use the layout of each file. Nested `VARIANT`
-fields cannot declare a layout.
+keep their layout, because reads use the layout of each file.
+
+A `VARIANT` field of a `struct`, `list` or `map` column can have a layout too,
+which the catalog stores in that field's `type_params.shredding`; SQL column
+properties apply only to top-level columns, so the server declares it. Writes
+store each such field shredded at its position in the container. An invalid
+declaration of a field fails writes with `HOGLAKE_INVALID_VARIANT_SHREDDING`,
+naming the field's path, such as `payload.element.v`, with `element` for the
+element of a list and `value` for the value of a map; the key of a map cannot
+declare a layout. An invalid value of such a field fails the write with
+`CONSTRAINT_VIOLATION`, naming the same path. The limits on fields and
+names apply to each declaration, so the footer also repeats the names of the
+containers above the field.
 
 ### Abandoned upload cleanup
 

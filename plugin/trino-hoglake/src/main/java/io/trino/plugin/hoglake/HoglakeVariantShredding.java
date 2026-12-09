@@ -44,7 +44,6 @@ import java.util.Set;
 
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_INVALID_VARIANT_SHREDDING;
 import static io.trino.spi.StandardErrorCode.INVALID_COLUMN_PROPERTY;
-import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Objects.requireNonNull;
@@ -70,9 +69,9 @@ import static java.util.Objects.requireNonNull;
  * {@code timestamp}, {@code timestamp_ns}, {@code timestamptz},
  * {@code timestamptz_ns}, {@code binary}, {@code string} and {@code uuid}. A
  * {@code variant} field is shredded without a type, into its own value column.
- * Values of other types stay in the value columns. Only top-level columns can be
- * shredded, although Hoglake reads shredded files at any depth. A field name has no
- * NUL character or unpaired surrogate, which the catalog cannot store.
+ * Values of other types stay in the value columns. A {@code variant} column or a
+ * {@code variant} field of a struct, list or map column can be shredded. A field name
+ * has no NUL character or unpaired surrogate, which the catalog cannot store.
  *
  * <p>Objects and arrays nest at most {@value #MAX_DEPTH} deep. Two more limits keep the
  * footer of every data file within what readers accept. A declaration has at most
@@ -144,33 +143,36 @@ final class HoglakeVariantShredding
     }
 
     /**
-     * Fails if a column, or a field of a struct, list or map column, has a declaration
-     * that Hoglake cannot write.
+     * Fails if a column, or a field of a struct, list or map column at any depth, has a
+     * declaration that Hoglake cannot write.
      */
     static void checkWritable(List<HoglakeColumnHandle> columns)
     {
         for (HoglakeColumnHandle column : columns) {
-            if (column.variantShredding().isPresent()) {
-                schema(column);
-            }
-            column.children().forEach(HoglakeVariantShredding::checkNotShredded);
+            checkWritable(column, column.name());
         }
-    }
-
-    private static void checkNotShredded(HoglakeColumnHandle field)
-    {
-        if (field.variantShredding().isPresent()) {
-            throw new TrinoException(NOT_SUPPORTED, "Hoglake writes shredded VARIANT values only in top-level columns: " + field.name());
-        }
-        field.children().forEach(HoglakeVariantShredding::checkNotShredded);
     }
 
     /**
-     * The layout of a top-level column with a declaration.
+     * @param path the dotted path of the column, with {@code element} for the element
+     *         of a list and {@code value} for the value of a map
      */
-    static VariantShreddingSchema schema(HoglakeColumnHandle column)
+    private static void checkWritable(HoglakeColumnHandle column, String path)
     {
-        Parser parser = new Parser(HOGLAKE_INVALID_VARIANT_SHREDDING, "type_params.shredding of column " + column.name());
+        if (column.variantShredding().isPresent()) {
+            schema(column, path);
+        }
+        for (HoglakeColumnHandle child : column.children()) {
+            checkWritable(child, path + "." + child.name());
+        }
+    }
+
+    /**
+     * The layout of a column, or a field of a column at {@code path}, with a declaration.
+     */
+    static VariantShreddingSchema schema(HoglakeColumnHandle column, String path)
+    {
+        Parser parser = new Parser(HOGLAKE_INVALID_VARIANT_SHREDDING, "type_params.shredding of column " + path);
         return parser.schema(parser.read(column.variantShredding().orElseThrow()));
     }
 

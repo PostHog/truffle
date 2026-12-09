@@ -192,7 +192,7 @@ public class HoglakeConnector
     {
         return List.of(PropertyMetadata.stringProperty(
                 HoglakeVariantShredding.PROPERTY,
-                "Shredded layout of a top-level VARIANT column, as a JSON declaration",
+                "Shredded layout of a VARIANT column, as a JSON declaration",
                 null,
                 false));
     }

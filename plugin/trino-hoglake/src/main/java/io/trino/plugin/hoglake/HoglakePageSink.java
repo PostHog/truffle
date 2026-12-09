@@ -252,8 +252,7 @@ public class HoglakePageSink
             writer.write(new Page(page.getPositionCount(), physical));
         }
         catch (InvalidVariantException e) {
-            // A shredded VARIANT that cannot be written; the message starts with its Parquet path
-            throw new TrinoException(CONSTRAINT_VIOLATION, "Invalid VARIANT value: " + e.getMessage(), e);
+            throw new TrinoException(CONSTRAINT_VIOLATION, "Invalid VARIANT value: " + catalogPathMessage(e.getMessage()), e);
         }
         rows += page.getPositionCount();
         if (writer.getEstimatedWrittenBytes() >= TARGET_FILE_SIZE) {
@@ -322,6 +321,20 @@ public class HoglakePageSink
                 throw new TrinoException(CONSTRAINT_VIOLATION, "Timestamp cannot be represented losslessly as int64 nanoseconds: " + column.name());
             }
         }
+    }
+
+    /**
+     * The message of a shredded VARIANT that cannot be written, which starts with its
+     * Parquet path, with its catalog path instead, as for an unshredded VARIANT.
+     */
+    private String catalogPathMessage(String message)
+    {
+        for (Map.Entry<String, String> path : schema.shreddedVariantPaths().entrySet()) {
+            if (message.startsWith(path.getKey() + ": ")) {
+                return path.getValue() + message.substring(path.getKey().length());
+            }
+        }
+        return message;
     }
 
     private void closeFile()

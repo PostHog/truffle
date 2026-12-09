@@ -393,6 +393,33 @@ final class TestHoglakePageSink
                     new HoglakeColumnHandle("n", 15, DECIMAL_UINT64, true, List.of(), "uint64"),
                     new HoglakeColumnHandle("l", 16, new ArrayType(VARIANT), true, List.of(new HoglakeColumnHandle("element", 17, VARIANT, true)), "list")),
             "struct");
+    // The same columns, with a declared layout on each nested VARIANT
+    private static final String DECLARATION = "{\"type\": \"object\", \"fields\": [{\"name\": \"k05\", \"type\": \"int64\"}]}";
+    private static final HoglakeColumnHandle DECLARED_LIST_COLUMN = new HoglakeColumnHandle(
+            "l", 5, new ArrayType(VARIANT), true, List.of(declaredVariant("element", 6)), "list");
+    private static final HoglakeColumnHandle DECLARED_MAP_COLUMN = new HoglakeColumnHandle(
+            "m",
+            7,
+            new MapType(VARCHAR, VARIANT, new TypeOperators()),
+            true,
+            List.of(new HoglakeColumnHandle("key", 8, VARCHAR, false), declaredVariant("value", 9)),
+            "map");
+    private static final HoglakeColumnHandle DECLARED_NESTED_LIST_COLUMN = new HoglakeColumnHandle(
+            "ll",
+            11,
+            new ArrayType(new ArrayType(VARIANT)),
+            true,
+            List.of(new HoglakeColumnHandle("element", 12, new ArrayType(VARIANT), true, List.of(declaredVariant("element", 13)), "list")),
+            "list");
+    private static final HoglakeColumnHandle DECLARED_UNSIGNED_ROW_COLUMN = new HoglakeColumnHandle(
+            "u",
+            14,
+            UNSIGNED_ROW_COLUMN.type(),
+            true,
+            List.of(
+                    new HoglakeColumnHandle("n", 15, DECIMAL_UINT64, true, List.of(), "uint64"),
+                    new HoglakeColumnHandle("l", 16, new ArrayType(VARIANT), true, List.of(declaredVariant("element", 17)), "list")),
+            "struct");
     private static final List<HoglakeColumnHandle> VARIANT_COLUMNS = List.of(VARIANT_COLUMN, ROW_COLUMN, LIST_COLUMN, MAP_COLUMN, DECLARED_COLUMN);
 
     @Test
@@ -607,13 +634,18 @@ final class TestHoglakePageSink
                 VARIANT.writeObject(elements, valid);
                 VARIANT.writeObject(elements, value);
             });
-            assertInvalid(LIST_COLUMN, lists.build(), "l.element: " + invalid.getValue());
+            Block listBlock = lists.build();
+            assertInvalid(LIST_COLUMN, listBlock, "l.element: " + invalid.getValue());
+            // A declared VARIANT names its catalog path too, not its Parquet path l.list.element
+            assertInvalid(DECLARED_LIST_COLUMN, listBlock, "l.element: " + invalid.getValue());
             MapBlockBuilder maps = ((MapType) MAP_COLUMN.type()).createBlockBuilder(null, 1);
             maps.buildEntry((keys, values) -> {
                 VARCHAR.writeString(keys, "k");
                 VARIANT.writeObject(values, value);
             });
-            assertInvalid(MAP_COLUMN, maps.build(), "m.value: " + invalid.getValue());
+            Block mapBlock = maps.build();
+            assertInvalid(MAP_COLUMN, mapBlock, "m.value: " + invalid.getValue());
+            assertInvalid(DECLARED_MAP_COLUMN, mapBlock, "m.value: " + invalid.getValue());
             assertInvalid(DECLARED_COLUMN, variants(valid, value), "d: " + invalid.getValue());
             BlockBuilder ids = BIGINT.createBlockBuilder(null, 2);
             BIGINT.writeLong(ids, 1);
@@ -624,14 +656,23 @@ final class TestHoglakePageSink
                 VARIANT.writeObject(inner, valid);
                 VARIANT.writeObject(inner, value);
             }));
-            assertInvalid(NESTED_LIST_COLUMN, nestedLists.build(), "ll.element.element: " + invalid.getValue());
+            Block nestedListBlock = nestedLists.build();
+            assertInvalid(NESTED_LIST_COLUMN, nestedListBlock, "ll.element.element: " + invalid.getValue());
+            assertInvalid(DECLARED_NESTED_LIST_COLUMN, nestedListBlock, "ll.element.element: " + invalid.getValue());
             RowBlockBuilder unsignedRows = ((RowType) UNSIGNED_ROW_COLUMN.type()).createBlockBuilder(null, 1);
             unsignedRows.buildEntry(fields -> {
                 DECIMAL_UINT64.writeObject(fields.get(0), Int128.valueOf(BigInteger.ONE.shiftLeft(63)));
                 ((ArrayBlockBuilder) fields.get(1)).buildEntry(elements -> VARIANT.writeObject(elements, value));
             });
-            assertInvalid(UNSIGNED_ROW_COLUMN, unsignedRows.build(), "u.l.element: " + invalid.getValue());
+            Block unsignedRowBlock = unsignedRows.build();
+            assertInvalid(UNSIGNED_ROW_COLUMN, unsignedRowBlock, "u.l.element: " + invalid.getValue());
+            assertInvalid(DECLARED_UNSIGNED_ROW_COLUMN, unsignedRowBlock, "u.l.element: " + invalid.getValue());
         }
+    }
+
+    private static HoglakeColumnHandle declaredVariant(String name, long fieldId)
+    {
+        return new HoglakeColumnHandle(name, fieldId, VARIANT, true, List.of(), "variant", null, List.of(), Optional.of(DECLARATION));
     }
 
     private static void assertInvalid(HoglakeColumnHandle column, Block block, String message)
