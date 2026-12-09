@@ -13,6 +13,7 @@
  */
 package io.trino.parquet.writer;
 
+import io.trino.parquet.variant.InvalidVariantException;
 import io.trino.parquet.variant.VariantShredder;
 import io.trino.spi.block.Block;
 
@@ -30,15 +31,18 @@ public class ShreddedVariantColumnWriter
 {
     private static final int INSTANCE_SIZE = instanceSize(ShreddedVariantColumnWriter.class);
 
+    private final String path;
     private final VariantShredder shredder;
     private final ColumnWriter groupWriter;
     private final boolean required;
 
+    /// @param path the dotted Parquet path of the VARIANT group, which names it in errors
     /// @param groupWriter the writer of a row of the `metadata`, `value`, and `typed_value`
     ///         columns, in that order
     /// @param required whether the VARIANT group is `required`
-    public ShreddedVariantColumnWriter(VariantShredder shredder, ColumnWriter groupWriter, boolean required)
+    public ShreddedVariantColumnWriter(String path, VariantShredder shredder, ColumnWriter groupWriter, boolean required)
     {
+        this.path = requireNonNull(path, "path is null");
         this.shredder = requireNonNull(shredder, "shredder is null");
         this.groupWriter = requireNonNull(groupWriter, "groupWriter is null");
         this.required = required;
@@ -56,9 +60,22 @@ public class ShreddedVariantColumnWriter
             }
         }
         groupWriter.writeBlock(new ColumnChunk(
-                shredder.shred(block),
+                shred(block),
                 columnChunk.getDefLevelWriterProviders(),
                 columnChunk.getRepLevelWriterProviders()));
+    }
+
+    /// @throws InvalidVariantException if a value is invalid, with a message that starts
+    ///         with the path of the group
+    private Block shred(Block block)
+    {
+        try {
+            return shredder.shred(block);
+        }
+        catch (InvalidVariantException e) {
+            // Only invalid values: other exceptions of the shredder are bugs, not user errors
+            throw new InvalidVariantException(path + ": " + e.getMessage(), e);
+        }
     }
 
     @Override
