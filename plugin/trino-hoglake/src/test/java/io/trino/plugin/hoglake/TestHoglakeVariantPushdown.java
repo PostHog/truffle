@@ -16,6 +16,12 @@ package io.trino.plugin.hoglake;
 import com.sun.net.httpserver.HttpServer;
 import io.trino.Session;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.parquet.variant.VariantShreddingSchema;
+import io.trino.parquet.variant.VariantShreddingSchema.ObjectField;
+import io.trino.parquet.variant.VariantShreddingSchema.ObjectValue;
+import io.trino.parquet.variant.VariantShreddingSchema.PrimitiveValue;
+import io.trino.parquet.variant.VariantShreddingSchema.ShreddedType;
+import io.trino.parquet.variant.VariantShreddingSchema.ShreddedValue;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures.FileColumn;
@@ -30,9 +36,11 @@ import io.trino.spi.connector.ConnectorSplitManager;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.transaction.IsolationLevel;
+import io.trino.spi.type.RowType;
 import io.trino.spi.variant.Variant;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.StandaloneQueryRunner;
+import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -46,15 +54,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.hoglake.TestHoglakeShreddedVariant.METADATA;
 import static io.trino.plugin.hoglake.TestHoglakeShreddedVariant.row;
 import static io.trino.plugin.hoglake.TestHoglakeShreddedVariant.typedValue;
 import static io.trino.plugin.hoglake.TestHoglakeShreddedVariant.write;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
+import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Types.optional;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -71,6 +82,10 @@ final class TestHoglakeVariantPushdown
 {
     private static final String EVENTS_PATH = "memory:///variant-pushdown-events.parquet";
     private static final String MIXED_PATH = "memory:///variant-pushdown-mixed.parquet";
+    private static final String NESTED_PATH = "memory:///variant-pushdown-nested.parquet";
+    private static final String NESTED_TWIN_PATH = "memory:///variant-pushdown-nested-twin.parquet";
+    private static final RowType ROW_OF_VARIANT = RowType.from(List.of(RowType.field("v", VARIANT)));
+    private static final VariantShreddingSchema UNSHREDDED = VariantShreddingSchema.of(new ShreddedValue(Optional.empty()));
 
     private HttpServer server;
     private HoglakeClient client;
@@ -95,7 +110,23 @@ final class TestHoglakeVariantPushdown
                         row(METADATA, null, typedValue(Variant.ofLong(1), "Chrome")),
                         row(METADATA, Variant.ofInt(42).data(), null)),
                 Optional.empty());
-        TrinoFileSystemFactory storage = ConnectorTestFixtures.memoryFileSystem(Map.of(EVENTS_PATH, events, MIXED_PATH, mixed));
+        // r.v shreds "k" as a bigint; the twin stores the same values unshredded
+        List<Object> nestedRows = Arrays.asList(
+                List.of(Variant.ofObject(Map.of(utf8Slice("k"), Variant.ofLong(1), utf8Slice("K"), Variant.ofString("upper")))),
+                List.of(Variant.ofObject(Map.of(utf8Slice("k"), Variant.ofString("one")))),
+                null,
+                Arrays.asList((Object) null),
+                List.of(Variant.ofObject(Map.of(utf8Slice("other"), Variant.ofInt(3)))));
+        VariantShreddingSchema layout = VariantShreddingSchema.of(new ShreddedValue(Optional.of(new ObjectValue(List.of(
+                new ObjectField("k", new ShreddedValue(Optional.of(PrimitiveValue.of(ShreddedType.INT64)))))))));
+        List<Object> nestedIds = Arrays.asList(0L, 1L, 2L, 3L, 4L);
+        byte[] nested = ConnectorTestFixtures.writeParquet(List.of(
+                new FileColumn(optional(INT64).id(2).named("id"), BIGINT, nestedIds),
+                new FileColumn(Types.optionalGroup().addField(layout.toParquetType("v", OPTIONAL).withId(4)).id(3).named("r"), ROW_OF_VARIANT, nestedRows)));
+        byte[] nestedTwin = ConnectorTestFixtures.writeParquet(List.of(
+                new FileColumn(optional(INT64).id(2).named("id"), BIGINT, nestedIds),
+                new FileColumn(Types.optionalGroup().addField(UNSHREDDED.toParquetType("v", OPTIONAL).withId(4)).id(3).named("r"), ROW_OF_VARIANT, nestedRows)));
+        TrinoFileSystemFactory storage = ConnectorTestFixtures.memoryFileSystem(Map.of(EVENTS_PATH, events, MIXED_PATH, mixed, NESTED_PATH, nested, NESTED_TWIN_PATH, nestedTwin));
         HoglakePageSourceProvider pageSources = new HoglakePageSourceProvider(storage);
 
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -106,14 +137,40 @@ final class TestHoglakeVariantPushdown
                 body = "{\"name\":\"lake\", \"head_snapshot_id\":7, \"schema_version\":1}";
             }
             else if (path.endsWith("/scan")) {
-                String file = path.contains("/mixed/") ? MIXED_PATH : EVENTS_PATH;
-                int size = path.contains("/mixed/") ? mixed.length : events.length;
-                int records = path.contains("/mixed/") ? 2 : 3;
+                String file = EVENTS_PATH;
+                int size = events.length;
+                int records = 3;
+                if (path.contains("/mixed/")) {
+                    file = MIXED_PATH;
+                    size = mixed.length;
+                    records = 2;
+                }
+                else if (path.contains("/nested/")) {
+                    file = NESTED_PATH;
+                    size = nested.length;
+                    records = 5;
+                }
+                else if (path.contains("/nested_twin/")) {
+                    file = NESTED_TWIN_PATH;
+                    size = nestedTwin.length;
+                    records = 5;
+                }
                 body =
                         """
                         [{"data_file":{"data_file_id":1, "path":"%s", "record_count":%d, "file_size_bytes":%d,
                          "file_format":"parquet", "begin_snapshot":1}}]
                         """.formatted(file, records, size);
+            }
+            else if (path.endsWith("/nested") || path.endsWith("/nested_twin")) {
+                String table = path.substring(path.lastIndexOf('/') + 1);
+                body =
+                        """
+                        {"name":"%s", "namespace":"test", "table_uuid":"synthetic-%s",
+                         "columns":[{"field_id":2, "ordinal":0, "name":"id", "type":"long", "nullable":true},
+                                    {"field_id":3, "ordinal":1, "name":"r", "type":"struct", "nullable":true,
+                                     "children":[{"field_id":4, "ordinal":0, "name":"v", "type":"variant", "nullable":true}]}],
+                         "record_count":0, "file_count":0, "file_size_bytes":0}
+                        """.formatted(table, table);
             }
             else {
                 String table = path.substring(path.lastIndexOf('/') + 1);
@@ -384,6 +441,23 @@ final class TestHoglakeVariantPushdown
                     .hasMessageContaining("VARIANT value is int32, not an object");
             assertThatThrownBy(() -> queryRunner.execute(session, "SELECT v['a']['b'] FROM events WHERE id = 0"))
                     .hasMessageContaining("VARIANT value is int64, not an object");
+        }
+    }
+
+    @Test
+    void subscriptsOfNestedShreddedVariantAreNotPushedDown()
+    {
+        // Subscripts of a VARIANT inside a row read the whole value
+        String query = "SELECT id, CAST(r.v['k'] AS varchar), CAST(r.v['K'] AS varchar), r.v['missing'] IS NULL FROM %s";
+        assertThat(explain(query.formatted("nested"))).doesNotContain("pruned to");
+        assertThat(rows(query.formatted("nested"))).containsExactlyInAnyOrder(
+                Arrays.asList(0L, "1", "upper", true),
+                Arrays.asList(1L, "one", null, true),
+                Arrays.asList(2L, null, null, true),
+                Arrays.asList(3L, null, null, true),
+                Arrays.asList(4L, null, null, true));
+        for (String twinQuery : List.of(query, "SELECT id, r FROM %s", "SELECT id, r.v FROM %s WHERE CAST(r.v['k'] AS varchar) = '1'")) {
+            assertEqualsIgnoreOrder(rows(twinQuery.formatted("nested")), rows(twinQuery.formatted("nested_twin")), twinQuery);
         }
     }
 

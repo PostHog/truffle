@@ -40,10 +40,8 @@ import org.apache.parquet.format.FieldRepetitionType;
 import org.apache.parquet.format.LogicalType;
 import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.format.VariantType;
-import org.apache.parquet.io.ColumnIOFactory;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
-import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Types;
@@ -650,25 +648,6 @@ class TestHoglakeShreddedVariant
                     .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
                     .hasMessage("Cannot read column v from data file %s: Shredded VARIANT object fields that differ only by case are not supported: plan in v.typed_value".formatted(FILE_NAME));
         }
-    }
-
-    @Test
-    void nestedShreddedVariantIsNotSupported()
-    {
-        MessageType schema = Types.buildMessage()
-                .optionalGroup()
-                .optionalGroup().id(2)
-                .required(PrimitiveTypeName.BINARY).named("metadata")
-                .optional(PrimitiveTypeName.BINARY).named("value")
-                .optional(PrimitiveTypeName.INT64).named("typed_value")
-                .named("v")
-                .id(1)
-                .named("r")
-                .named("test");
-        HoglakeColumnHandle column = new HoglakeColumnHandle("r", 1, RowType.from(List.of(field("v", VARIANT))), true, List.of(new HoglakeColumnHandle("v", 2, VARIANT, true)), "struct");
-        assertThatThrownBy(() -> HoglakeParquetFields.construct(column, new ColumnIOFactory().getColumnIO(schema).getChild("r")))
-                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Hoglake supports shredded VARIANT files only in top-level columns: v");
     }
 
     /**

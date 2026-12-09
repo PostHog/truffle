@@ -15,8 +15,12 @@ package io.trino.plugin.hoglake;
 
 import io.trino.parquet.Field;
 import io.trino.parquet.GroupField;
+import io.trino.parquet.ParquetCorruptionException;
+import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.VariantField;
+import io.trino.parquet.variant.ParquetOriginalFieldNames;
+import io.trino.parquet.variant.VariantShreddingSchema;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
@@ -26,14 +30,22 @@ import org.apache.parquet.io.GroupColumnIO;
 import org.apache.parquet.io.PrimitiveColumnIO;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getArrayElementColumn;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VariantType.VARIANT;
+import static java.util.Collections.unmodifiableMap;
+import static java.util.Locale.ENGLISH;
+import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REPEATED;
@@ -46,16 +58,51 @@ final class HoglakeParquetFields
 {
     private HoglakeParquetFields() {}
 
-    public static Optional<Field> construct(HoglakeColumnHandle column, ColumnIO physical)
+    /**
+     * The shredded VARIANT groups of a file that {@link #construct} finds inside rows,
+     * lists and maps, by the field id of their catalog node.
+     */
+    static final class NestedShredding
     {
-        return construct(column, physical, false);
+        private final Supplier<ParquetOriginalFieldNames> originalNames;
+        private final ParquetDataSourceId dataSourceId;
+        private final Map<Long, VariantShreddingSchema> schemas = new HashMap<>();
+
+        /**
+         * @param originalNames the field names of the file schema in their original case,
+         *         which {@link #construct} reads only for a file with a nested shredded group,
+         *         so a caller passes a memoized supplier
+         */
+        NestedShredding(Supplier<ParquetOriginalFieldNames> originalNames, ParquetDataSourceId dataSourceId)
+        {
+            this.originalNames = requireNonNull(originalNames, "originalNames is null");
+            this.dataSourceId = requireNonNull(dataSourceId, "dataSourceId is null");
+        }
+
+        /**
+         * The layouts that {@link #construct} found so far.
+         */
+        Map<Long, VariantShreddingSchema> schemas()
+        {
+            return unmodifiableMap(schemas);
+        }
+    }
+
+    /**
+     * The reader field of a column. Each shredded VARIANT inside a row, list or map is
+     * read as the row of its {@link VariantShreddingSchema#physicalType()}, and its
+     * layout is added to {@code shredding}; {@link HoglakeNestedVariants#assemble} then
+     * builds its values. A shredded top-level VARIANT is read with its own assembler
+     * instead, see {@link #isShreddedVariant}.
+     */
+    public static Optional<Field> construct(HoglakeColumnHandle column, ColumnIO physical, NestedShredding shredding)
+    {
+        return construct(column, physical, false, shredding);
     }
 
     /**
      * Whether the file stores a VARIANT column in shredded form, with a
-     * {@code typed_value} field. {@link HoglakePageSourceProvider} reads
-     * shredded top-level columns; {@link #construct} rejects shredded
-     * VARIANT fields inside rows, lists, and maps.
+     * {@code typed_value} field.
      */
     public static boolean isShreddedVariant(HoglakeColumnHandle column, org.apache.parquet.schema.Type physical)
     {
@@ -67,7 +114,7 @@ final class HoglakeParquetFields
      *         list is: that list has no element field, so each element is the list's repeated
      *         field itself
      */
-    private static Optional<Field> construct(HoglakeColumnHandle column, ColumnIO physical, boolean mayRepeat)
+    private static Optional<Field> construct(HoglakeColumnHandle column, ColumnIO physical, boolean mayRepeat, NestedShredding shredding)
     {
         if (physical == null) {
             return Optional.empty();
@@ -79,7 +126,9 @@ final class HoglakeParquetFields
         }
         if (column.type().equals(VARIANT)) {
             if (physical instanceof GroupColumnIO group && group.getChild("typed_value") != null) {
-                throw new TrinoException(NOT_SUPPORTED, "Hoglake supports shredded VARIANT files only in top-level columns: " + column.name());
+                VariantShreddingSchema schema = parseShredded(group, shredding);
+                checkState(shredding.schemas.putIfAbsent(column.fieldId(), schema) == null, "Duplicate field id of a shredded VARIANT: %s", column.fieldId());
+                return constructField(schema.physicalType(), physical);
             }
             // Another tool can store the column as a primitive, such as a JSON string
             if (!(physical instanceof GroupColumnIO group) || group.getChildrenCount() != 2) {
@@ -101,7 +150,7 @@ final class HoglakeParquetFields
         if (column.type() instanceof RowType) {
             GroupColumnIO group = asGroup(column, physical);
             for (HoglakeColumnHandle child : column.children()) {
-                children.add(construct(child, bind(group, child), false));
+                children.add(construct(child, bind(group, child), false, shredding));
             }
             if (children.stream().allMatch(Optional::isEmpty)) {
                 throw new TrinoException(NOT_SUPPORTED, "Cannot recover nested row nullability when every historical field is absent: " + column.name());
@@ -111,12 +160,12 @@ final class HoglakeParquetFields
             ColumnIO element = listElement(column, physical);
             // Only the list's own repeated field is one level below the list. A repeated field
             // inside that one, as in a 3-level list, is a nested list.
-            children.add(construct(column.children().getFirst(), element, element.getRepetitionLevel() == physical.getRepetitionLevel() + 1));
+            children.add(construct(column.children().getFirst(), element, element.getRepetitionLevel() == physical.getRepetitionLevel() + 1, shredding));
         }
         else if (column.type() instanceof MapType) {
             GroupColumnIO entries = mapEntries(column, physical);
-            children.add(construct(column.children().get(0), entries.getChild(0), false));
-            children.add(construct(column.children().get(1), entries.getChild(1), false));
+            children.add(construct(column.children().get(0), entries.getChild(0), false, shredding));
+            children.add(construct(column.children().get(1), entries.getChild(1), false, shredding));
         }
         else {
             if (!(physical instanceof PrimitiveColumnIO primitive)) {
@@ -131,11 +180,38 @@ final class HoglakeParquetFields
                     primitive.getId()));
         }
         return Optional.of(new GroupField(
-                column.type(),
+                HoglakeNestedVariants.physicalType(column, shredding.schemas),
                 physical.getRepetitionLevel(),
                 physical.getDefinitionLevel(),
                 physical.getType().getRepetition() != OPTIONAL,
                 List.copyOf(children)));
+    }
+
+    /**
+     * The layout of a shredded VARIANT group, whose object field names, which are
+     * case-sensitive variant keys, come from the file's original field names.
+     */
+    private static VariantShreddingSchema parseShredded(GroupColumnIO group, NestedShredding shredding)
+    {
+        // The column IO has the lowercase names of the file schema, so a step matches each
+        // original name that differs only by case
+        ParquetOriginalFieldNames names = shredding.originalNames.get();
+        for (String step : group.getFieldPath()) {
+            List<ParquetOriginalFieldNames> matches = names.children().stream()
+                    .filter(child -> child.name().toLowerCase(ENGLISH).equals(step))
+                    .toList();
+            if (matches.size() > 1) {
+                throw new TrinoException(NOT_SUPPORTED, "Names that differ only by case are not supported: " + String.join(", ", matches.stream().map(ParquetOriginalFieldNames::path).toList()));
+            }
+            names = getOnlyElement(matches);
+        }
+        try {
+            return VariantShreddingSchema.fromParquet(group.getType().asGroupType(), names, shredding.dataSourceId);
+        }
+        catch (ParquetCorruptionException e) {
+            // Like an unshredded VARIANT group with an unexpected shape
+            throw new TrinoException(NOT_SUPPORTED, e.getMessage(), e);
+        }
     }
 
     private static PrimitiveColumnIO variantLeaf(HoglakeColumnHandle column, GroupColumnIO variant, String name)

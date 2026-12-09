@@ -71,8 +71,8 @@ import static java.util.Objects.requireNonNull;
  * {@code timestamptz_ns}, {@code binary}, {@code string} and {@code uuid}. A
  * {@code variant} field is shredded without a type, into its own value column.
  * Values of other types stay in the value columns. Only top-level columns can be
- * shredded, because Hoglake reads shredded files only in top-level columns. A field
- * name has no NUL character or unpaired surrogate, which the catalog cannot store.
+ * shredded, although Hoglake reads shredded files at any depth. A field name has no
+ * NUL character or unpaired surrogate, which the catalog cannot store.
  *
  * <p>Objects and arrays nest at most {@value #MAX_DEPTH} deep. Two more limits keep the
  * footer of every data file within what readers accept. A declaration has at most

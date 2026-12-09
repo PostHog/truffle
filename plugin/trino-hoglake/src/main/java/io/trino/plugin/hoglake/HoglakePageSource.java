@@ -37,6 +37,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
@@ -114,7 +115,8 @@ public class HoglakePageSource
      * Either "channel i of the reader page" or "all nulls of this type".
      */
     sealed interface ColumnAdaptation
-            permits NullColumn,
+            permits NestedShreddedVariantColumn,
+                    NullColumn,
                     RowIdColumn,
                     ShreddedVariantColumn,
                     SourceColumn,
@@ -129,6 +131,28 @@ public class HoglakePageSource
 
     record RowIdColumn(long fileId)
             implements ColumnAdaptation {}
+
+    /**
+     * A column with shredded VARIANTs inside rows, lists or maps. The reader
+     * returns it with the type of {@link HoglakeNestedVariants#physicalType},
+     * and the assemblers, by the field id of their VARIANT, build the whole
+     * values.
+     */
+    record NestedShreddedVariantColumn(int sourceChannel, HoglakeColumnHandle column, Map<Long, ShreddedVariantAssembler> assemblers)
+            implements ColumnAdaptation
+    {
+        public NestedShreddedVariantColumn
+        {
+            requireNonNull(column, "column is null");
+            assemblers = ImmutableMap.copyOf(assemblers);
+        }
+
+        public Block read(Block physical)
+                throws ParquetCorruptionException
+        {
+            return HoglakeUnsigned.convert(column, HoglakeNestedVariants.assemble(column, physical, assemblers), false);
+        }
+    }
 
     /**
      * A shredded VARIANT column. The reader returns it as the row of its
@@ -392,7 +416,7 @@ public class HoglakePageSource
                 try {
                     adapted = adapt(page);
                 }
-                catch (RuntimeException e) {
+                catch (ParquetCorruptionException | RuntimeException e) {
                     close();
                     throw handleException(parquetReader.getDataSource().getId(), e);
                 }
@@ -474,6 +498,7 @@ public class HoglakePageSource
      * the pending page.
      */
     private Block pendingBlock(int channel)
+            throws ParquetCorruptionException
     {
         if (pendingBlocks[channel] == null) {
             pendingBlocks[channel] = switch (columns.get(channel)) {
@@ -481,6 +506,7 @@ public class HoglakePageSource
                 case UnsignedColumn(int sourceChannel, HoglakeColumnHandle column) -> HoglakeUnsigned.convert(column, pendingPage.getBlock(sourceChannel), false);
                 case NullColumn _ -> RunLengthEncodedBlock.create(nullBlocks.get(channel), pendingPage.getPositionCount());
                 case RowIdColumn(long fileId) -> rowIds(fileId, pendingPage);
+                case NestedShreddedVariantColumn column -> column.read(pendingPage.getBlock(column.sourceChannel()));
                 case VariantNullAsSqlNullColumn(int sourceChannel) -> variantNullsToSqlNulls(pendingPage.getBlock(sourceChannel));
                 case ShreddedVariantColumn _ -> throw new IllegalStateException("A shredded VARIANT channel is assembled");
             };
@@ -521,6 +547,7 @@ public class HoglakePageSource
     }
 
     private Page adapt(SourcePage page)
+            throws ParquetCorruptionException
     {
         if (deletionVector == null) {
             return passThrough(page);
@@ -537,6 +564,7 @@ public class HoglakePageSource
                 case UnsignedColumn(int sourceChannel, HoglakeColumnHandle column) -> HoglakeUnsigned.convert(column, page.getBlock(sourceChannel).getPositions(retained, 0, survivors), false);
                 case NullColumn _ -> RunLengthEncodedBlock.create(nullBlocks.get(channel), survivors);
                 case RowIdColumn(long fileId) -> rowIds(fileId, page).getPositions(retained, 0, survivors);
+                case NestedShreddedVariantColumn column -> column.read(page.getBlock(column.sourceChannel()).getPositions(retained, 0, survivors));
                 case ShreddedVariantColumn _ -> throw new IllegalStateException("A page with a shredded VARIANT is not adapted");
                 case VariantNullAsSqlNullColumn(int sourceChannel) -> variantNullsToSqlNulls(page.getBlock(sourceChannel).getPositions(retained, 0, survivors));
             };
@@ -545,6 +573,7 @@ public class HoglakePageSource
     }
 
     private Page passThrough(SourcePage page)
+            throws ParquetCorruptionException
     {
         Block[] blocks = new Block[columns.size()];
         for (int channel = 0; channel < columns.size(); channel++) {
@@ -553,6 +582,7 @@ public class HoglakePageSource
                 case UnsignedColumn(int sourceChannel, HoglakeColumnHandle column) -> HoglakeUnsigned.convert(column, page.getBlock(sourceChannel), false);
                 case NullColumn _ -> RunLengthEncodedBlock.create(nullBlocks.get(channel), page.getPositionCount());
                 case RowIdColumn(long fileId) -> rowIds(fileId, page);
+                case NestedShreddedVariantColumn column -> column.read(page.getBlock(column.sourceChannel()));
                 case ShreddedVariantColumn _ -> throw new IllegalStateException("A page with a shredded VARIANT is not adapted");
                 case VariantNullAsSqlNullColumn(int sourceChannel) -> variantNullsToSqlNulls(page.getBlock(sourceChannel));
             };
