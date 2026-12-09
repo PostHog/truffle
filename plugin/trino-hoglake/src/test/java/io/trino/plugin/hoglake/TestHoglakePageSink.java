@@ -615,6 +615,10 @@ final class TestHoglakePageSink
             });
             assertInvalid(MAP_COLUMN, maps.build(), "m.value: " + invalid.getValue());
             assertInvalid(DECLARED_COLUMN, variants(valid, value), "d: " + invalid.getValue());
+            BlockBuilder ids = BIGINT.createBlockBuilder(null, 2);
+            BIGINT.writeLong(ids, 1);
+            BIGINT.writeLong(ids, 2);
+            assertInvalid(List.of(new HoglakeColumnHandle("id", 20, BIGINT, true), DECLARED_COLUMN), new Page(ids.build(), variants(valid, value)), "d: " + invalid.getValue());
             ArrayBlockBuilder nestedLists = ((ArrayType) NESTED_LIST_COLUMN.type()).createBlockBuilder(null, 1);
             nestedLists.buildEntry(outer -> ((ArrayBlockBuilder) outer).buildEntry(inner -> {
                 VARIANT.writeObject(inner, valid);
@@ -633,13 +637,21 @@ final class TestHoglakePageSink
     private static void assertInvalid(HoglakeColumnHandle column, Block block, String message)
             throws Exception
     {
+        assertInvalid(List.of(column), new Page(block), message);
+    }
+
+    private static void assertInvalid(List<HoglakeColumnHandle> columns, Page page, String message)
+            throws Exception
+    {
         TrinoFileSystem storage = new MemoryFileSystemFactory().create(ConnectorTestFixtures.session());
-        HoglakeWriteHandle handle = new HoglakeWriteHandle("test", "table", UUID.randomUUID().toString(), 3, "memory:///warehouse/", List.of(column), List.of(column), Optional.empty());
+        HoglakeWriteHandle handle = new HoglakeWriteHandle("test", "table", UUID.randomUUID().toString(), 3, "memory:///warehouse/", columns, columns, Optional.empty());
         HoglakePageSink sink = new HoglakePageSink(storage, handle, "test");
-        assertThatThrownBy(() -> sink.appendPage(new Page(block)))
+        assertThatThrownBy(() -> sink.appendPage(page))
                 .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(CONSTRAINT_VIOLATION.toErrorCode()))
                 .hasMessageStartingWith("Invalid VARIANT value: " + message);
+        // The columns written before the failing one hold buffered values, which abort discards
         sink.abort();
+        assertThat(storage.listFiles(Location.of("memory:///warehouse/")).hasNext()).isFalse();
     }
 
     private static List<List<Object>> writeAndRead(List<HoglakeColumnHandle> columns, List<Page> pages)
