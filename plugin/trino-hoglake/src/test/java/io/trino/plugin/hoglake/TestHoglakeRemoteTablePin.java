@@ -205,13 +205,12 @@ final class TestHoglakeRemoteTablePin
         // No request for this catalog's head: a remote table never needs it
         assertThat(requests).containsExactly(get(REMOTE_PATH), get(EVENTS_PATH));
 
-        // The table's definition and both scans are read at the pin
+        // getTableMetadata reuses the definition fetched when the handle was pinned; both scans read at the pin
         requests.clear();
         metadata.getTableMetadata(session(), events);
         HoglakeSplitManager.prunedScan(client, events);
         HoglakeSplitManager.scan(client, events);
         assertThat(requests).containsExactly(
-                get(EVENTS_PATH + "?snapshot=9001"),
                 get(EVENTS_PATH + "/scan?snapshot=9001&include=split_offsets"),
                 get(EVENTS_PATH + "/scan?snapshot=9001"));
 
@@ -272,7 +271,7 @@ final class TestHoglakeRemoteTablePin
         }
         assertNoCatalogSnapshotSentToTheRemoteSchema();
         assertThat(requests.stream().filter(request -> request.path().startsWith(LOCAL_PATH)).map(Request::snapshot))
-                .hasSize(6)
+                .hasSize(4)
                 .containsOnly(Optional.of("5"));
         assertThat(requests).filteredOn(request -> request.path().equals(CATALOG_PATH)).hasSize(1);
     }
@@ -299,12 +298,8 @@ final class TestHoglakeRemoteTablePin
         assertThat(requests).containsExactly(
                 // The one new request: is the schema remote?
                 get(LOCAL_NAMESPACE_PATH),
-                // The rest are what a local SELECT sent before: the handle, the engine's
-                // reads of the table's metadata, and the planning scan
+                // The handle, catalog snapshot, and planning scan (getTableMetadata reuses getTableHandle's fetch)
                 get(CATALOG_PATH),
-                get(LOCAL_PATH + "?snapshot=5"),
-                get(LOCAL_PATH + "?snapshot=5"),
-                get(LOCAL_PATH + "?snapshot=5"),
                 get(LOCAL_PATH + "?snapshot=5"),
                 get(LOCAL_PATH + "/scan?snapshot=5&include=split_offsets"));
     }

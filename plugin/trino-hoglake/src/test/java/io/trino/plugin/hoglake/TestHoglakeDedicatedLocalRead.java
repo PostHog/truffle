@@ -1047,7 +1047,7 @@ final class TestHoglakeDedicatedLocalRead
         }
         assertThat(oldHostRequests).filteredOn(r -> r.rawPath().endsWith("/scan"))
                 .extracting(RecordedRequest::rawPathAndQuery)
-                .containsExactly(splitOffsetsScan, bareScan, fullScan, bareScan);
+                .containsExactly(splitOffsetsScan, bareScan, bareScan + "&include=column_stats&stats_fields=1", bareScan);
 
         // Case 2: Server returns 422 column_stats_cap_exceeded (or legacy validation detail);
         // client retries with include=split_offsets only while keeping the pin and grant checks.
@@ -2459,6 +2459,101 @@ final class TestHoglakeDedicatedLocalRead
                         assertThat(request.isLocalOnly()).isTrue();
                         assertThat(request.wirePathAndQuery()).startsWith("/v1/local-only/catalogs/catalog-a/namespaces/");
                     });
+        }
+    }
+
+    @Test
+    void testDedicatedReadPathMemoizesSchemaExistsAndSharesScanIncludeSupport()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("memoize-jwks.json");
+        writeJwks(jwksFile, key, KID);
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
+        String teamPrefix = "/v1/catalogs/catalog-a/namespaces/team_4";
+        List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
+
+        try (DedicatedTestServer server = DedicatedTestServer.start(requests, request -> {
+            if (request.rawPathAndQuery().equals(teamPrefix)) {
+                return new Response(200, "{\"name\":\"team_4\",\"remote\":true}");
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events") || request.rawPathAndQuery().equals(teamPrefix + "/tables/orders")) {
+                String tableName = request.rawPathAndQuery().endsWith("events") ? "events" : "orders";
+                return new Response(200,
+                        """
+                        {
+                          "name": "%s",
+                          "namespace": "team_4",
+                          "table_uuid": "%s",
+                          "read_snapshot_id": 5,
+                          "remote": true,
+                          "columns": [
+                            {"field_id": 1, "ordinal": 0, "name": "id", "type": "long", "nullable": false}
+                          ],
+                          "record_count": 0,
+                          "file_count": 0,
+                          "file_size_bytes": 0
+                        }
+                        """.formatted(tableName, ALICE_TABLE_UUID));
+            }
+            if (request.rawPathAndQuery().startsWith(teamPrefix + "/tables/") && request.rawPath().endsWith("/scan")) {
+                if (request.rawPathAndQuery().contains("include=")) {
+                    return new Response(422, "{\"error\":\"validation\",\"detail\":\"include: unknown value(s) 'split_offsets'; supported: \"}");
+                }
+                return new Response(200, "[]");
+            }
+            return new Response(404, "{}");
+        });
+                HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(
+                        server.baseUri(),
+                        Duration.ofSeconds(10),
+                        verifier(jwksFile),
+                        new CredentialCheckingFileSystemFactory(Map.of()),
+                        REMOTE_TARGETS)) {
+            ConnectorSession connectorSession = TestingConnectorSession.builder()
+                    .setPropertyMetadata(new HoglakeSessionProperties(new HoglakeConfig()).getSessionProperties())
+                    .setIdentity(querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4").getIdentity().toConnectorIdentity())
+                    .build();
+
+            // Transaction 1: K-table lookups memoize GET /namespaces/team_4, and 422 on split_offsets is remembered across transactions.
+            ConnectorTransactionHandle tx1 = new HoglakeTransactionHandle(UUID.randomUUID());
+            try {
+                ConnectorMetadata metadata1 = readPath.metadata(connectorSession, tx1);
+                assertThat(metadata1.schemaExists(connectorSession, "team_4")).isTrue();
+                assertThat(metadata1.schemaExists(connectorSession, "team_4")).isTrue();
+                ConnectorTableHandle events1 = metadata1.getTableHandle(connectorSession, new SchemaTableName("team_4", "events"), Optional.empty(), Optional.empty());
+                ConnectorTableHandle orders1 = metadata1.getTableHandle(connectorSession, new SchemaTableName("team_4", "orders"), Optional.empty(), Optional.empty());
+                assertThat(events1).isNotNull();
+                assertThat(orders1).isNotNull();
+                readPath.splitManager().getSplits(tx1, connectorSession, events1, Set.of(), Constraint.alwaysTrue())
+                        .getNextBatch(100, DynamicFilterSnapshot.EMPTY).get();
+            }
+            finally {
+                readPath.end(tx1);
+            }
+
+            assertThat(requests.stream().filter(request -> request.rawPathAndQuery().equals(teamPrefix))).hasSize(1);
+            assertThat(requests.stream().filter(request -> request.rawPath().endsWith("/scan")).map(RecordedRequest::rawPathAndQuery))
+                    .containsExactly(
+                            teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets",
+                            teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID);
+
+            // Transaction 2: a new transaction gets a new Reader (so schemaExists runs once) but shares ScanIncludeSupport (no duplicate 422 probe).
+            requests.clear();
+            ConnectorTransactionHandle tx2 = new HoglakeTransactionHandle(UUID.randomUUID());
+            try {
+                ConnectorMetadata metadata2 = readPath.metadata(connectorSession, tx2);
+                ConnectorTableHandle events2 = metadata2.getTableHandle(connectorSession, new SchemaTableName("team_4", "events"), Optional.empty(), Optional.empty());
+                readPath.splitManager().getSplits(tx2, connectorSession, events2, Set.of(), Constraint.alwaysTrue())
+                        .getNextBatch(100, DynamicFilterSnapshot.EMPTY).get();
+            }
+            finally {
+                readPath.end(tx2);
+            }
+
+            assertThat(requests.stream().filter(request -> request.rawPathAndQuery().equals(teamPrefix))).hasSize(1);
+            assertThat(requests.stream().filter(request -> request.rawPath().endsWith("/scan")).map(RecordedRequest::rawPathAndQuery))
+                    .containsExactly(teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID);
         }
     }
 

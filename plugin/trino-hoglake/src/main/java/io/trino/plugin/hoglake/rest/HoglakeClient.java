@@ -30,10 +30,12 @@ import io.trino.spi.connector.TableNotFoundException;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
@@ -55,6 +57,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_CATALOG_NOT_FOUND;
@@ -140,16 +143,17 @@ public class HoglakeClient
      */
     public static final String LOCAL_ONLY_MARKER = "X-Hoglake-Local-Only";
     private static final String LOCAL_ONLY_MARKER_VALUE = "true";
+    private static final int MAX_ERROR_BODY_BYTES = 64 * 1024;
+    private static final ObjectMapper DEFAULT_MAPPER = new ObjectMapper()
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
 
     private final HttpClient httpClient;
     private final HoglakeTokenSource tokenSource;
-    private final ObjectMapper mapper;
     private final String baseUri;
     private final String catalog;
     private final Duration requestTimeout;
     private final Ticker ticker;
-    private final ScanIncludeSupport columnStatsSupport;
-    private final ScanIncludeSupport splitOffsetsSupport;
+    private final ScanIncludeCapabilities scanIncludeCapabilities;
     private final RouteGuard routeGuard;
     private final boolean localOnly;
     private final boolean ownsHttpClient;
@@ -196,13 +200,12 @@ public class HoglakeClient
 
     private HoglakeClient(String baseUri, String catalog, Duration requestTimeout, Ticker ticker, HoglakeTokenSource tokenSource, Optional<HoglakeCallerTokenExchange> callerTokenExchange)
     {
-        this.columnStatsSupport = new ScanIncludeSupport(COLUMN_STATS);
-        this.splitOffsetsSupport = new ScanIncludeSupport(SPLIT_OFFSETS);
         // Fail at construction (catalog registration), not per query.
         this.baseUri = validateBaseUri(requireNonNull(baseUri, "baseUri is null")).toString();
         this.catalog = requireNonNull(catalog, "catalog is null");
         this.requestTimeout = requireNonNull(requestTimeout, "requestTimeout is null");
         this.ticker = requireNonNull(ticker, "ticker is null");
+        this.scanIncludeCapabilities = new ScanIncludeCapabilities(this.catalog, this.ticker);
         this.tokenSource = requireNonNull(tokenSource, "tokenSource is null");
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
@@ -212,8 +215,6 @@ public class HoglakeClient
         this.localOnly = false;
         this.queryId = Optional.empty();
         this.callerTokenExchange = requireNonNull(callerTokenExchange, "callerTokenExchange is null");
-        this.mapper = new ObjectMapper()
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     }
 
     /**
@@ -226,6 +227,18 @@ public class HoglakeClient
         this(baseUri, catalog, requestTimeout, tokenSource, httpClient, routeGuard, false);
     }
 
+    public HoglakeClient(
+            String baseUri,
+            String catalog,
+            Duration requestTimeout,
+            HoglakeTokenSource tokenSource,
+            HttpClient httpClient,
+            RouteGuard routeGuard,
+            ScanIncludeCapabilities scanIncludeCapabilities)
+    {
+        this(baseUri, catalog, requestTimeout, tokenSource, httpClient, routeGuard, false, scanIncludeCapabilities);
+    }
+
     /**
      * A per-caller client as above. With {@code localOnly}, every catalog request goes to
      * Hoglake's local-only routes ({@value #LOCAL_ONLY_PREFIX}), never to an ordinary route,
@@ -233,12 +246,24 @@ public class HoglakeClient
      */
     public HoglakeClient(String baseUri, String catalog, Duration requestTimeout, HoglakeTokenSource tokenSource, HttpClient httpClient, RouteGuard routeGuard, boolean localOnly)
     {
-        this.columnStatsSupport = new ScanIncludeSupport(COLUMN_STATS);
-        this.splitOffsetsSupport = new ScanIncludeSupport(SPLIT_OFFSETS);
+        this(baseUri, catalog, requestTimeout, tokenSource, httpClient, routeGuard, localOnly, new ScanIncludeCapabilities(catalog));
+    }
+
+    public HoglakeClient(
+            String baseUri,
+            String catalog,
+            Duration requestTimeout,
+            HoglakeTokenSource tokenSource,
+            HttpClient httpClient,
+            RouteGuard routeGuard,
+            boolean localOnly,
+            ScanIncludeCapabilities scanIncludeCapabilities)
+    {
         this.baseUri = validateBaseUri(requireNonNull(baseUri, "baseUri is null")).toString();
         this.catalog = requireNonNull(catalog, "catalog is null");
         this.requestTimeout = requireNonNull(requestTimeout, "requestTimeout is null");
         this.ticker = Ticker.systemTicker();
+        this.scanIncludeCapabilities = requireNonNull(scanIncludeCapabilities, "scanIncludeCapabilities is null");
         this.tokenSource = requireNonNull(tokenSource, "tokenSource is null");
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
         this.ownsHttpClient = false;
@@ -246,14 +271,11 @@ public class HoglakeClient
         this.localOnly = localOnly;
         this.queryId = Optional.empty();
         this.callerTokenExchange = Optional.empty();
-        this.mapper = new ObjectMapper()
-                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
     }
 
     private HoglakeClient(HoglakeClient client, Optional<String> queryId, HoglakeTokenSource tokenSource)
     {
-        this.columnStatsSupport = client.columnStatsSupport;
-        this.splitOffsetsSupport = client.splitOffsetsSupport;
+        this.scanIncludeCapabilities = client.scanIncludeCapabilities;
         this.baseUri = client.baseUri;
         this.catalog = client.catalog;
         this.requestTimeout = client.requestTimeout;
@@ -264,7 +286,6 @@ public class HoglakeClient
         this.routeGuard = client.routeGuard;
         this.localOnly = client.localOnly;
         this.queryId = requireNonNull(queryId, "queryId is null");
-        this.mapper = client.mapper;
         this.callerTokenExchange = client.callerTokenExchange;
     }
 
@@ -616,51 +637,61 @@ public class HoglakeClient
 
     private List<HoglakeDtos.ScanFile> planningScan(String namespace, String table, long snapshot, Optional<String> tableUuid, Set<Long> statsFields)
     {
+        ScanIncludeSupport columnStatsSupport = scanIncludeCapabilities.columnStatsSupport();
+        ScanIncludeSupport splitOffsetsSupport = scanIncludeCapabilities.splitOffsetsSupport();
         boolean columnStats = !statsFields.isEmpty() && columnStatsSupport.shouldRequest();
         boolean splitOffsets = splitOffsetsSupport.shouldRequest();
         while (true) {
             URI uri = URI.create(baseUri + tablePath(namespace, table, planningQuery(snapshot, tableUuid, columnStats ? statsFields : Set.of(), splitOffsets)));
-            HttpResponse<String> response = fetch(uri, requestTimeout, true);
+            FetchedResponse response = fetch(uri, requestTimeout, true);
             boolean retry = false;
-            if (tableUuid.isPresent() && (columnStats || splitOffsets) && isInvalidScopedScanQuery(response)) {
-                if (columnStats) {
-                    columnStatsSupport.markRejected();
-                    columnStats = false;
+            try {
+                if (tableUuid.isPresent() && (columnStats || splitOffsets) && isInvalidScopedScanQuery(response)) {
+                    if (columnStats) {
+                        columnStatsSupport.markRejected();
+                        columnStats = false;
+                    }
+                    if (splitOffsets) {
+                        splitOffsetsSupport.markRejected();
+                        splitOffsets = false;
+                    }
+                    retry = true;
                 }
-                if (splitOffsets) {
-                    splitOffsetsSupport.markRejected();
-                    splitOffsets = false;
-                }
-                retry = true;
-            }
-            else if (columnStats && isColumnStatsCapExceeded(response)) {
-                // Per-scan budget cap: retry this scan without optional column_stats while keeping split_offsets.
-                columnStats = false;
-                retry = true;
-            }
-            else {
-                Set<String> unknown = unknownIncludes(response);
-                if (columnStats && unknown.contains(COLUMN_STATS)) {
-                    columnStatsSupport.markRejected();
+                else if (columnStats && isColumnStatsCapExceeded(response)) {
+                    // Per-scan budget cap: retry this scan without optional column_stats while keeping split_offsets.
                     columnStats = false;
                     retry = true;
                 }
-                if (splitOffsets && unknown.contains(SPLIT_OFFSETS)) {
-                    splitOffsetsSupport.markRejected();
-                    splitOffsets = false;
-                    retry = true;
+                else {
+                    Set<String> unknown = unknownIncludes(response);
+                    if (columnStats && unknown.contains(COLUMN_STATS)) {
+                        columnStatsSupport.markRejected();
+                        columnStats = false;
+                        retry = true;
+                    }
+                    if (splitOffsets && unknown.contains(SPLIT_OFFSETS)) {
+                        splitOffsetsSupport.markRejected();
+                        splitOffsets = false;
+                        retry = true;
+                    }
                 }
             }
-            if (!retry) {
-                Optional<List<HoglakeDtos.ScanFile>> files = interpret(uri, response, new TypeReference<List<HoglakeDtos.ScanFile>>() {});
-                if (columnStats) {
-                    columnStatsSupport.markAccepted();
-                }
-                if (splitOffsets) {
-                    splitOffsetsSupport.markAccepted();
-                }
-                return files.orElseThrow(() -> new TableNotFoundException(new SchemaTableName(namespace, table)));
+            catch (RuntimeException failure) {
+                closeQuietly(response);
+                throw failure;
             }
+            if (retry) {
+                closeQuietly(response);
+                continue;
+            }
+            Optional<List<HoglakeDtos.ScanFile>> files = interpret(uri, response, new TypeReference<List<HoglakeDtos.ScanFile>>() {});
+            if (columnStats) {
+                columnStatsSupport.markAccepted();
+            }
+            if (splitOffsets) {
+                splitOffsetsSupport.markAccepted();
+            }
+            return files.orElseThrow(() -> new TableNotFoundException(new SchemaTableName(namespace, table)));
         }
     }
 
@@ -689,10 +720,13 @@ public class HoglakeClient
         return query;
     }
 
-    private JsonNode parseErrorBody(HttpResponse<String> response)
+    private JsonNode parseErrorBody(FetchedResponse response)
     {
+        if (response.errorBody() == null) {
+            return null;
+        }
         try {
-            return mapper.readTree(response.body());
+            return DEFAULT_MAPPER.readTree(response.errorBody());
         }
         catch (IOException ignored) {
             return null;
@@ -703,7 +737,7 @@ public class HoglakeClient
      * Older served-scan hosts reject {@code include} on scoped pinned scans with
      * HTTP 400 {@code "invalid scoped scan query"}.
      */
-    private boolean isInvalidScopedScanQuery(HttpResponse<String> response)
+    private boolean isInvalidScopedScanQuery(FetchedResponse response)
     {
         if (response.statusCode() != 400) {
             return false;
@@ -721,7 +755,7 @@ public class HoglakeClient
      * Optional per-file column stats can exceed the server's response budget on
      * large tables (HTTP 422 {@code column_stats_cap_exceeded}).
      */
-    private boolean isColumnStatsCapExceeded(HttpResponse<String> response)
+    private boolean isColumnStatsCapExceeded(FetchedResponse response)
     {
         if (response.statusCode() != 422) {
             return false;
@@ -742,7 +776,7 @@ public class HoglakeClient
      * a 422 {@code {"error": "validation", "detail": "include: unknown
      * value(s) 'a', 'b'; supported: ..."}}, and none for any other response.
      */
-    private Set<String> unknownIncludes(HttpResponse<String> response)
+    private Set<String> unknownIncludes(FetchedResponse response)
     {
         if (response.statusCode() != 422) {
             return ImmutableSet.of();
@@ -1113,7 +1147,7 @@ public class HoglakeClient
                     .header(REQUEST_ID_HEADER, requestId);
             if (body != null) {
                 builder.header("Content-Type", "application/json")
-                        .method(method, HttpRequest.BodyPublishers.ofByteArray(mapper.writeValueAsBytes(body)));
+                        .method(method, HttpRequest.BodyPublishers.ofByteArray(DEFAULT_MAPPER.writeValueAsBytes(body)));
             }
             else {
                 builder.method(method, HttpRequest.BodyPublishers.noBody());
@@ -1122,7 +1156,9 @@ public class HoglakeClient
             // Send once at the transport layer unless the write is repeatable.
             // Recovery of any other belongs to the caller and requires a durable
             // operation ID.
-            HttpResponse<String> response = repeatable ? sendRetryingBusy(request) : send(request);
+            HttpResponse<String> response = repeatable
+                    ? sendRetryingBusy(request, HttpResponse.BodyHandlers.ofString())
+                    : send(request, HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
             if (status == 409) {
                 if (method.equals("POST") && path.equals(catalogPath("/namespaces")) && isAlreadyExists(response.body())) {
@@ -1143,13 +1179,13 @@ public class HoglakeClient
                 throw new TrinoException(StandardErrorCode.INVALID_ARGUMENTS, "Hoglake rejected write: " + response.body());
             }
             if (status == 429 || status >= 500) {
-                throw new RetryAfterException("Hoglake write failed with HTTP " + status + "; commit outcome may be unknown", response);
+                throw new RetryAfterException("Hoglake write failed with HTTP " + status + "; commit outcome may be unknown", response.headers());
             }
             if (status != 200 && status != 201) {
                 throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Unexpected Hoglake write status: " + status);
             }
             try {
-                T result = mapper.readValue(response.body(), type);
+                T result = DEFAULT_MAPPER.readValue(response.body(), type);
                 if (result == null) {
                     throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Null Hoglake write response; write may have succeeded");
                 }
@@ -1179,15 +1215,15 @@ public class HoglakeClient
     /**
      * A failed answer as user-visible text: the request, the status and the body.
      */
-    private String describe(URI uri, HttpResponse<String> response)
+    private String describe(URI uri, FetchedResponse response)
     {
-        return describe(uri) + " -> HTTP " + response.statusCode() + ": " + response.body();
+        return describe(uri) + " -> HTTP " + response.statusCode() + ": " + response.errorBody();
     }
 
     private boolean isAlreadyExists(String body)
     {
         try {
-            JsonNode error = mapper.readTree(body);
+            JsonNode error = DEFAULT_MAPPER.readTree(body);
             return error != null && "already_exists".equals(error.path("error").asText());
         }
         catch (IOException ignored) {
@@ -1232,16 +1268,29 @@ public class HoglakeClient
      * GET; coded TrinoException on transport failure, the response as
      * received otherwise.
      */
-    private HttpResponse<String> fetch(URI uri, Duration timeout, boolean retryBusy)
+    private FetchedResponse fetch(URI uri, Duration timeout, boolean retryBusy)
     {
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(timeout)
                 .header("Accept", "application/json")
+                .header("Accept-Encoding", "gzip")
                 .header(REQUEST_ID_HEADER, requestId(queryId))
                 .GET()
                 .build();
         try {
-            return retryBusy ? sendRetryingBusy(request) : send(request);
+            HttpResponse<InputStream> response = retryBusy
+                    ? sendRetryingBusy(request, HttpResponse.BodyHandlers.ofInputStream())
+                    : send(request, HttpResponse.BodyHandlers.ofInputStream());
+            int status = response.statusCode();
+            if (status == 200) {
+                return new FetchedResponse(status, response.headers(), response.body(), null);
+            }
+            if (status == 404) {
+                closeQuietly(response.body());
+                return new FetchedResponse(status, response.headers(), null, null);
+            }
+            String errorBody = readErrorBody(uri, response);
+            return new FetchedResponse(status, response.headers(), null, errorBody);
         }
         catch (IOException e) {
             // Connection refused, DNS, timeouts: the control plane (or the
@@ -1257,46 +1306,86 @@ public class HoglakeClient
         }
     }
 
+    private String readErrorBody(URI uri, HttpResponse<InputStream> response)
+    {
+        try (InputStream raw = response.body();
+                InputStream decoded = decodeBody(uri, response.headers(), raw)) {
+            return new String(decoded.readNBytes(MAX_ERROR_BODY_BYTES), UTF_8);
+        }
+        catch (IOException | RuntimeException _) {
+            return "";
+        }
+    }
+
     /**
      * A GET response parsed; empty on 404, coded TrinoException on every
      * other failure.
      */
-    private <T> Optional<T> interpret(URI uri, HttpResponse<String> response, TypeReference<T> type)
+    private <T> Optional<T> interpret(URI uri, FetchedResponse response, TypeReference<T> type)
     {
-        int status = response.statusCode();
-        if (status == 404) {
-            return Optional.empty();
-        }
-        if (status == 410) {
-            // The catalog's typed expiry signal: the requested snapshot fell
-            // below the expiry floor. With pinned-snapshot planning this
-            // means "your read snapshot expired during the query".
-            throw new TrinoException(HOGLAKE_SNAPSHOT_EXPIRED,
-                    "hoglake snapshot expired during query (history below the expiry floor): "
-                            + describe(uri, response));
-        }
-        if (status == 429 || status >= 500) {
-            throw new RetryAfterException(
-                    "hoglake catalog service error: " + describe(uri, response), response);
-        }
-        if (status != 200) {
-            throw new TrinoException(
-                    HOGLAKE_INVALID_RESPONSE,
-                    "hoglake request failed: " + describe(uri, response));
-        }
-        try {
-            T result = mapper.readValue(response.body(), type);
-            if (result == null) {
-                throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Null Hoglake response from " + describe(uri));
+        try (FetchedResponse _ = response) {
+            int status = response.statusCode();
+            if (status == 404) {
+                return Optional.empty();
             }
-            return Optional.of(result);
+            if (status == 410) {
+                // The catalog's typed expiry signal: the requested snapshot fell
+                // below the expiry floor. With pinned-snapshot planning this
+                // means "your read snapshot expired during the query".
+                throw new TrinoException(HOGLAKE_SNAPSHOT_EXPIRED,
+                        "hoglake snapshot expired during query (history below the expiry floor): "
+                                + describe(uri, response));
+            }
+            if (status == 429 || status >= 500) {
+                throw new RetryAfterException(
+                        "hoglake catalog service error: " + describe(uri, response), response.headers());
+            }
+            if (status != 200) {
+                throw new TrinoException(
+                        HOGLAKE_INVALID_RESPONSE,
+                        "hoglake request failed: " + describe(uri, response));
+            }
+            try (InputStream decoded = decodeBody(uri, response.headers(), response.stream())) {
+                T result = DEFAULT_MAPPER.readValue(decoded, type);
+                if (result == null) {
+                    throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Null Hoglake response from " + describe(uri));
+                }
+                return Optional.of(result);
+            }
+            catch (HttpTimeoutException e) {
+                throw new TrinoException(
+                        HOGLAKE_CATALOG_UNAVAILABLE,
+                        "hoglake request timed out: " + describe(uri),
+                        e);
+            }
+            catch (IOException e) {
+                throw new TrinoException(
+                        HOGLAKE_INVALID_RESPONSE,
+                        "Malformed hoglake response from " + describe(uri),
+                        e);
+            }
         }
-        catch (IOException e) {
-            throw new TrinoException(
-                    HOGLAKE_INVALID_RESPONSE,
-                    "Malformed hoglake response from " + describe(uri),
-                    e);
+    }
+
+    private InputStream decodeBody(URI uri, HttpHeaders headers, InputStream raw)
+            throws IOException
+    {
+        List<String> encodings = headers.allValues("Content-Encoding");
+        if (encodings.isEmpty()) {
+            return raw;
         }
+        if (encodings.size() == 1) {
+            String encoding = encodings.getFirst().trim();
+            if (encoding.equalsIgnoreCase("identity")) {
+                return raw;
+            }
+            if (encoding.equalsIgnoreCase("gzip")) {
+                return new GZIPInputStream(raw);
+            }
+        }
+        throw new TrinoException(
+                HOGLAKE_INVALID_RESPONSE,
+                "Unsupported Content-Encoding from " + describe(uri) + ": " + encodings);
     }
 
     /**
@@ -1314,19 +1403,20 @@ public class HoglakeClient
      * only what is left. Write recovery passes its remaining budget in here,
      * and a retry must not reach the server after that budget has run out.
      */
-    private HttpResponse<String> send(HttpRequest request)
+    private <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler)
             throws IOException, InterruptedException
     {
         routeGuard.check(request.method(), request.uri());
         long deadline = System.nanoTime() + request.timeout().orElseThrow().toNanos();
         Optional<String> token = tokenSource.token(remaining(deadline));
-        HttpResponse<String> response = confirmLocalOnly(sendOnce(authorized(request, token, remaining(deadline))));
+        HttpResponse<T> response = confirmLocalOnly(sendOnce(authorized(request, token, remaining(deadline)), bodyHandler));
         if (response.statusCode() != 401 || token.isEmpty()) {
             return response;
         }
+        closeQuietly(response.body());
         tokenSource.invalidate(token.get());
         Optional<String> replacement = tokenSource.token(remaining(deadline));
-        return confirmLocalOnly(sendOnce(authorized(request, replacement, remaining(deadline))));
+        return confirmLocalOnly(sendOnce(authorized(request, replacement, remaining(deadline)), bodyHandler));
     }
 
     /**
@@ -1334,9 +1424,10 @@ public class HoglakeClient
      * read. A server that predates the local-only routes, or a proxy in front of it,
      * answers them without the marker. Its 404 is not absence.
      */
-    private HttpResponse<String> confirmLocalOnly(HttpResponse<String> response)
+    private <T> HttpResponse<T> confirmLocalOnly(HttpResponse<T> response)
     {
         if (localOnly && !response.headers().allValues(LOCAL_ONLY_MARKER).equals(List.of(LOCAL_ONLY_MARKER_VALUE))) {
+            closeQuietly(response.body());
             throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Hoglake did not confirm the local-only read mode");
         }
         return response;
@@ -1348,25 +1439,37 @@ public class HoglakeClient
      * Retry-After when longer. The request's timeout bounds every attempt and wait: a
      * wait that would end past it ends the retries, and the last answer is returned.
      */
-    private HttpResponse<String> sendRetryingBusy(HttpRequest request)
+    private <T> HttpResponse<T> sendRetryingBusy(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler)
             throws IOException, InterruptedException
     {
         long deadline = System.nanoTime() + request.timeout().orElseThrow().toNanos();
-        HttpResponse<String> response = send(request);
+        HttpResponse<T> response = send(request, bodyHandler);
         for (int retry = 0; retry < BUSY_RETRIES && (response.statusCode() == 429 || response.statusCode() == 503); retry++) {
             Duration delay = backoff(retry);
-            Duration retryAfter = RetryAfterException.retryAfter(response);
+            Duration retryAfter = RetryAfterException.retryAfter(response.headers());
             if (retryAfter.compareTo(delay) > 0) {
                 delay = retryAfter;
             }
             if (delay.toNanos() >= deadline - System.nanoTime()) {
                 break;
             }
+            closeQuietly(response.body());
             Thread.sleep(delay);
             // Every attempt carries the request's headers, its id among them
-            response = send(HttpRequest.newBuilder(request, (_, _) -> true).timeout(remaining(deadline)).build());
+            response = send(HttpRequest.newBuilder(request, (_, _) -> true).timeout(remaining(deadline)).build(), bodyHandler);
         }
         return response;
+    }
+
+    private static void closeQuietly(Object body)
+    {
+        if (body instanceof Closeable closeable) {
+            try {
+                closeable.close();
+            }
+            catch (IOException ignored) {
+            }
+        }
     }
 
     /**
@@ -1397,12 +1500,12 @@ public class HoglakeClient
         return builder.build();
     }
 
-    private HttpResponse<String> sendOnce(HttpRequest request)
+    private <T> HttpResponse<T> sendOnce(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler)
             throws IOException, InterruptedException
     {
         // HttpRequest.timeout bounds receiving headers, not consuming the body.
         // Bound the whole response so a stalled body cannot overrun recovery.
-        var response = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        var response = httpClient.sendAsync(request, bodyHandler);
         try {
             return response.get(request.timeout().orElseThrow().toNanos(), NANOSECONDS);
         }
@@ -1417,20 +1520,30 @@ public class HoglakeClient
         }
     }
 
+    private record FetchedResponse(int statusCode, HttpHeaders headers, InputStream stream, String errorBody)
+            implements Closeable
+    {
+        @Override
+        public void close()
+        {
+            closeQuietly(stream);
+        }
+    }
+
     private static class RetryAfterException
             extends TrinoException
     {
         private final Duration delay;
 
-        public RetryAfterException(String message, HttpResponse<?> response)
+        public RetryAfterException(String message, HttpHeaders headers)
         {
             super(HOGLAKE_CATALOG_UNAVAILABLE, message);
-            delay = retryAfter(response);
+            delay = retryAfter(headers);
         }
 
-        private static Duration retryAfter(HttpResponse<?> response)
+        private static Duration retryAfter(HttpHeaders headers)
         {
-            return response.headers().firstValue("Retry-After")
+            return headers.firstValue("Retry-After")
                     .map(RetryAfterException::parseDelay)
                     .orElse(Duration.ZERO);
         }
@@ -1456,21 +1569,58 @@ public class HoglakeClient
     }
 
     /**
+     * Shared scan {@code include} capability state across transactions for one catalog.
+     */
+    public static final class ScanIncludeCapabilities
+    {
+        private final ScanIncludeSupport columnStatsSupport;
+        private final ScanIncludeSupport splitOffsetsSupport;
+
+        public ScanIncludeCapabilities(String catalog)
+        {
+            this(catalog, Ticker.systemTicker());
+        }
+
+        @VisibleForTesting
+        public ScanIncludeCapabilities(String catalog, Ticker ticker)
+        {
+            requireNonNull(catalog, "catalog is null");
+            requireNonNull(ticker, "ticker is null");
+            this.columnStatsSupport = new ScanIncludeSupport(catalog, COLUMN_STATS, ticker);
+            this.splitOffsetsSupport = new ScanIncludeSupport(catalog, SPLIT_OFFSETS, ticker);
+        }
+
+        private ScanIncludeSupport columnStatsSupport()
+        {
+            return columnStatsSupport;
+        }
+
+        private ScanIncludeSupport splitOffsetsSupport()
+        {
+            return splitOffsetsSupport;
+        }
+    }
+
+    /**
      * Whether this client's catalog accepts one optional scan include
      * value. A refusal is trusted for {@link #REJECTED_INCLUDE_RETENTION};
      * each change of belief is logged once.
      */
-    private final class ScanIncludeSupport
+    private static final class ScanIncludeSupport
     {
+        private final String catalog;
         private final String value;
+        private final Ticker ticker;
         // Written under this object's lock; rejectedAt is written before
         // rejected, so a reader seeing rejected also sees its time.
         private volatile boolean rejected;
         private volatile long rejectedAt;
 
-        private ScanIncludeSupport(String value)
+        private ScanIncludeSupport(String catalog, String value, Ticker ticker)
         {
+            this.catalog = requireNonNull(catalog, "catalog is null");
             this.value = requireNonNull(value, "value is null");
+            this.ticker = requireNonNull(ticker, "ticker is null");
         }
 
         public boolean shouldRequest()

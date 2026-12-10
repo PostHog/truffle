@@ -13,10 +13,14 @@
  */
 package io.trino.plugin.hoglake;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.hash.HashCode;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.slice.Slice;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorPageSinkProvider;
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorPageSourceProvider;
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorSplitManager;
@@ -82,6 +86,7 @@ import io.trino.spi.connector.TopNApplicationResult;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
+import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.statistics.TableStatistics;
@@ -99,9 +104,13 @@ import java.util.UUID;
 import java.util.function.UnaryOperator;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.hash.Hashing.sha256;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 /**
  * Shared metadata discovery. With a read path, it also reads tables of remote team
@@ -121,6 +130,7 @@ public final class HoglakeSharedConnector
     // The second token profile: a dedicated read session, on the relayed routes of its own team schema only
     private final Optional<HoglakeDedicatedReadPath> readSessions;
     private final List<PropertyMetadata<?>> sessionProperties;
+    private final Optional<Cache<HashCode, Boolean>> dedicatedAudienceCache;
 
     public HoglakeSharedConnector(
             HoglakeSharedHttpClient client,
@@ -139,6 +149,12 @@ public final class HoglakeSharedConnector
         this.readPath = requireNonNull(readPath, "readPath is null");
         // The read path reads the per-catalog connector's session properties, at their defaults
         sessionProperties = readPath.isPresent() ? new HoglakeSessionProperties(new HoglakeConfig()).getSessionProperties() : List.of();
+        dedicatedAudienceCache = readSessions.isPresent()
+                ? Optional.of(EvictableCacheBuilder.newBuilder()
+                              .maximumSize(4096)
+                              .expireAfterWrite(5, MINUTES)
+                              .build())
+                : Optional.empty();
         ClassLoader classLoader = getClass().getClassLoader();
         splitManager = new ClassLoaderSafeConnectorSplitManager(new ReadingSplitManager(), classLoader);
         pageSourceProvider = new ClassLoaderSafeConnectorPageSourceProvider(new ReadingPageSourceProvider(), classLoader);
@@ -181,7 +197,25 @@ public final class HoglakeSharedConnector
      */
     private boolean isReadSession(ConnectorSession session)
     {
-        return readSessions.isPresent() && session != null && HoglakeReadSessionVerifier.namesDedicatedAudience(session.getIdentity());
+        if (dedicatedAudienceCache.isEmpty() || session == null) {
+            return false;
+        }
+        ConnectorIdentity identity = session.getIdentity();
+        if (identity == null) {
+            return false;
+        }
+        String token = identity.getExtraCredentials().get(HoglakeSharedSessionVerifier.SESSION_TOKEN);
+        if (token == null || token.isEmpty() || token.length() > HoglakeSharedConfig.MAX_TOKEN_BYTES) {
+            return false;
+        }
+        HashCode digest = sha256().hashString(token, UTF_8);
+        return uncheckedCacheGet(dedicatedAudienceCache.orElseThrow(), digest, () -> HoglakeReadSessionVerifier.namesDedicatedAudience(identity));
+    }
+
+    @VisibleForTesting
+    long dedicatedAudienceCacheSize()
+    {
+        return dedicatedAudienceCache.map(Cache::size).orElse(0L);
     }
 
     @Override

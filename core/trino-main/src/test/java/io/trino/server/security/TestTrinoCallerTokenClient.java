@@ -42,6 +42,7 @@ import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -794,6 +795,56 @@ class TestTrinoCallerTokenClient
             assertSoftFailure(client, LOGIN, "");
             assertSoftFailure(client, "", PASSWORD);
             assertThat(client.softFailureEntries()).isEmpty();
+        }
+    }
+
+    @Test
+    void testCellTokenStatCacheDetectsRotationDeletionAndPermissions(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-one\n");
+        var authorizations = new ArrayList<String>();
+        var requests = new AtomicInteger();
+        try (var httpClient = new TestingHttpClient(request -> {
+            authorizations.add(request.getHeader(AUTHORIZATION));
+            return numberedToken(requests, 900);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file));
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("token-1");
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("token-2");
+            assertThat(client.cellTokenReads()).isEqualTo(1);
+            assertThat(authorizations).containsExactly("Bearer synthetic-cell-one", "Bearer synthetic-cell-one");
+
+            // Rotation (bump mtime explicitly as well to remain independent of filesystem timestamp granularity)
+            Files.writeString(file, "synthetic-cell-rotated\n");
+            Files.setLastModifiedTime(file, FileTime.from(Files.getLastModifiedTime(file).toInstant().plusSeconds(2)));
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("token-3");
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("token-4");
+            assertThat(client.cellTokenReads()).isEqualTo(2);
+            assertThat(authorizations).containsExactly(
+                    "Bearer synthetic-cell-one",
+                    "Bearer synthetic-cell-one",
+                    "Bearer synthetic-cell-rotated",
+                    "Bearer synthetic-cell-rotated");
+
+            // Unreadable file fails immediately without sending HTTP request
+            int requestsBeforeUnreadable = requests.get();
+            if (file.toFile().setReadable(false) && !Files.isReadable(file)) {
+                try {
+                    assertSanitizedFailure(client);
+                    assertThat(requests.get()).isEqualTo(requestsBeforeUnreadable);
+                }
+                finally {
+                    assertThat(file.toFile().setReadable(true)).isTrue();
+                }
+                assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("token-5");
+            }
+
+            // Deleted file fails immediately without sending HTTP request
+            int requestsBeforeDelete = requests.get();
+            Files.delete(file);
+            assertSanitizedFailure(client);
+            assertThat(requests.get()).isEqualTo(requestsBeforeDelete);
         }
     }
 

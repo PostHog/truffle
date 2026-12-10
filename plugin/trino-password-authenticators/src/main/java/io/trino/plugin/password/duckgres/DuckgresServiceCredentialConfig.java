@@ -16,10 +16,15 @@ package io.trino.plugin.password.duckgres;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.validation.FileExists;
+import io.airlift.units.Duration;
+import io.airlift.units.MinDuration;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
 import java.io.File;
 import java.net.URI;
+
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class DuckgresServiceCredentialConfig
 {
@@ -27,6 +32,8 @@ public class DuckgresServiceCredentialConfig
     private File tokenFile;
     private boolean allowInsecureHttp;
     private boolean authMetadataEnabled;
+    private Duration cacheTtl = new Duration(30, SECONDS);
+    private long cacheMaxSize = 4096;
 
     @NotNull
     public URI getEndpoint()
@@ -80,6 +87,35 @@ public class DuckgresServiceCredentialConfig
     public DuckgresServiceCredentialConfig setAuthMetadataEnabled(boolean authMetadataEnabled)
     {
         this.authMetadataEnabled = authMetadataEnabled;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("0ms")
+    public Duration getCacheTtl()
+    {
+        return cacheTtl;
+    }
+
+    @Config("duckgres-service-credential.cache-ttl")
+    @ConfigDescription("Duration to cache verified service credential identities")
+    public DuckgresServiceCredentialConfig setCacheTtl(Duration cacheTtl)
+    {
+        this.cacheTtl = cacheTtl;
+        return this;
+    }
+
+    @Min(0)
+    public long getCacheMaxSize()
+    {
+        return cacheMaxSize;
+    }
+
+    @Config("duckgres-service-credential.cache-max-size")
+    @ConfigDescription("Maximum number of verified service credential identities to cache")
+    public DuckgresServiceCredentialConfig setCacheMaxSize(long cacheMaxSize)
+    {
+        this.cacheMaxSize = cacheMaxSize;
         return this;
     }
 }

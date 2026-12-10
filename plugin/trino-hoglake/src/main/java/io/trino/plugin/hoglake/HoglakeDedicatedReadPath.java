@@ -14,10 +14,12 @@
 package io.trino.plugin.hoglake;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -136,6 +138,7 @@ import java.util.regex.Pattern;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_ACCESS_KEY_PROPERTY;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_EXCLUSIVE_CREATE_PROPERTY;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_SECRET_KEY_PROPERTY;
@@ -197,6 +200,9 @@ final class HoglakeDedicatedReadPath
     private final ConnectorPageSinkProvider pageSinkProvider;
     private final Map<ConnectorTransactionHandle, Reader> readers = new ConcurrentHashMap<>();
     private final Set<ConnectorTransactionHandle> nonAutoCommitTransactions = ConcurrentHashMap.newKeySet();
+    private final Cache<ScanCapabilityKey, HoglakeClient.ScanIncludeCapabilities> scanIncludeCapabilities = EvictableCacheBuilder.newBuilder()
+            .maximumSize(4096)
+            .build();
 
     HoglakeDedicatedReadPath(URI baseUri, Duration requestTimeout, HoglakeReadSessionVerifier verifier, TrinoFileSystemFactory fileSystemFactory)
     {
@@ -384,7 +390,8 @@ final class HoglakeDedicatedReadPath
                 new HoglakeTokenSource.Fixed(context.token()),
                 httpClient,
                 createRemoteRouteGuard(basePath, context.catalog(), scope.teamSchemas(context)),
-                false))
+                false,
+                scanCapabilities(context.catalog(), false)))
                 : Optional.empty();
         // Local-only routes: Hoglake reads only the caller's own local warehouse and never relays a
         // remote schema. A missing name is ordinary absence. An answer without the marker is refused.
@@ -397,10 +404,21 @@ final class HoglakeDedicatedReadPath
                 new HoglakeTokenSource.Fixed(context.token()),
                 httpClient,
                 createRouteGuard(basePath, context.catalog(), allowWrites, Optional.of(scope.localTeamSchemas(context))),
-                true))
+                true,
+                scanCapabilities(context.catalog(), true)))
                 : Optional.empty();
-        return new Reader(context.token(), context, remoteClient, localClient, new ConcurrentHashMap<>(), scope);
+        return new Reader(context.token(), context, remoteClient, localClient, new ConcurrentHashMap<>(), new ConcurrentHashMap<>(), scope);
     }
+
+    private HoglakeClient.ScanIncludeCapabilities scanCapabilities(String catalog, boolean localOnly)
+    {
+        return uncheckedCacheGet(
+                scanIncludeCapabilities,
+                new ScanCapabilityKey(catalog, localOnly),
+                () -> new HoglakeClient.ScanIncludeCapabilities(catalog));
+    }
+
+    private record ScanCapabilityKey(String catalog, boolean localOnly) {}
 
     /**
      * The four relayed routes of one team schema, and nothing else: the schema, its table
@@ -1190,6 +1208,7 @@ final class HoglakeDedicatedReadPath
             Optional<HoglakeClient> remoteClient,
             Optional<HoglakeClient> localClient,
             Map<SchemaTableName, HoglakeTableHandle> pinnedTables,
+            Map<String, Boolean> schemaExistence,
             Scope scope)
     {
         HoglakeClient clientFor(ConnectorSession session, boolean remote)
@@ -1366,10 +1385,16 @@ final class HoglakeDedicatedReadPath
             if (remote.isEmpty()) {
                 return false;
             }
+            Boolean cached = reader.schemaExistence().get(schemaName);
+            if (cached != null) {
+                return cached;
+            }
             boolean isRemote = remote.orElseThrow();
-            return discover(() -> reader.clientFor(session, isRemote).findNamespace(schemaName))
+            boolean exists = discover(() -> reader.clientFor(session, isRemote).findNamespace(schemaName))
                     .filter(namespace -> Scope.answersRequestedSchema(schemaName, namespace.name()) && namespace.isRemote() == isRemote)
                     .isPresent();
+            reader.schemaExistence().putIfAbsent(schemaName, exists);
+            return exists;
         }
 
         @Override
@@ -1876,6 +1901,7 @@ final class HoglakeDedicatedReadPath
                 reader.clientFor(session, false).createLocalNamespace(schemaName);
                 return null;
             });
+            reader.schemaExistence().remove(schemaName);
         }
 
         @Override
@@ -1895,6 +1921,7 @@ final class HoglakeDedicatedReadPath
                 localClient.dropLocalNamespace(schemaName, namespace.namespaceId());
                 return null;
             });
+            reader.schemaExistence().remove(schemaName);
         }
 
         @Override
