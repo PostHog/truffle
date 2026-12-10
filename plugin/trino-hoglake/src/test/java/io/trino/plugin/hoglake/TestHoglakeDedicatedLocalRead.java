@@ -86,6 +86,7 @@ import java.security.KeyPair;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -919,29 +920,49 @@ final class TestHoglakeDedicatedLocalRead
         Path jwksFile = directory.resolve("single-verify-jwks.json");
         writeJwks(jwksFile, key, KID);
 
-        long base = NOW.getEpochSecond();
-        CallerFixture alice = callerWithAwsExpiry(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA", base + 110);
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
         byte[] parquetBytes = writeMetricsParquet(List.of(1L, 2L), List.of("a", "b"));
         String dataPath = alice.tableFile("metrics/part-0.parquet");
         CredentialCheckingFileSystemFactory fileSystems = new CredentialCheckingFileSystemFactory(
                 Map.of(alice.credentials(), Map.of(dataPath, parquetBytes)));
 
-        // Advance clock into JWT skew window (exp <= now < aws.expires_at) where verifiedCache
-        // does not cache, so any duplicate verifier.verify(...) call runs a second ECDSA verification.
-        HoglakeReadSessionVerifier skewedVerifier = new HoglakeReadSessionVerifier(
+        // Return NOW on the first verification and an expired instant on any second call so
+        // a duplicate verify inside DedicatedSessionFileSystemFactory would fail the read.
+        AtomicInteger clockReads = new AtomicInteger();
+        Clock oneShotClock = new Clock()
+        {
+            @Override
+            public ZoneId getZone()
+            {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone)
+            {
+                return this;
+            }
+
+            @Override
+            public Instant instant()
+            {
+                return clockReads.getAndIncrement() == 0 ? NOW : NOW.plusSeconds(600);
+            }
+        };
+        HoglakeReadSessionVerifier oneShotVerifier = new HoglakeReadSessionVerifier(
                 ISSUER,
                 jwksFile,
                 DEFAULT_PROFILE,
                 REMOTE_TARGETS,
                 ImmutableSet.of(BACKEND_UUID),
                 Optional.of(REGION),
-                Clock.fixed(Instant.ofEpochSecond(base + 60), ZoneOffset.UTC),
+                oneShotClock,
                 () -> 0L);
 
         try (HoglakeDedicatedReadPath readPath = new HoglakeDedicatedReadPath(
                 URI.create("http://127.0.0.1:9"),
                 Duration.ofSeconds(10),
-                skewedVerifier,
+                oneShotVerifier,
                 fileSystems)) {
             Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "reports");
             ConnectorSession connectorSession = TestingConnectorSession.builder()
@@ -964,7 +985,95 @@ final class TestHoglakeDedicatedLocalRead
                 assertThat(ConnectorTestFixtures.readAll(pageSource, List.of(BIGINT)))
                         .containsExactly(List.of(1L), List.of(2L));
             }
-            assertThat(skewedVerifier.signatureVerificationCount()).isEqualTo(1L);
+            assertThat(clockReads).hasValue(1);
+        }
+    }
+
+    @Test
+    void testPlanningScanPinnedFallsBackOnOldHost400AndColumnStatsCap422()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("pinned-fallback-jwks.json");
+        writeJwks(jwksFile, key, KID);
+
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
+        byte[] parquetBytes = writeMetricsParquet(List.of(10L, 200L), List.of("a", "b"));
+        String dataPath = "s3://example-remote/events/team_id=4/part-0.parquet";
+        CredentialCheckingFileSystemFactory fileSystems = new CredentialCheckingFileSystemFactory(
+                Map.of(alice.credentials(), Map.of(dataPath, parquetBytes)));
+        String teamPrefix = "/v1/catalogs/catalog-a/namespaces/team_4";
+        String bareScan = teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID;
+        String splitOffsetsScan = bareScan + "&include=split_offsets";
+        String fullScan = bareScan + "&include=column_stats,split_offsets&stats_fields=1";
+        String scanPayload =
+                """
+                [
+                  {
+                    "data_file": {
+                      "data_file_id": 1,
+                      "path": "%s",
+                      "record_count": 2,
+                      "file_size_bytes": %d,
+                      "file_format": "parquet",
+                      "begin_snapshot": 5
+                    }
+                  }
+                ]
+                """.formatted(dataPath, parquetBytes.length);
+
+        // Case 1: Pre-upgrade host rejects any include= on scoped pinned scans with HTTP 400.
+        List<RecordedRequest> oldHostRequests = new CopyOnWriteArrayList<>();
+        try (DedicatedTestServer server = DedicatedTestServer.start(oldHostRequests, request -> {
+            if (request.rawPathAndQuery().equals(bareScan)) {
+                return new Response(200, scanPayload);
+            }
+            if (request.rawPath().equals(teamPrefix + "/tables/events/scan") && request.rawPathAndQuery().contains("include=")) {
+                return new Response(400, "{\"error\":\"bad_request\",\"detail\":\"invalid scoped scan query\"}");
+            }
+            return routeRemoteTable(request, "catalog-a", "team_4", "events", ALICE_TABLE_UUID, 5L, dataPath, parquetBytes.length, 2L, null);
+        });
+                HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), fileSystems, REMOTE_TARGETS);
+                StandaloneQueryRunner runner = createRunner(readPath)) {
+            Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4");
+            // Unfiltered scan falls back from include=split_offsets to bare snapshot+table_uuid.
+            assertThat(runner.execute(session, "SELECT id FROM hoglake.team_4.events ORDER BY id").getMaterializedRows())
+                    .extracting(row -> row.getField(0))
+                    .containsExactly(10L, 200L);
+            // Filtered scan falls back from include=column_stats,split_offsets to bare snapshot+table_uuid.
+            assertThat(runner.execute(session, "SELECT id FROM hoglake.team_4.events WHERE id >= 100").getMaterializedRows())
+                    .extracting(row -> row.getField(0))
+                    .containsExactly(200L);
+        }
+        assertThat(oldHostRequests).filteredOn(r -> r.rawPath().endsWith("/scan"))
+                .extracting(RecordedRequest::rawPathAndQuery)
+                .containsExactly(splitOffsetsScan, bareScan, fullScan, bareScan);
+
+        // Case 2: Server returns 422 column_stats_cap_exceeded (or legacy validation detail);
+        // client retries with include=split_offsets only while keeping the pin and grant checks.
+        for (String capBody : List.of(
+                "{\"error\":\"column_stats_cap_exceeded\",\"detail\":\"column_stats would carry 500001 entries (limit 500000)\"}",
+                "{\"error\":\"validation\",\"detail\":\"column_stats would carry 500001 entries\"}")) {
+            List<RecordedRequest> capRequests = new CopyOnWriteArrayList<>();
+            try (DedicatedTestServer server = DedicatedTestServer.start(capRequests, request -> {
+                if (request.rawPathAndQuery().equals(fullScan)) {
+                    return new Response(422, capBody);
+                }
+                if (request.rawPathAndQuery().equals(splitOffsetsScan)) {
+                    return new Response(200, scanPayload);
+                }
+                return routeRemoteTable(request, "catalog-a", "team_4", "events", ALICE_TABLE_UUID, 5L, dataPath, parquetBytes.length, 2L, null);
+            });
+                    HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), fileSystems, REMOTE_TARGETS);
+                    StandaloneQueryRunner runner = createRunner(readPath)) {
+                Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4");
+                assertThat(runner.execute(session, "SELECT id FROM hoglake.team_4.events WHERE id >= 100").getMaterializedRows())
+                        .extracting(row -> row.getField(0))
+                        .containsExactly(200L);
+            }
+            assertThat(capRequests).filteredOn(r -> r.rawPath().endsWith("/scan"))
+                    .extracting(RecordedRequest::rawPathAndQuery)
+                    .containsExactly(fullScan, splitOffsetsScan);
         }
     }
 

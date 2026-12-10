@@ -18,14 +18,10 @@ import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Ticker;
-import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.units.Duration;
-import io.trino.cache.EvictableCacheBuilder;
 import io.trino.plugin.hoglake.HoglakeSharedSessionContext.Placement;
 import io.trino.plugin.hoglake.HoglakeSharedSessionContext.Predicate;
 import io.trino.plugin.hoglake.HoglakeSharedSessionContext.StorageSession;
@@ -40,8 +36,6 @@ import java.nio.file.Path;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.ECFieldFp;
@@ -50,14 +44,12 @@ import java.security.spec.ECParameterSpec;
 import java.security.spec.ECPoint;
 import java.security.spec.ECPublicKeySpec;
 import java.time.Clock;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
@@ -74,8 +66,6 @@ final class HoglakeSharedSessionVerifier
 {
     static final String SESSION_TOKEN = "internal$hoglake_session_jwt";
     private static final long RELOAD_NANOS = SECONDS.toNanos(30);
-    private static final long MAX_VERIFIED_CACHE_SIZE = 4_096;
-    private static final java.time.Duration VERIFIED_CACHE_TTL = java.time.Duration.ofSeconds(60);
     private static final Pattern BASE64URL = Pattern.compile("[A-Za-z0-9_-]+");
     private static final Pattern CATALOG = Pattern.compile("[a-z0-9][a-z0-9_-]{0,62}");
     private static final Pattern TENANT = Pattern.compile("[A-Za-z0-9._-]{1,128}");
@@ -97,10 +87,8 @@ final class HoglakeSharedSessionVerifier
     private final Optional<String> storageRegion;
     private final Clock clock;
     private final LongSupplier ticker;
-    private final Cache<TokenDigest, VerifiedToken> verifiedCache;
-    private final AtomicLong signatureVerifications = new AtomicLong();
     private volatile Map<String, PublicKey> keys;
-    private volatile long nextReloadNanos;
+    private long lastReload;
 
     @Inject
     public HoglakeSharedSessionVerifier(HoglakeSharedConfig config)
@@ -143,19 +131,7 @@ final class HoglakeSharedSessionVerifier
             this.clock = clock;
             this.ticker = ticker;
             keys = readKeys();
-            nextReloadNanos = ticker.getAsLong() + RELOAD_NANOS;
-            verifiedCache = EvictableCacheBuilder.newBuilder()
-                    .maximumSize(MAX_VERIFIED_CACHE_SIZE)
-                    .expireAfterWrite(VERIFIED_CACHE_TTL)
-                    .ticker(new Ticker()
-                    {
-                        @Override
-                        public long read()
-                        {
-                            return ticker.getAsLong();
-                        }
-                    })
-                    .build();
+            lastReload = ticker.getAsLong();
         }
         catch (Exception _) {
             // Do not retain parser exceptions or file paths in the failure graph.
@@ -187,26 +163,6 @@ final class HoglakeSharedSessionVerifier
         try {
             String token = identity.getExtraCredentials().get(SESSION_TOKEN);
             require(token != null && token.length() <= MAX_TOKEN_BYTES);
-
-            reloadIfDue();
-            Map<String, PublicKey> currentKeys = keys;
-            TokenDigest digest = TokenDigest.of(token);
-            VerifiedToken cached = verifiedCache.getIfPresent(digest);
-            if (cached != null) {
-                long now = clock.instant().getEpochSecond();
-                if (cached.verifiedWithKeys() == currentKeys
-                        && now >= cached.issuedAt()
-                        && now >= cached.notBefore()
-                        && now < cached.validUntil()) {
-                    require(identity.getPrincipal().isPresent());
-                    require(cached.principal().equals(identity.getPrincipal().orElseThrow().getName()));
-                    String user = identity.getUser();
-                    require(sameDatabase(cached.principal(), user));
-                    return cached.toContext(token, user);
-                }
-                verifiedCache.invalidate(digest);
-            }
-
             String[] segments = token.split("\\.", -1);
             require(segments.length == 3);
             // The alphabet check also establishes one byte per character.
@@ -221,11 +177,11 @@ final class HoglakeSharedSessionVerifier
             }
             // These headers cannot supply keys or change the compact payload encoding.
             require(!header.has("jku") && !header.has("jwk") && !header.has("x5u") && !header.has("b64"));
-            PublicKey key = currentKeys.get(keyId);
+            reloadIfDue();
+            PublicKey key = keys.get(keyId);
             require(key != null);
             byte[] signature = decode(segments[2], 64);
             require(signature.length == 64);
-            signatureVerifications.incrementAndGet();
             Signature verifier = Signature.getInstance("SHA256withECDSAinP1363Format");
             verifier.initVerify(key);
             verifier.update((segments[0] + "." + segments[1]).getBytes(US_ASCII));
@@ -244,7 +200,7 @@ final class HoglakeSharedSessionVerifier
             text(claims, "jti");
             text(claims, "org");
             require(text(claims, "ten").equals("scoped"));
-            TokenTimes times = validateTimes(claims);
+            validateTimes(claims);
             if (claims.has("dlg")) {
                 require(claims.get("dlg").isBoolean());
             }
@@ -271,33 +227,12 @@ final class HoglakeSharedSessionVerifier
             if (profile) {
                 storage = Optional.of(storageSession(claims, catalog, scopes, predicates));
             }
-            long validUntil = storage.map(session -> Math.min(times.expiresAt(), session.expiresAt())).orElse(times.expiresAt());
-            VerifiedToken verified = new VerifiedToken(
-                    currentKeys,
-                    catalog,
-                    principal,
-                    scopes,
-                    predicates,
-                    placement,
-                    storage,
-                    times.issuedAt(),
-                    times.notBefore(),
-                    validUntil);
-            if (keys == currentKeys && times.now() >= times.issuedAt() && times.now() >= times.notBefore() && times.now() < validUntil) {
-                verifiedCache.get(digest, () -> verified);
-            }
-            return verified.toContext(token, user);
+            return new HoglakeSharedSessionContext(catalog, token, principal, user, scopes, predicates, placement, storage);
         }
         catch (Exception _) {
             // A refusal carries no token, claim value, parser cause, or suppressed exception.
             throw new TrinoException(PERMISSION_DENIED, "Shared Hoglake session authority is invalid or unavailable");
         }
-    }
-
-    @VisibleForTesting
-    long signatureVerificationCount()
-    {
-        return signatureVerifications.get();
     }
 
     /**
@@ -338,7 +273,7 @@ final class HoglakeSharedSessionVerifier
         return (long) value;
     }
 
-    private TokenTimes validateTimes(JsonNode claims)
+    private void validateTimes(JsonNode claims)
     {
         long expiry = integer(claims, "exp");
         long issued = integer(claims, "iat");
@@ -347,12 +282,9 @@ final class HoglakeSharedSessionVerifier
         require(issued <= Math.addExact(now, skewSeconds));
         long lifetime = Math.subtractExact(expiry, issued);
         require(lifetime > 0 && lifetime <= maxLifetimeSeconds);
-        long notBefore = Long.MIN_VALUE;
         if (claims.has("nbf")) {
-            notBefore = integer(claims, "nbf");
-            require(notBefore <= Math.addExact(now, skewSeconds));
+            require(integer(claims, "nbf") <= Math.addExact(now, skewSeconds));
         }
-        return new TokenTimes(now, issued, notBefore, expiry);
     }
 
     private static boolean sameDatabase(String principal, String user)
@@ -492,27 +424,15 @@ final class HoglakeSharedSessionVerifier
         return result.buildOrThrow();
     }
 
-    private void reloadIfDue()
+    private synchronized void reloadIfDue()
     {
         long now = ticker.getAsLong();
-        if (now - nextReloadNanos < 0) {
+        if (now - lastReload < RELOAD_NANOS) {
             return;
         }
-        reloadKeys(now);
-    }
-
-    private synchronized void reloadKeys(long now)
-    {
-        if (now - nextReloadNanos < 0) {
-            return;
-        }
-        nextReloadNanos = now + RELOAD_NANOS;
+        lastReload = now;
         try {
-            Map<String, PublicKey> reloaded = readKeys();
-            if (!reloaded.equals(keys)) {
-                keys = reloaded;
-                verifiedCache.invalidateAll();
-            }
+            keys = readKeys();
         }
         catch (Exception _) {
             // A failed mounted-file reload retains the previous public keys.
@@ -624,72 +544,6 @@ final class HoglakeSharedSessionVerifier
     {
         if (!condition) {
             throw new IllegalArgumentException("Invalid shared Hoglake authority");
-        }
-    }
-
-    private record TokenTimes(long now, long issuedAt, long notBefore, long expiresAt) {}
-
-    private static final class TokenDigest
-    {
-        private final byte[] bytes;
-        private final int hashCode;
-
-        private TokenDigest(byte[] bytes)
-        {
-            this.bytes = bytes;
-            this.hashCode = Arrays.hashCode(bytes);
-        }
-
-        private static TokenDigest of(String token)
-        {
-            try {
-                return new TokenDigest(MessageDigest.getInstance("SHA-256").digest(token.getBytes(UTF_8)));
-            }
-            catch (NoSuchAlgorithmException e) {
-                throw new AssertionError("SHA-256 unavailable", e);
-            }
-        }
-
-        @Override
-        public boolean equals(Object other)
-        {
-            return other instanceof TokenDigest that && Arrays.equals(bytes, that.bytes);
-        }
-
-        @Override
-        public int hashCode()
-        {
-            return hashCode;
-        }
-
-        @Override
-        public String toString()
-        {
-            return "TokenDigest{redacted}";
-        }
-    }
-
-    private record VerifiedToken(
-            Map<String, PublicKey> verifiedWithKeys,
-            String catalog,
-            String principal,
-            Set<String> scopes,
-            Map<String, Predicate> predicates,
-            Placement placement,
-            Optional<StorageSession> storage,
-            long issuedAt,
-            long notBefore,
-            long validUntil)
-    {
-        HoglakeSharedSessionContext toContext(String token, String user)
-        {
-            return new HoglakeSharedSessionContext(catalog, token, principal, user, scopes, predicates, placement, storage);
-        }
-
-        @Override
-        public String toString()
-        {
-            return "VerifiedToken{redacted}";
         }
     }
 }

@@ -72,7 +72,7 @@ final class HoglakeMemoryParquetDataSource
             this.memoryUsage.close();
             throw t;
         }
-        this.memoryUsage.setBytes(data.length());
+        this.memoryUsage.setBytes(data.getRetainedSize());
         this.readBytes = data.length();
     }
 

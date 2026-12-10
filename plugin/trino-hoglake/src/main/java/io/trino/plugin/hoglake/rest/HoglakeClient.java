@@ -97,6 +97,9 @@ public class HoglakeClient
     private static final String COLUMN_STATS = "column_stats";
     private static final String SPLIT_OFFSETS = "split_offsets";
     public static final int MAX_PINNED_STATS_FIELDS = 256;
+    private static final String COLUMN_STATS_CAP_EXCEEDED = "column_stats_cap_exceeded";
+    private static final String COLUMN_STATS_CAP_DETAIL_PREFIX = "column_stats would carry";
+    private static final String INVALID_SCOPED_SCAN_QUERY = "invalid scoped scan query";
 
     // The detail of the catalog's 422 for an include value it does not
     // know (Routes.parseScanIncludes), e.g.
@@ -618,17 +621,35 @@ public class HoglakeClient
         while (true) {
             URI uri = URI.create(baseUri + tablePath(namespace, table, planningQuery(snapshot, tableUuid, columnStats ? statsFields : Set.of(), splitOffsets)));
             HttpResponse<String> response = fetch(uri, requestTimeout, true);
-            Set<String> unknown = unknownIncludes(response);
             boolean retry = false;
-            if (columnStats && unknown.contains(COLUMN_STATS)) {
-                columnStatsSupport.markRejected();
+            if (tableUuid.isPresent() && (columnStats || splitOffsets) && isInvalidScopedScanQuery(response)) {
+                if (columnStats) {
+                    columnStatsSupport.markRejected();
+                    columnStats = false;
+                }
+                if (splitOffsets) {
+                    splitOffsetsSupport.markRejected();
+                    splitOffsets = false;
+                }
+                retry = true;
+            }
+            else if (columnStats && isColumnStatsCapExceeded(response)) {
+                // Per-scan budget cap: retry this scan without optional column_stats while keeping split_offsets.
                 columnStats = false;
                 retry = true;
             }
-            if (splitOffsets && unknown.contains(SPLIT_OFFSETS)) {
-                splitOffsetsSupport.markRejected();
-                splitOffsets = false;
-                retry = true;
+            else {
+                Set<String> unknown = unknownIncludes(response);
+                if (columnStats && unknown.contains(COLUMN_STATS)) {
+                    columnStatsSupport.markRejected();
+                    columnStats = false;
+                    retry = true;
+                }
+                if (splitOffsets && unknown.contains(SPLIT_OFFSETS)) {
+                    splitOffsetsSupport.markRejected();
+                    splitOffsets = false;
+                    retry = true;
+                }
             }
             if (!retry) {
                 Optional<List<HoglakeDtos.ScanFile>> files = interpret(uri, response, new TypeReference<List<HoglakeDtos.ScanFile>>() {});
@@ -668,6 +689,54 @@ public class HoglakeClient
         return query;
     }
 
+    private JsonNode parseErrorBody(HttpResponse<String> response)
+    {
+        try {
+            return mapper.readTree(response.body());
+        }
+        catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Older served-scan hosts reject {@code include} on scoped pinned scans with
+     * HTTP 400 {@code "invalid scoped scan query"}.
+     */
+    private boolean isInvalidScopedScanQuery(HttpResponse<String> response)
+    {
+        if (response.statusCode() != 400) {
+            return false;
+        }
+        JsonNode error = parseErrorBody(response);
+        if (error == null) {
+            return false;
+        }
+        String code = error.path("error").asText();
+        return (code.isEmpty() || "bad_request".equals(code))
+                && INVALID_SCOPED_SCAN_QUERY.equals(error.path("detail").asText());
+    }
+
+    /**
+     * Optional per-file column stats can exceed the server's response budget on
+     * large tables (HTTP 422 {@code column_stats_cap_exceeded}).
+     */
+    private boolean isColumnStatsCapExceeded(HttpResponse<String> response)
+    {
+        if (response.statusCode() != 422) {
+            return false;
+        }
+        JsonNode error = parseErrorBody(response);
+        if (error == null) {
+            return false;
+        }
+        String code = error.path("error").asText();
+        if (COLUMN_STATS_CAP_EXCEEDED.equals(code)) {
+            return true;
+        }
+        return "validation".equals(code) && error.path("detail").asText().startsWith(COLUMN_STATS_CAP_DETAIL_PREFIX);
+    }
+
     /**
      * The include values a scan response refuses as unknown: those named by
      * a 422 {@code {"error": "validation", "detail": "include: unknown
@@ -678,14 +747,7 @@ public class HoglakeClient
         if (response.statusCode() != 422) {
             return ImmutableSet.of();
         }
-        JsonNode error;
-        try {
-            error = mapper.readTree(response.body());
-        }
-        catch (IOException ignored) {
-            // Not the catalog's error body, so not the refusal this handles.
-            return ImmutableSet.of();
-        }
+        JsonNode error = parseErrorBody(response);
         if (error == null || !"validation".equals(error.path("error").asText())) {
             return ImmutableSet.of();
         }

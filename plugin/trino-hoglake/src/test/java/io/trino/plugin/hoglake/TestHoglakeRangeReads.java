@@ -15,6 +15,7 @@ package io.trino.plugin.hoglake;
 
 import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoInput;
@@ -386,6 +387,82 @@ class TestHoglakeRangeReads
         HoglakeSplit rangeSplit = whole.withRange(0, FILE.length - 1, SplitWeight.standard());
         read(provider, rangeSplit, List.of(VALUE), TupleDomain.all());
         assertThat(captured.get()).isInstanceOf(HoglakeParquetDataSource.class);
+    }
+
+    @Test
+    void memoryParquetDataSourceAccountsForRetainedSliceSizeOnShortRead()
+            throws IOException
+    {
+        byte[] backingArray = new byte[4096];
+        Slice shortSlice = Slices.wrappedBuffer(backingArray, 0, 128);
+        TrinoInputFile shortFile = new TrinoInputFile()
+        {
+            @Override
+            public TrinoInput newInput()
+            {
+                return new TrinoInput()
+                {
+                    @Override
+                    public void readFully(long position, byte[] buffer, int bufferOffset, int bufferLength)
+                    {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public Slice readTail(int length)
+                    {
+                        return shortSlice;
+                    }
+
+                    @Override
+                    public int readTail(byte[] buffer, int bufferOffset, int bufferLength)
+                    {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+            }
+
+            @Override
+            public TrinoInputStream newStream()
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public long length()
+            {
+                return backingArray.length;
+            }
+
+            @Override
+            public Instant lastModified()
+            {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists()
+            {
+                return true;
+            }
+
+            @Override
+            public Location location()
+            {
+                return Location.of("s3://secret-bucket/short.parquet");
+            }
+        };
+
+        AggregatedMemoryContext memory = AggregatedMemoryContext.newSimpleAggregatedMemoryContext();
+        try (HoglakeMemoryParquetDataSource dataSource = new HoglakeMemoryParquetDataSource(shortFile, backingArray.length, memory)) {
+            assertThat(dataSource.getReadBytes()).isEqualTo(128L);
+            assertThat(memory.getBytes()).isEqualTo(shortSlice.getRetainedSize());
+            assertThat(memory.getBytes()).isGreaterThanOrEqualTo(backingArray.length);
+        }
+        assertThat(memory.getBytes()).isZero();
     }
 
     private static HoglakeSplit range(long start, long length)

@@ -530,10 +530,53 @@ class TestHoglakePredicatePushdown
         }
     }
 
+    @Test
+    void checkUnprojectedFilter()
+            throws IOException
+    {
+        byte[] file = multiPageNumbers(10, 100);
+        HoglakePageSourceProvider provider = new HoglakePageSourceProvider(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, file)));
+        try (ConnectorPageSource source = provider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, 1000, Optional.empty(), 0),
+                TABLE.withConstraint(TupleDomain.withColumnDomains(Map.of(NUMBER, Domain.singleValue(BIGINT, 550L)))),
+                Optional.empty(),
+                List.of(HoglakeColumnHandle.ROW_ID),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT)) {
+            assertThat(ConnectorTestFixtures.readAll(source, List.of(HoglakeColumnHandle.ROW_ID.type())))
+                    .contains(List.of(List.of(0L, 550L)));
+        }
+    }
+
+    @Test
+    void checkPartialOffsetIndexes()
+            throws IOException
+    {
+        byte[] file = multiPageNumbers(10, 100);
+        HoglakePageSourceProvider provider = new HoglakePageSourceProvider(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, file)));
+        try (ConnectorPageSource source = provider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, 1000, Optional.empty(), 0),
+                TABLE.withConstraint(TupleDomain.withColumnDomains(Map.of(NUMBER, Domain.singleValue(BIGINT, 550L)))),
+                Optional.empty(),
+                List.of(NUMBER, new HoglakeColumnHandle("payload", 3, BIGINT, true)),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT)) {
+            assertThat(ConnectorTestFixtures.readAll(source, List.of(BIGINT, BIGINT)))
+                    .contains(List.of(550L, 550L));
+        }
+    }
+
     private static byte[] multiPageNumbers(int pages, int rowsPerPage)
             throws IOException
     {
-        MessageType schema = new MessageType("hoglake_test", optional(INT64).id(1).named("number"));
+        MessageType schema = new MessageType(
+                "hoglake_test",
+                optional(INT64).id(1).named("number"),
+                optional(INT64).id(3).named("payload"));
         ParquetWriterOptions options = ParquetWriterOptions.builder()
                 .setMaxRowGroupRowCount(pages * rowsPerPage * 2)
                 .setMaxPageValueCount(rowsPerPage)
@@ -542,7 +585,7 @@ class TestHoglakePredicatePushdown
         try (ParquetWriter writer = new ParquetWriter(
                 out,
                 schema,
-                Map.of(List.of("number"), BIGINT),
+                Map.of(List.of("number"), BIGINT, List.of("payload"), BIGINT),
                 options,
                 CompressionCodec.UNCOMPRESSED,
                 "hoglake-test",
@@ -553,7 +596,8 @@ class TestHoglakePredicatePushdown
                 for (int i = 0; i < rowsPerPage; i++) {
                     BIGINT.writeLong(builder, (long) page * rowsPerPage + i);
                 }
-                writer.write(new Page(rowsPerPage, builder.build()));
+                Block values = builder.build();
+                writer.write(new Page(rowsPerPage, values, values));
             }
         }
         return attachColumnAndOffsetIndex(out.toByteArray(), pages, rowsPerPage);

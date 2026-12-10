@@ -30,6 +30,7 @@ import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.PrimitiveField;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
@@ -591,6 +592,7 @@ public class HoglakePageSourceProvider
                 .toList());
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, predicateSchema);
         TupleDomain<ColumnDescriptor> parquetDomain = parquetPredicate(fileSchema, descriptorsByPath, predicate);
+        Set<ColumnDescriptor> projectedDescriptors = projectedPrimitiveDescriptors(parquetColumns);
         Optional<TupleDomainParquetPredicate> parquetPredicate;
         List<RowGroupInfo> rowGroups;
         if (parquetDomain.isNone()) {
@@ -601,7 +603,14 @@ public class HoglakePageSourceProvider
             try {
                 TupleDomainParquetPredicate builtPredicate = buildPredicate(fileSchema, parquetDomain, descriptorsByPath, DateTimeZone.UTC);
                 rowGroups = filterRowGroups(split, dataSource, parquetMetadata, parquetDomain, builtPredicate, descriptorsByPath, options);
-                parquetPredicate = rowGroups.isEmpty() ? Optional.empty() : Optional.of(builtPredicate);
+                if (canUsePagePruning(parquetDomain, projectedDescriptors)) {
+                    rowGroups = disablePagePruningWhereOffsetIndexMissing(rowGroups, projectedDescriptors);
+                    boolean anyRowGroupIndexed = rowGroups.stream().anyMatch(rowGroup -> rowGroup.columnIndexStore().isPresent());
+                    parquetPredicate = anyRowGroupIndexed ? Optional.of(builtPredicate) : Optional.empty();
+                }
+                else {
+                    parquetPredicate = Optional.empty();
+                }
             }
             catch (ParquetCorruptionException e) {
                 // Unusable statistics must not exclude data. Retry without pruning; structural
@@ -749,6 +758,85 @@ public class HoglakePageSourceProvider
                 DateTimeZone.UTC,
                 DOMAIN_COMPACTION_THRESHOLD,
                 options);
+    }
+
+    private static Set<ColumnDescriptor> projectedPrimitiveDescriptors(List<Column> parquetColumns)
+    {
+        Set<ColumnDescriptor> descriptors = new HashSet<>();
+        for (Column column : parquetColumns) {
+            collectPrimitiveDescriptors(column.field(), descriptors);
+        }
+        return descriptors;
+    }
+
+    private static void collectPrimitiveDescriptors(Field field, Set<ColumnDescriptor> descriptors)
+    {
+        if (field instanceof PrimitiveField primitive) {
+            descriptors.add(primitive.getDescriptor());
+        }
+        else if (field instanceof GroupField group) {
+            for (Optional<Field> child : group.getChildren()) {
+                child.ifPresent(c -> collectPrimitiveDescriptors(c, descriptors));
+            }
+        }
+    }
+
+    /**
+     * ParquetReader passes only projected primitive paths into ColumnIndexFilter.
+     * Any predicate column outside that set would be treated as absent (all-null)
+     * and drop matching rows, so page-level pruning is only enabled when every
+     * constrained predicate column is projected.
+     */
+    private static boolean canUsePagePruning(
+            TupleDomain<ColumnDescriptor> parquetDomain,
+            Set<ColumnDescriptor> projectedDescriptors)
+    {
+        if (parquetDomain.isAll() || parquetDomain.isNone() || projectedDescriptors.isEmpty()) {
+            return false;
+        }
+        for (Map.Entry<ColumnDescriptor, Domain> entry : parquetDomain.getDomains().orElseThrow().entrySet()) {
+            if (!entry.getValue().isAll() && !projectedDescriptors.contains(entry.getKey())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * If ColumnIndexFilter narrows a row group's row ranges, ParquetReader
+     * requires an OffsetIndex for every projected primitive column in that row
+     * group. Strip the ColumnIndexStore on row groups where any projected column
+     * lacks an offset index so valid partially-indexed files read cleanly.
+     */
+    private static List<RowGroupInfo> disablePagePruningWhereOffsetIndexMissing(
+            List<RowGroupInfo> rowGroups,
+            Set<ColumnDescriptor> projectedDescriptors)
+            throws ParquetCorruptionException
+    {
+        boolean modified = false;
+        List<RowGroupInfo> result = new ArrayList<>(rowGroups.size());
+        for (RowGroupInfo rowGroup : rowGroups) {
+            if (rowGroup.columnIndexStore().isPresent() && !hasAllOffsetIndexes(rowGroup, projectedDescriptors)) {
+                result.add(new RowGroupInfo(rowGroup.prunedBlockMetadata(), rowGroup.fileRowOffset(), Optional.empty()));
+                modified = true;
+            }
+            else {
+                result.add(rowGroup);
+            }
+        }
+        return modified ? List.copyOf(result) : rowGroups;
+    }
+
+    private static boolean hasAllOffsetIndexes(RowGroupInfo rowGroup, Set<ColumnDescriptor> projectedDescriptors)
+            throws ParquetCorruptionException
+    {
+        for (ColumnDescriptor descriptor : projectedDescriptors) {
+            ColumnChunkMetadata chunk = rowGroup.prunedBlockMetadata().getColumnChunkMetaData(descriptor);
+            if (chunk == null || chunk.getOffsetIndexReference() == null) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static TupleDomain<ColumnDescriptor> parquetPredicate(
