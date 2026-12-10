@@ -22,8 +22,12 @@ import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoInputStream;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.memory.MemoryFileSystem;
+import io.trino.parquet.Field;
 import io.trino.parquet.GroupField;
+import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.PrimitiveField;
+import io.trino.parquet.variant.ParquetOriginalFieldNames;
+import io.trino.plugin.hoglake.HoglakeParquetFields.NestedShredding;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures.FileColumn;
 import io.trino.spi.TrinoException;
@@ -39,6 +43,7 @@ import io.trino.spi.variant.Variant;
 import org.apache.parquet.format.FieldRepetitionType;
 import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.io.ColumnIOFactory;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
@@ -57,6 +62,7 @@ import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -102,8 +108,7 @@ class TestHoglakeParquetBinding
         var child = new HoglakeColumnHandle("a", 2, BIGINT, true);
         var rowType = RowType.from(List.of(RowType.field("a", BIGINT)));
         var column = new HoglakeColumnHandle("r", 1, rowType, true, List.of(child), "struct");
-        var physical = new ColumnIOFactory().getColumnIO(schema).getChild("r");
-        var field = (GroupField) HoglakeParquetFields.construct(column, physical).orElseThrow();
+        var field = (GroupField) construct(column, schema).orElseThrow();
         var leaf = (PrimitiveField) field.getChildren().getFirst().orElseThrow();
         assertThat(leaf.getDescriptor().getPath()).containsExactly("r", "a");
     }
@@ -535,21 +540,144 @@ class TestHoglakeParquetBinding
     }
 
     @Test
-    void shreddedVariantFieldIsNotConstructed()
+    void shreddedVariantInContainersIsConstructedWithItsPhysicalType()
     {
-        // HoglakePageSourceProvider reads shredded top-level columns, see TestHoglakeShreddedVariant
+        // Each shredded VARIANT inside a row, list or map is read as the row of its layout
         MessageType schema = Types.buildMessage()
+                .optionalGroup()
+                .addField(shreddedInt64("v", 2))
+                .id(1)
+                .named("r")
+                .optionalGroup().as(LogicalTypeAnnotation.listType())
+                .repeatedGroup()
+                .addField(shreddedInt64("element", 4))
+                .named("list")
+                .id(3)
+                .named("a")
+                .optionalGroup().as(LogicalTypeAnnotation.mapType())
+                .repeatedGroup()
+                .required(PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).id(6).named("key")
+                .addField(shreddedInt64("value", 7))
+                .named("key_value")
+                .id(5)
+                .named("m")
+                .optionalGroup().as(LogicalTypeAnnotation.listType())
+                .repeatedGroup()
+                .optionalGroup()
+                .addField(shreddedInt64("v", 10))
+                .id(9)
+                .named("element")
+                .named("list")
+                .id(8)
+                .named("ra")
+                .named("test");
+        RowType physical = RowType.from(List.of(
+                RowType.field("metadata", VARBINARY),
+                RowType.field("value", VARBINARY),
+                RowType.field("typed_value", BIGINT)));
+        HoglakeColumnHandle row = new HoglakeColumnHandle("r", 1, RowType.from(List.of(RowType.field("v", VARIANT))), true, List.of(new HoglakeColumnHandle("v", 2, VARIANT, true)), "struct");
+        HoglakeColumnHandle array = new HoglakeColumnHandle("a", 3, new ArrayType(VARIANT), true, List.of(new HoglakeColumnHandle("element", 4, VARIANT, true)), "list");
+        HoglakeColumnHandle map = new HoglakeColumnHandle(
+                "m",
+                5,
+                new MapType(VARCHAR, VARIANT, new TypeOperators()),
+                true,
+                List.of(new HoglakeColumnHandle("key", 6, VARCHAR, false), new HoglakeColumnHandle("value", 7, VARIANT, true)),
+                "map");
+        HoglakeColumnHandle rowInArrayElement = new HoglakeColumnHandle("element", 9, RowType.from(List.of(RowType.field("v", VARIANT))), true, List.of(new HoglakeColumnHandle("v", 10, VARIANT, true)), "struct");
+        HoglakeColumnHandle rowInArray = new HoglakeColumnHandle("ra", 8, new ArrayType(rowInArrayElement.type()), true, List.of(rowInArrayElement), "list");
+
+        assertShreddedPhysicalType(row, schema, RowType.from(List.of(RowType.field("v", physical))), 2);
+        assertShreddedPhysicalType(array, schema, new ArrayType(physical), 4);
+        assertShreddedPhysicalType(map, schema, new MapType(VARCHAR, physical, new TypeOperators()), 7);
+        assertShreddedPhysicalType(rowInArray, schema, new ArrayType(RowType.from(List.of(RowType.field("v", physical)))), 10);
+    }
+
+    @Test
+    void shreddedFieldNamesThatDifferOnlyByCaseAreNotSupported()
+    {
+        // The column IO has lowercase names, so it cannot tell which original group to read
+        MessageType schema = Types.buildMessage()
+                .optionalGroup()
+                .addField(shreddedInt64("V", 2))
+                .addField(shreddedInt64("v", 3))
+                .id(1)
+                .named("r")
+                .named("test");
+        HoglakeColumnHandle column = new HoglakeColumnHandle("r", 1, RowType.from(List.of(RowType.field("v", VARIANT))), true, List.of(new HoglakeColumnHandle("v", 3, VARIANT, true)), "struct");
+        assertThatThrownBy(() -> HoglakeParquetFields.construct(column, new ColumnIOFactory().getColumnIO(lowercase(schema)).getChild("r"), nestedShredding(schema)))
+                .isInstanceOfSatisfying(TrinoException.class, e ->
+                        assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
+                .hasMessage("Names that differ only by case are not supported: r.V, r.v");
+    }
+
+    @Test
+    void invalidNestedShreddedLayoutIsNotSupported()
+    {
+        // typed_value next to a value column that is not binary
+        MessageType schema = Types.buildMessage()
+                .optionalGroup()
                 .optionalGroup().as(LogicalTypeAnnotation.variantType((byte) 1))
+                .required(PrimitiveTypeName.BINARY).named("metadata")
+                .optional(PrimitiveTypeName.INT64).named("value")
+                .optional(PrimitiveTypeName.INT64).named("typed_value")
+                .id(2)
+                .named("v")
+                .id(1)
+                .named("r")
+                .named("test");
+        HoglakeColumnHandle column = new HoglakeColumnHandle("r", 1, RowType.from(List.of(RowType.field("v", VARIANT))), true, List.of(new HoglakeColumnHandle("v", 2, VARIANT, true)), "struct");
+        assertThatThrownBy(() -> construct(column, schema))
+                .isInstanceOfSatisfying(TrinoException.class, e ->
+                        assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
+                .hasMessageContaining("r.v");
+    }
+
+    private static void assertShreddedPhysicalType(HoglakeColumnHandle column, MessageType schema, io.trino.spi.type.Type expected, long variantFieldId)
+    {
+        NestedShredding shredding = nestedShredding(schema);
+        Field field = HoglakeParquetFields.construct(column, new ColumnIOFactory().getColumnIO(schema).getChild(column.name()), shredding).orElseThrow();
+        assertThat(field.getType()).as(column.name()).isEqualTo(expected);
+        assertThat(shredding.schemas()).as(column.name()).containsOnlyKeys(variantFieldId);
+    }
+
+    /**
+     * A shredded VARIANT group whose typed_value is an int64.
+     */
+    private static GroupType shreddedInt64(String name, int fieldId)
+    {
+        return Types.optionalGroup().as(LogicalTypeAnnotation.variantType((byte) 1))
                 .required(PrimitiveTypeName.BINARY).named("metadata")
                 .optional(PrimitiveTypeName.BINARY).named("value")
                 .optional(PrimitiveTypeName.INT64).named("typed_value")
-                .named("v")
-                .named("test");
-        HoglakeColumnHandle column = new HoglakeColumnHandle("v", 1, VARIANT, true);
-        assertThatThrownBy(() -> HoglakeParquetFields.construct(column, new ColumnIOFactory().getColumnIO(schema).getChild("v")))
-                .isInstanceOfSatisfying(TrinoException.class, e ->
-                        assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Hoglake supports shredded VARIANT files only in top-level columns: v");
+                .id(fieldId)
+                .named(name);
+    }
+
+    /**
+     * The schema with lowercase field names, as ParquetMetadata reads it.
+     */
+    private static MessageType lowercase(MessageType schema)
+    {
+        return new MessageType(schema.getName(), schema.getFields().stream().map(TestHoglakeParquetBinding::lowercase).toList());
+    }
+
+    private static org.apache.parquet.schema.Type lowercase(org.apache.parquet.schema.Type type)
+    {
+        // The primitive leaves of these schemas are lowercase already
+        if (type.isPrimitive()) {
+            return type;
+        }
+        String name = type.getName().toLowerCase(Locale.ENGLISH);
+        GroupType group = type.asGroupType();
+        GroupType lowercase = Types.buildGroup(group.getRepetition())
+                .as(group.getLogicalTypeAnnotation())
+                .addFields(group.getFields().stream().map(TestHoglakeParquetBinding::lowercase).toArray(org.apache.parquet.schema.Type[]::new))
+                .named(name);
+        if (group.getId() == null) {
+            return lowercase;
+        }
+        return lowercase.withId(group.getId().intValue());
     }
 
     @Test
@@ -674,7 +802,7 @@ class TestHoglakeParquetBinding
         HoglakeColumnHandle element = new HoglakeColumnHandle("element", 2, BIGINT, true);
         HoglakeColumnHandle column = new HoglakeColumnHandle("a", 1, new ArrayType(BIGINT), true, List.of(element), "list");
 
-        assertThatThrownBy(() -> HoglakeParquetFields.construct(column, new ColumnIOFactory().getColumnIO(schema).getChild("a")))
+        assertThatThrownBy(() -> construct(column, schema))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
                 .hasMessage("Unsupported Parquet field a.list.element for column element of type bigint: the field is repeated");
@@ -899,6 +1027,38 @@ class TestHoglakeParquetBinding
 
     // ---- plumbing ----------------------------------------------------------
 
+    /**
+     * The reader field of a top-level column of the schema with the column's name.
+     */
+    static Optional<Field> construct(HoglakeColumnHandle column, MessageType schema)
+    {
+        return HoglakeParquetFields.construct(column, new ColumnIOFactory().getColumnIO(schema).getChild(column.name()), nestedShredding(schema));
+    }
+
+    /**
+     * The context of {@link HoglakeParquetFields#construct} for a file with this schema,
+     * whose field names keep their case.
+     */
+    static NestedShredding nestedShredding(MessageType schema)
+    {
+        List<SchemaElement> elements = new ArrayList<>();
+        addSchemaElements(schema, elements);
+        return new NestedShredding(() -> ParquetOriginalFieldNames.fromSchema(elements), new ParquetDataSourceId("test"));
+    }
+
+    /**
+     * Adds a node and its children, depth first, as a Thrift schema lists them.
+     */
+    private static void addSchemaElements(org.apache.parquet.schema.Type node, List<SchemaElement> elements)
+    {
+        SchemaElement element = new SchemaElement(node.getName());
+        elements.add(element);
+        if (!node.isPrimitive()) {
+            element.setNum_children(node.asGroupType().getFieldCount());
+            node.asGroupType().getFields().forEach(child -> addSchemaElements(child, elements));
+        }
+    }
+
     private static List<List<Object>> read(byte[] file, List<HoglakeColumnHandle> columns, long recordCount)
     {
         ConnectorPageSource pageSource = open(file, columns, recordCount);
@@ -915,8 +1075,7 @@ class TestHoglakeParquetBinding
     private static void assertUnsupportedVariant(MessageType schema)
     {
         HoglakeColumnHandle column = new HoglakeColumnHandle("v", 1, VARIANT, true);
-        var physical = new ColumnIOFactory().getColumnIO(schema).getChild("v");
-        assertThatThrownBy(() -> HoglakeParquetFields.construct(column, physical))
+        assertThatThrownBy(() -> construct(column, schema))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
                 .hasMessage("Hoglake supports only unshredded native VARIANT files: v");
@@ -924,8 +1083,7 @@ class TestHoglakeParquetBinding
 
     private static void assertUnsupportedMap(MessageType schema)
     {
-        var physical = new ColumnIOFactory().getColumnIO(schema).getChild("m");
-        assertThatThrownBy(() -> HoglakeParquetFields.construct(mapColumn("m", 1), physical))
+        assertThatThrownBy(() -> construct(mapColumn("m", 1), schema))
                 .isInstanceOfSatisfying(TrinoException.class, e ->
                         assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
                 .hasMessage("Unsupported Parquet field m for column m of type map(varchar, bigint): the field is not a map");

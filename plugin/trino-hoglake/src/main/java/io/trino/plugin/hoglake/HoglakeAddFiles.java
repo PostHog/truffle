@@ -24,12 +24,15 @@ import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.parquet.ParquetCorruptionException;
+import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.reader.MetadataReader;
+import io.trino.parquet.variant.ParquetOriginalFieldNames;
 import io.trino.plugin.hoglake.HoglakeAddFilesHandle.ReplacementRange;
+import io.trino.plugin.hoglake.HoglakeParquetFields.NestedShredding;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.rest.HoglakeDtos;
 import io.trino.spi.StandardErrorCode;
@@ -68,9 +71,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static com.google.common.base.Suppliers.memoize;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.lookupColumnByName;
 import static io.trino.spi.StandardErrorCode.INVALID_PROCEDURE_ARGUMENT;
@@ -638,7 +643,7 @@ final class HoglakeAddFiles
                 checkColumn(columns.get(i), bindings.get(i).get(), true, metadata, path);
             }
         }
-        checkReadable(columns, bindings, fileSchema, path);
+        checkReadable(columns, bindings, metadata, path);
 
         Optional<HoglakeColumnHandle> partitionColumn = partitionColumn(handle.partitionFields(), handle.table());
         if (partitionColumn.isEmpty()) {
@@ -653,18 +658,24 @@ final class HoglakeAddFiles
     }
 
     /**
-     * Builds the reader's own field for each bound column, which fails for shapes it cannot read.
+     * Builds the reader's own field for each bound column, which fails for shapes it cannot
+     * read, including the layout of each shredded VARIANT, at any depth.
      */
-    private static void checkReadable(List<HoglakeColumnHandle> columns, List<Optional<Type>> bindings, MessageType fileSchema, String path)
+    private static void checkReadable(List<HoglakeColumnHandle> columns, List<Optional<Type>> bindings, ParquetMetadata metadata, String path)
     {
+        MessageType fileSchema = metadata.getFileMetaData().getSchema();
         List<Type> boundFields = bindings.stream().flatMap(Optional::stream).toList();
         MessageColumnIO messageColumn = getColumnIO(fileSchema, new MessageType(fileSchema.getName(), boundFields));
+        Supplier<ParquetOriginalFieldNames> originalNames = memoize(() -> ParquetOriginalFieldNames.fromSchema(metadata.getParquetMetadata().getSchema()));
         for (int i = 0; i < columns.size(); i++) {
-            if (bindings.get(i).isEmpty() || HoglakeParquetFields.isShreddedVariant(columns.get(i), bindings.get(i).get())) {
+            if (bindings.get(i).isEmpty()) {
                 continue;
             }
             try {
-                HoglakeParquetFields.construct(columns.get(i), lookupColumnByName(messageColumn, bindings.get(i).get().getName()));
+                HoglakeParquetFields.construct(
+                        columns.get(i),
+                        lookupColumnByName(messageColumn, bindings.get(i).get().getName()),
+                        new NestedShredding(originalNames, new ParquetDataSourceId(path)));
             }
             catch (TrinoException e) {
                 throw new FilesRefused("Cannot read column %s from file %s: %s".formatted(columns.get(i).name(), path, e.getRawMessage()));

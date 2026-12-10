@@ -23,6 +23,10 @@ import io.airlift.bootstrap.LifeCycleManager;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
+import io.trino.parquet.variant.VariantShreddingSchema;
+import io.trino.parquet.variant.VariantShreddingSchema.PrimitiveValue;
+import io.trino.parquet.variant.VariantShreddingSchema.ShreddedType;
+import io.trino.parquet.variant.VariantShreddingSchema.ShreddedValue;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.rest.HoglakeDtos;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
@@ -33,8 +37,12 @@ import io.trino.spi.connector.ConnectorContext;
 import io.trino.spi.connector.ConnectorFactory;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.security.ConnectorIdentity;
+import io.trino.spi.type.RowType;
+import io.trino.spi.variant.Metadata;
+import io.trino.spi.variant.Variant;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.StandaloneQueryRunner;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Types;
@@ -53,6 +61,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,12 +69,15 @@ import java.util.concurrent.CopyOnWriteArrayList;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.testing.TestingAccessControlManager.TestingPrivilegeType.DELETE_TABLE;
 import static io.trino.testing.TestingAccessControlManager.TestingPrivilegeType.INSERT_TABLE;
 import static io.trino.testing.TestingAccessControlManager.privilege;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -86,6 +98,7 @@ final class TestHoglakeAddFiles
     private static final long NOV_10 = NOV_9 + 1;
     private static final long NOV_11 = NOV_9 + 2;
     private static final long MICROS_PER_DAY = 86_400_000_000L;
+    private static final VariantShreddingSchema BIGINT_LAYOUT = VariantShreddingSchema.of(new ShreddedValue(Optional.of(PrimitiveValue.of(ShreddedType.INT64))));
 
     private record Request(String path, JsonNode body) {}
 
@@ -131,6 +144,17 @@ final class TestHoglakeAddFiles
                 List.of(
                         new HoglakeDtos.Column(1, 0, "id", "long", null, false),
                         new HoglakeDtos.Column(2, 1, "name", "string", null, true)),
+                0,
+                0,
+                0));
+        // variants: a top-level VARIANT and one inside a row
+        tables.put("variants", new HoglakeDtos.Table(
+                "variants",
+                "test",
+                UUID.randomUUID().toString(),
+                List.of(
+                        new HoglakeDtos.Column(1, 0, "v", "variant", null, true),
+                        new HoglakeDtos.Column(2, 1, "r", "struct", null, true, List.of(new HoglakeDtos.Column(3, 0, "payload", "variant", null, true)))),
                 0,
                 0,
                 0));
@@ -463,6 +487,56 @@ final class TestHoglakeAddFiles
         assertThatThrownBy(() -> addFiles("plain", "location => '" + DATA_PATH + "other/', import_id => 'required', allow_missing => true"))
                 .hasMessageContaining("has no column id, which is not nullable");
         assertThat(commits).hasSize(1);
+    }
+
+    @Test
+    void testShreddedVariantFilesAreRegistered()
+            throws IOException
+    {
+        // Shredded at the top level and inside a row
+        write(IN + "shredded.parquet", variantsFile(BIGINT_LAYOUT.toParquetType("payload", OPTIONAL).withId(3)));
+
+        addFiles("variants", "location => '" + IN + "', import_id => 'shredded'");
+        assertThat(commits).hasSize(1);
+    }
+
+    @Test
+    void testUnreadableShreddedVariantLayoutIsRefused()
+            throws IOException
+    {
+        // A VARIANT group has only metadata, value and typed_value fields
+        GroupType extraField = Types.optionalGroup()
+                .required(PrimitiveTypeName.BINARY).named("metadata")
+                .optional(PrimitiveTypeName.BINARY).named("value")
+                .optional(PrimitiveTypeName.INT64).named("typed_value")
+                .optional(PrimitiveTypeName.INT64).named("extra")
+                .id(3)
+                .named("payload");
+        write(IN + "nested.parquet", variantsFile(extraField));
+
+        assertThatThrownBy(() -> addFiles("variants", "location => '" + IN + "', import_id => 'nested'"))
+                .hasMessageContaining("Cannot read column r from file " + IN + "nested.parquet: ")
+                .hasMessageContaining("Unexpected field extra in shredded VARIANT group r.payload");
+        assertThat(commits).isEmpty();
+
+        // The same layout at the top level, which registration used to skip
+        GroupType topLevel = Types.optionalGroup()
+                .required(PrimitiveTypeName.BINARY).named("metadata")
+                .optional(PrimitiveTypeName.BINARY).named("value")
+                .optional(PrimitiveTypeName.INT64).named("typed_value")
+                .optional(PrimitiveTypeName.INT64).named("extra")
+                .id(1)
+                .named("v");
+        RowType topLevelType = RowType.from(List.of(RowType.field("metadata", VARBINARY), RowType.field("value", VARBINARY), RowType.field("typed_value", BIGINT), RowType.field("extra", BIGINT)));
+        write(DATA_PATH + "top/top.parquet", ConnectorTestFixtures.writeParquet(List.of(new FileColumn(
+                topLevel,
+                topLevelType,
+                new ArrayList<>(List.of(Arrays.asList(Metadata.EMPTY_METADATA.toSlice(), null, 1L, 2L))),
+                Map.of(List.of("v", "metadata"), VARBINARY, List.of("v", "value"), VARBINARY, List.of("v", "typed_value"), BIGINT, List.of("v", "extra"), BIGINT)))));
+        assertThatThrownBy(() -> addFiles("variants", "location => '" + DATA_PATH + "top/', import_id => 'top', allow_missing => true"))
+                .hasMessageContaining("Cannot read column v from file " + DATA_PATH + "top/top.parquet: ")
+                .hasMessageContaining("Unexpected field extra in shredded VARIANT group v");
+        assertThat(commits).isEmpty();
     }
 
     @Test
@@ -965,6 +1039,29 @@ final class TestHoglakeAddFiles
                 new FileColumn(Types.optional(PrimitiveTypeName.INT64).id(1).named("id"), BIGINT, ids),
                 new FileColumn(Types.optional(PrimitiveTypeName.INT64).as(LogicalTypeAnnotation.timestampType(false, LogicalTypeAnnotation.TimeUnit.MICROS)).id(2).named("timestamp"), TIMESTAMP_MICROS, new ArrayList<Object>(timestampMicros)),
                 new FileColumn(Types.optional(PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).id(3).named("name"), VARCHAR, names)));
+    }
+
+    /**
+     * A variants file with a shredded top-level column and the payload group inside its row.
+     */
+    private static byte[] variantsFile(GroupType payload)
+    {
+        GroupType row = Types.optionalGroup().addField(payload).id(2).named("r");
+        List<Object> payloads = new ArrayList<>();
+        Map<List<String>, io.trino.spi.type.Type> nestedTypes = new HashMap<>();
+        io.trino.spi.type.Type payloadType = VARIANT;
+        if (payload.containsField("extra")) {
+            // Written as a plain row, which the writer can encode with any fields
+            payloadType = RowType.from(List.of(RowType.field("metadata", VARBINARY), RowType.field("value", VARBINARY), RowType.field("typed_value", BIGINT), RowType.field("extra", BIGINT)));
+            payloads.add(List.of(Arrays.asList(Metadata.EMPTY_METADATA.toSlice(), null, 1L, 2L)));
+            nestedTypes.putAll(Map.of(List.of("r", "payload", "metadata"), VARBINARY, List.of("r", "payload", "value"), VARBINARY, List.of("r", "payload", "typed_value"), BIGINT, List.of("r", "payload", "extra"), BIGINT));
+        }
+        else {
+            payloads.add(List.of(Variant.ofLong(7)));
+        }
+        return ConnectorTestFixtures.writeParquet(List.of(
+                new FileColumn(BIGINT_LAYOUT.toParquetType("v", OPTIONAL).withId(1), VARIANT, new ArrayList<>(List.of(Variant.ofLong(5)))),
+                new FileColumn(row, RowType.from(List.of(RowType.field("payload", payloadType))), payloads, nestedTypes)));
     }
 
     private static byte[] plainFile(boolean withId, boolean withName)

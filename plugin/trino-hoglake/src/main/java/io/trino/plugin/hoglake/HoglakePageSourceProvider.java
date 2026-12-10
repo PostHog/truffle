@@ -40,6 +40,7 @@ import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.parquet.variant.ParquetOriginalFieldNames;
 import io.trino.parquet.variant.ShreddedVariantAssembler;
 import io.trino.parquet.variant.VariantShreddingSchema;
+import io.trino.plugin.hoglake.HoglakeParquetFields.NestedShredding;
 import io.trino.plugin.hoglake.HoglakeParquetFooterCache.Lookup;
 import io.trino.plugin.hoglake.HoglakeParquetFooterCache.ParsedFooter;
 import io.trino.spi.TrinoException;
@@ -85,6 +86,7 @@ import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static com.google.common.base.Suppliers.memoize;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
@@ -491,14 +493,11 @@ public class HoglakePageSourceProvider
         // only by case. They have the same lowercase name, so the column IO and the reader below
         // cannot tell them apart, and fail with errors that do not name the column.
         List<Optional<VariantShreddingSchema>> shreddings = new ArrayList<>();
-        Optional<ParquetOriginalFieldNames> originalNames = Optional.empty();
+        // Shredded object keys are case-sensitive, and only the Thrift schema keeps their case
+        Supplier<ParquetOriginalFieldNames> originalNames = memoize(() -> ParquetOriginalFieldNames.fromSchema(parquetMetadata.getParquetMetadata().getSchema()));
         for (int i = 0; i < columns.size(); i++) {
             Optional<VariantShreddingSchema> shredding = Optional.empty();
             if (bindings.get(i).isPresent() && HoglakeParquetFields.isShreddedVariant(columns.get(i), bindings.get(i).get())) {
-                // Shredded object keys are case-sensitive, and only the Thrift schema keeps their case
-                if (originalNames.isEmpty()) {
-                    originalNames = Optional.of(ParquetOriginalFieldNames.fromSchema(parquetMetadata.getParquetMetadata().getSchema()));
-                }
                 shredding = Optional.of(shreddingSchema(columns.get(i), bindings.get(i).get(), fileSchema, originalNames.get(), dataSource, split.path()));
             }
             shreddings.add(shredding);
@@ -563,10 +562,17 @@ public class HoglakePageSourceProvider
                 parquetColumns.add(new Column(column.name(), field));
                 continue;
             }
+            NestedShredding nestedShredding = new NestedShredding(originalNames, dataSource.getId());
             Optional<Field> field = bindings.get(i).flatMap(parquetField ->
-                    readerField(column, lookupColumnByName(messageColumn, parquetField.getName()), split.path()));
+                    readerField(column, lookupColumnByName(messageColumn, parquetField.getName()), nestedShredding, split.path()));
             if (field.isPresent()) {
-                if (HoglakeUnsigned.needsConversion(column)) {
+                if (!nestedShredding.schemas().isEmpty()) {
+                    // Whole values: subscripts of a VARIANT inside a container are not pushed down
+                    Map<Long, ShreddedVariantAssembler> assemblers = new HashMap<>();
+                    nestedShredding.schemas().forEach((fieldId, schema) -> assemblers.put(fieldId, new ShreddedVariantAssembler(schema, dataSource.getId())));
+                    adaptations.add(new HoglakePageSource.NestedShreddedVariantColumn(parquetColumns.size(), column, Map.copyOf(assemblers)));
+                }
+                else if (HoglakeUnsigned.needsConversion(column)) {
                     adaptations.add(new HoglakePageSource.UnsignedColumn(parquetColumns.size(), column));
                 }
                 else if (column.type().equals(VARIANT) && variantNullIsSqlNull) {
@@ -720,10 +726,10 @@ public class HoglakePageSourceProvider
      * read fails with its error code, naming the column and the data file:
      * other files of the same table may store that column correctly.
      */
-    private static Optional<Field> readerField(HoglakeColumnHandle column, ColumnIO physical, String path)
+    private static Optional<Field> readerField(HoglakeColumnHandle column, ColumnIO physical, NestedShredding nestedShredding, String path)
     {
         try {
-            return HoglakeParquetFields.construct(column, physical);
+            return HoglakeParquetFields.construct(column, physical, nestedShredding);
         }
         catch (TrinoException e) {
             log.debug(e, "Cannot read column %s from data file %s", column.name(), path);

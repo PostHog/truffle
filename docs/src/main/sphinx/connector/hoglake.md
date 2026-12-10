@@ -549,10 +549,17 @@ are provided by the shared cache infrastructure.
 ### VARIANT
 
 A `variant` column is read as `VARIANT`, from shredded or unshredded Parquet
-VARIANT groups. DuckDB writes a SQL NULL as a variant null, so a top-level
-variant null in its files is read as NULL.
+VARIANT groups, at the top level or inside a `struct`, `list` or `map`. DuckDB
+writes a SQL NULL as a variant null, so a top-level variant null in its files is
+read as NULL.
 
-Subscripts with constant keys and indexes on a `VARIANT` column, such as
+A data file with names that differ only by case inside a `struct`, `list` or
+`map` column cannot be read, and `add_files` refuses it, as it refuses a file whose
+shredded layout cannot be read at any depth. The values of a shredded `VARIANT`
+inside a `struct`, `list` or `map` are built for a whole page of the reader at
+once, so such a page can be larger than the reader planned for the stored columns.
+
+Subscripts with constant keys and indexes on a top-level `VARIANT` column, such as
 `CAST(v['$browser'] AS varchar)`, are pushed into the table scan. Of the shredded
 columns, the scan reads only those of the paths, besides the top-level `metadata`
 and `value` columns. It builds each value from the requested keys only: a shredded
@@ -567,6 +574,8 @@ are not in name order, as DuckDB 1.5.5 writes them, where a subscript of the who
 value can miss them. The `hoglake.variant-path-assembly-enabled` configuration property,
 `true` by default, and the `variant_path_assembly_enabled` session property turn
 off this assembly; the scan then builds whole values from the same columns.
+A `VARIANT` inside a `struct`, `list` or `map` is always read whole, and
+subscripts on it are evaluated after the scan.
 
 The scan also reads the top-level `metadata` and `value` columns of a shredded
 `VARIANT` only for the batches of rows that need them: a row that is not an
