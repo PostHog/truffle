@@ -30,6 +30,7 @@ import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.PrimitiveField;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
@@ -80,6 +81,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -185,9 +187,40 @@ public class HoglakePageSourceProvider
             DynamicFilter dynamicFilter,
             MemoryContext memoryContext)
     {
+        return createPageSource(
+                transaction,
+                session,
+                split,
+                table,
+                tableCredentials,
+                columns,
+                dynamicFilter,
+                memoryContext,
+                () -> fileSystemFactory.create(session));
+    }
+
+    ConnectorPageSource createPageSource(
+            ConnectorTransactionHandle transaction,
+            ConnectorSession session,
+            ConnectorSplit split,
+            ConnectorTableHandle table,
+            Optional<ConnectorTableCredentials> tableCredentials,
+            List<ColumnHandle> columns,
+            DynamicFilter dynamicFilter,
+            MemoryContext memoryContext,
+            Supplier<TrinoFileSystem> fileSystemSupplier)
+    {
         HoglakeSplit hoglakeSplit = (HoglakeSplit) split;
 
         TupleDomain<HoglakeColumnHandle> predicate = ((HoglakeTableHandle) table).constraint();
+        if (predicate.isNone()) {
+            return new EmptyPageSource();
+        }
+        TupleDomain<ColumnHandle> dynamicPredicate = dynamicFilter.getCurrentPredicate();
+        if (dynamicPredicate.isNone()) {
+            return new EmptyPageSource();
+        }
+        predicate = predicate.intersect(dynamicPredicate.transformKeys(HoglakeColumnHandle.class::cast));
         if (predicate.isNone()) {
             return new EmptyPageSource();
         }
@@ -202,7 +235,7 @@ public class HoglakePageSourceProvider
         // Parquet footer or any data.
         if (columns.isEmpty() && predicate.isAll() && hoglakeSplit.recordCount() >= 0) {
             if (hoglakeSplit.start() == 0) {
-                return createCountPageSource(session, hoglakeSplit, memoryContext);
+                return createCountPageSource(fileSystemSupplier, hoglakeSplit, memoryContext);
             }
             return new EmptyPageSource();
         }
@@ -211,7 +244,7 @@ public class HoglakePageSourceProvider
                 .map(HoglakeColumnHandle.class::cast)
                 .toList();
 
-        TrinoFileSystem fileSystem = fileSystemFactory.create(session);
+        TrinoFileSystem fileSystem = fileSystemSupplier.get();
         TrinoInputFile inputFile;
         boolean validateFileAccess = false;
         if (fileSystem instanceof CacheFileSystem cacheFileSystem && catalogCacheKey.isPresent() && hoglakeSplit.dataFileId() > 0) {
@@ -240,7 +273,7 @@ public class HoglakePageSourceProvider
                 // while retaining the registered identity for byte and footer cache entries.
                 inputFile.lastModified();
             }
-            dataSource = createDataSource(inputFile, hoglakeSplit.fileSizeBytes(), options);
+            dataSource = createDataSource(inputFile, hoglakeSplit.fileSizeBytes(), options, resources.allocation());
             Lookup footerLookup = readFooter(dataSource, hoglakeSplit, options);
             ParsedFooter footer = footerLookup.footer();
             // Every range of a file with a deletion vector loads the whole vector:
@@ -271,10 +304,10 @@ public class HoglakePageSourceProvider
                 closeOnFailure(pageSource, e);
             }
             else {
+                if (dataSource != null) {
+                    closeOnFailure(dataSource, e);
+                }
                 closeOnFailure(resources, e);
-            }
-            if (dataSource != null) {
-                closeOnFailure(dataSource, e);
             }
             if (e instanceof TrinoException trinoException) {
                 throw trinoException;
@@ -316,7 +349,7 @@ public class HoglakePageSourceProvider
      * and decodes and releases that memory before returning, so a count
      * leaves no reservation behind.
      */
-    private ConnectorPageSource createCountPageSource(ConnectorSession session, HoglakeSplit split, MemoryContext memoryContext)
+    private static ConnectorPageSource createCountPageSource(Supplier<TrinoFileSystem> fileSystemSupplier, HoglakeSplit split, MemoryContext memoryContext)
     {
         long visibleRows = split.recordCount();
         if (split.deleteFilePath().isPresent()) {
@@ -326,7 +359,7 @@ public class HoglakePageSourceProvider
             // and a resource that never finished initializing would not.
             try (HoglakeSplitResources resources = new HoglakeSplitResources(memoryContext)) {
                 HoglakeDeletionVector vector = HoglakeDeletionVectorLoader.load(
-                        fileSystemFactory.create(session), split, split.recordCount(), resources);
+                        fileSystemSupplier.get(), split, split.recordCount(), resources);
                 visibleRows -= vector.cardinality();
             }
         }
@@ -421,9 +454,12 @@ public class HoglakePageSourceProvider
     }
 
     // Package-private to inject failures at the real Parquet planRead boundary.
-    ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options)
+    ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext)
             throws IOException
     {
+        if (fileSize >= 0 && fileSize <= options.getSmallFileThreshold().toBytes()) {
+            return new HoglakeMemoryParquetDataSource(inputFile, fileSize, memoryContext);
+        }
         return new HoglakeParquetDataSource(inputFile, fileSize, options);
     }
 
@@ -556,14 +592,33 @@ public class HoglakePageSourceProvider
                 .toList());
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, predicateSchema);
         TupleDomain<ColumnDescriptor> parquetDomain = parquetPredicate(fileSchema, descriptorsByPath, predicate);
+        Set<ColumnDescriptor> projectedDescriptors = projectedPrimitiveDescriptors(parquetColumns);
+        Optional<TupleDomainParquetPredicate> parquetPredicate;
         List<RowGroupInfo> rowGroups;
-        try {
-            rowGroups = filterRowGroups(split, dataSource, parquetMetadata, parquetDomain, descriptorsByPath, options);
+        if (parquetDomain.isNone()) {
+            rowGroups = List.of();
+            parquetPredicate = Optional.empty();
         }
-        catch (ParquetCorruptionException e) {
-            // Unusable statistics must not exclude data. Retry without pruning; structural
-            // corruption will still fail when constructing metadata or reading the data.
-            rowGroups = filterRowGroups(split, dataSource, parquetMetadata, TupleDomain.all(), descriptorsByPath, options);
+        else {
+            try {
+                TupleDomainParquetPredicate builtPredicate = buildPredicate(fileSchema, parquetDomain, descriptorsByPath, DateTimeZone.UTC);
+                rowGroups = filterRowGroups(split, dataSource, parquetMetadata, parquetDomain, builtPredicate, descriptorsByPath, options);
+                if (canUsePagePruning(parquetDomain, projectedDescriptors)) {
+                    rowGroups = disablePagePruningWhereOffsetIndexMissing(rowGroups, projectedDescriptors);
+                    boolean anyRowGroupIndexed = rowGroups.stream().anyMatch(rowGroup -> rowGroup.columnIndexStore().isPresent());
+                    parquetPredicate = anyRowGroupIndexed ? Optional.of(builtPredicate) : Optional.empty();
+                }
+                else {
+                    parquetPredicate = Optional.empty();
+                }
+            }
+            catch (ParquetCorruptionException e) {
+                // Unusable statistics must not exclude data. Retry without pruning; structural
+                // corruption will still fail when constructing metadata or reading the data.
+                TupleDomainParquetPredicate allowAllPredicate = buildPredicate(fileSchema, TupleDomain.all(), descriptorsByPath, DateTimeZone.UTC);
+                rowGroups = filterRowGroups(split, dataSource, parquetMetadata, TupleDomain.all(), allowAllPredicate, descriptorsByPath, options);
+                parquetPredicate = Optional.empty();
+            }
         }
 
         // The reader charges into the split's one aggregation, alongside the
@@ -584,7 +639,7 @@ public class HoglakePageSourceProvider
                 allocation,
                 options,
                 exception -> HoglakePageSource.handleException(dataSource.getId(), exception),
-                Optional.empty(),
+                parquetPredicate,
                 Optional.empty(),
                 Optional.empty(),
                 false,
@@ -687,12 +742,11 @@ public class HoglakePageSourceProvider
             ParquetDataSource dataSource,
             ParquetMetadata parquetMetadata,
             TupleDomain<ColumnDescriptor> parquetDomain,
+            TupleDomainParquetPredicate parquetPredicate,
             Map<List<String>, ColumnDescriptor> descriptorsByPath,
             ParquetReaderOptions options)
             throws IOException
     {
-        TupleDomainParquetPredicate parquetPredicate =
-                buildPredicate(parquetMetadata.getFileMetaData().getSchema(), parquetDomain, descriptorsByPath, DateTimeZone.UTC);
         return getFilteredRowGroups(
                 split.start(),
                 split.length(),
@@ -704,6 +758,85 @@ public class HoglakePageSourceProvider
                 DateTimeZone.UTC,
                 DOMAIN_COMPACTION_THRESHOLD,
                 options);
+    }
+
+    private static Set<ColumnDescriptor> projectedPrimitiveDescriptors(List<Column> parquetColumns)
+    {
+        Set<ColumnDescriptor> descriptors = new HashSet<>();
+        for (Column column : parquetColumns) {
+            collectPrimitiveDescriptors(column.field(), descriptors);
+        }
+        return descriptors;
+    }
+
+    private static void collectPrimitiveDescriptors(Field field, Set<ColumnDescriptor> descriptors)
+    {
+        if (field instanceof PrimitiveField primitive) {
+            descriptors.add(primitive.getDescriptor());
+        }
+        else if (field instanceof GroupField group) {
+            for (Optional<Field> child : group.getChildren()) {
+                child.ifPresent(c -> collectPrimitiveDescriptors(c, descriptors));
+            }
+        }
+    }
+
+    /**
+     * ParquetReader passes only projected primitive paths into ColumnIndexFilter.
+     * Any predicate column outside that set would be treated as absent (all-null)
+     * and drop matching rows, so page-level pruning is only enabled when every
+     * constrained predicate column is projected.
+     */
+    private static boolean canUsePagePruning(
+            TupleDomain<ColumnDescriptor> parquetDomain,
+            Set<ColumnDescriptor> projectedDescriptors)
+    {
+        if (parquetDomain.isAll() || parquetDomain.isNone() || projectedDescriptors.isEmpty()) {
+            return false;
+        }
+        for (Map.Entry<ColumnDescriptor, Domain> entry : parquetDomain.getDomains().orElseThrow().entrySet()) {
+            if (!entry.getValue().isAll() && !projectedDescriptors.contains(entry.getKey())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * If ColumnIndexFilter narrows a row group's row ranges, ParquetReader
+     * requires an OffsetIndex for every projected primitive column in that row
+     * group. Strip the ColumnIndexStore on row groups where any projected column
+     * lacks an offset index so valid partially-indexed files read cleanly.
+     */
+    private static List<RowGroupInfo> disablePagePruningWhereOffsetIndexMissing(
+            List<RowGroupInfo> rowGroups,
+            Set<ColumnDescriptor> projectedDescriptors)
+            throws ParquetCorruptionException
+    {
+        boolean modified = false;
+        List<RowGroupInfo> result = new ArrayList<>(rowGroups.size());
+        for (RowGroupInfo rowGroup : rowGroups) {
+            if (rowGroup.columnIndexStore().isPresent() && !hasAllOffsetIndexes(rowGroup, projectedDescriptors)) {
+                result.add(new RowGroupInfo(rowGroup.prunedBlockMetadata(), rowGroup.fileRowOffset(), Optional.empty()));
+                modified = true;
+            }
+            else {
+                result.add(rowGroup);
+            }
+        }
+        return modified ? List.copyOf(result) : rowGroups;
+    }
+
+    private static boolean hasAllOffsetIndexes(RowGroupInfo rowGroup, Set<ColumnDescriptor> projectedDescriptors)
+            throws ParquetCorruptionException
+    {
+        for (ColumnDescriptor descriptor : projectedDescriptors) {
+            ColumnChunkMetadata chunk = rowGroup.prunedBlockMetadata().getColumnChunkMetaData(descriptor);
+            if (chunk == null || chunk.getOffsetIndexReference() == null) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static TupleDomain<ColumnDescriptor> parquetPredicate(

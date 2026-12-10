@@ -23,16 +23,22 @@ import io.trino.FeaturesConfig;
 import io.trino.block.BlockJsonSerde;
 import io.trino.metadata.BlockEncodingManager;
 import io.trino.metadata.InternalBlockEncodingSerde;
+import io.trino.parquet.reader.ParquetReader;
+import io.trino.parquet.writer.ParquetWriter;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures.FileColumn;
+import io.trino.plugin.hoglake.testing.PuffinDeletionVectorFixtures;
 import io.trino.simd.BlockEncodingSimdSupport;
+import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.EmptyPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
@@ -42,17 +48,31 @@ import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.Type;
 import io.trino.type.TypeDeserializer;
+import org.apache.parquet.format.BoundaryOrder;
+import org.apache.parquet.format.ColumnChunk;
+import org.apache.parquet.format.ColumnIndex;
+import org.apache.parquet.format.CompressionCodec;
+import org.apache.parquet.format.FileMetaData;
+import org.apache.parquet.format.OffsetIndex;
+import org.apache.parquet.format.PageHeader;
+import org.apache.parquet.format.PageLocation;
+import org.apache.parquet.format.PageType;
+import org.apache.parquet.format.Util;
 import org.apache.parquet.schema.MessageType;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -64,6 +84,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static java.lang.Math.toIntExact;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.MICROS;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.MILLIS;
@@ -364,6 +385,325 @@ class TestHoglakePredicatePushdown
                 schema,
                 getDescriptors(schema, schema),
                 TupleDomain.withColumnDomains(Map.of(uuid, Domain.notNull(UUID)))).isAll()).isTrue();
+    }
+
+    @Test
+    void testColumnIndexPrunesPagesWithinSurvivingRowGroup()
+            throws IOException
+    {
+        int pages = 10;
+        int rowsPerPage = 100;
+        int rowCount = pages * rowsPerPage;
+        byte[] file = multiPageNumbers(pages, rowsPerPage);
+        assertThat(ConnectorTestFixtures.rowGroupOffsets(file)).hasSize(1);
+
+        // Predicate matches only a middle page inside the single row group; page-level pruning
+        // must skip non-matching pages rather than reading all 1,000 rows.
+        HoglakePageSourceProvider provider = new HoglakePageSourceProvider(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, file)));
+        List<List<Object>> rows;
+        try (ConnectorPageSource source = provider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, rowCount, Optional.empty(), 0),
+                TABLE.withConstraint(TupleDomain.withColumnDomains(Map.of(NUMBER, Domain.singleValue(BIGINT, 550L)))),
+                Optional.empty(),
+                List.of(NUMBER, HoglakeColumnHandle.ROW_ID),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT)) {
+            rows = ConnectorTestFixtures.readAll(source, List.of(BIGINT, HoglakeColumnHandle.ROW_ID.type()));
+            assertThat(source.getMetrics().getMetrics()).containsKey(ParquetReader.COLUMN_INDEX_ROWS_FILTERED);
+        }
+        assertThat(rows).hasSize(rowsPerPage);
+        assertThat(rows).contains(List.of(550L, List.of(0L, 550L)));
+        assertThat(rows).allSatisfy(row -> {
+            long value = (Long) row.get(0);
+            assertThat(row.get(1)).isEqualTo(List.of(0L, value));
+        });
+
+        // With a deletion vector, file-relative row positions stay exact after skipping earlier pages.
+        String dvPath = "memory:///predicate.dv";
+        byte[] dv = PuffinDeletionVectorFixtures.deletionVector(PATH, 550L, 551L);
+        HoglakePageSourceProvider dvProvider = new HoglakePageSourceProvider(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, file, dvPath, dv)));
+        HoglakeSplit splitWithDv = new HoglakeSplit(0, PATH, file.length, rowCount, Optional.of(dvPath), 2, Optional.of("puffin-dv"));
+        try (ConnectorPageSource source = dvProvider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                splitWithDv,
+                TABLE.withConstraint(TupleDomain.withColumnDomains(Map.of(NUMBER, Domain.singleValue(BIGINT, 550L)))),
+                Optional.empty(),
+                List.of(NUMBER, HoglakeColumnHandle.ROW_ID),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT)) {
+            List<List<Object>> surviving = ConnectorTestFixtures.readAll(source, List.of(BIGINT, HoglakeColumnHandle.ROW_ID.type()));
+            assertThat(surviving).hasSize(rowsPerPage - 2);
+            assertThat(surviving).noneMatch(row -> row.getFirst().equals(550L) || row.getFirst().equals(551L));
+            assertThat(surviving).allSatisfy(row -> {
+                long value = (Long) row.get(0);
+                assertThat(row.get(1)).isEqualTo(List.of(0L, value));
+            });
+        }
+    }
+
+    @Test
+    void testDynamicFilterPrunesRowGroupsPagesAndSkipsUnfilteredCountFastPath()
+            throws IOException
+    {
+        byte[] file = timestampFile();
+        HoglakePageSourceProvider provider = new HoglakePageSourceProvider(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, file)));
+
+        // Selective dynamic filter prunes the first row group [-10, 0] and keeps only [10, 20].
+        DynamicFilter selective = staticDynamicFilter(TupleDomain.withColumnDomains(Map.of(TIMESTAMP, range(TIMESTAMP_MICROS, 10, 21))));
+        try (ConnectorPageSource source = provider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, 4, Optional.empty(), 0),
+                TABLE,
+                Optional.empty(),
+                List.of(NUMBER),
+                selective,
+                MemoryContext.NO_LIMIT)) {
+            assertThat(ConnectorTestFixtures.readAll(source, List.of(BIGINT)))
+                    .containsExactly(List.of(3L), List.of(4L));
+        }
+
+        // Empty columns with a selective dynamic filter must NOT take the unfiltered metadata count fast-path.
+        try (ConnectorPageSource source = provider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, 999, Optional.empty(), 0),
+                TABLE,
+                Optional.empty(),
+                List.of(),
+                selective,
+                MemoryContext.NO_LIMIT)) {
+            assertThat(source).isNotInstanceOf(HoglakeCountPageSource.class);
+            assertThat(ConnectorTestFixtures.readAll(source, List.of())).hasSize(2);
+        }
+
+        // A dynamic filter with TupleDomain.none() or disjoint with table constraint returns EmptyPageSource without reading storage.
+        HoglakePageSourceProvider failingFsProvider = new HoglakePageSourceProvider(_ -> {
+            throw new AssertionError("storage must not be opened when dynamic filter eliminates the split");
+        });
+        try (ConnectorPageSource noneSource = failingFsProvider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, 4, Optional.empty(), 0),
+                TABLE,
+                Optional.empty(),
+                List.of(NUMBER),
+                staticDynamicFilter(TupleDomain.none()),
+                MemoryContext.NO_LIMIT)) {
+            assertThat(noneSource).isInstanceOf(EmptyPageSource.class);
+        }
+        try (ConnectorPageSource disjointSource = failingFsProvider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, 4, Optional.empty(), 0),
+                TABLE.withConstraint(TupleDomain.withColumnDomains(Map.of(TIMESTAMP, range(TIMESTAMP_MICROS, -10, 0)))),
+                Optional.empty(),
+                List.of(NUMBER),
+                selective,
+                MemoryContext.NO_LIMIT)) {
+            assertThat(disjointSource).isInstanceOf(EmptyPageSource.class);
+        }
+
+        // Selective dynamic filter also enables page-level ColumnIndex pruning within a single row group.
+        int pages = 10;
+        int rowsPerPage = 100;
+        int rowCount = pages * rowsPerPage;
+        byte[] multiPage = multiPageNumbers(pages, rowsPerPage);
+        HoglakePageSourceProvider multiPageProvider = new HoglakePageSourceProvider(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, multiPage)));
+        DynamicFilter pageFilter = staticDynamicFilter(TupleDomain.withColumnDomains(Map.of(NUMBER, Domain.singleValue(BIGINT, 550L))));
+        try (ConnectorPageSource source = multiPageProvider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, multiPage.length, rowCount, Optional.empty(), 0),
+                TABLE,
+                Optional.empty(),
+                List.of(NUMBER),
+                pageFilter,
+                MemoryContext.NO_LIMIT)) {
+            List<List<Object>> rows = ConnectorTestFixtures.readAll(source, List.of(BIGINT));
+            assertThat(rows).hasSize(rowsPerPage);
+            assertThat(rows).contains(List.of(550L));
+            assertThat(source.getMetrics().getMetrics()).containsKey(ParquetReader.COLUMN_INDEX_ROWS_FILTERED);
+        }
+    }
+
+    @Test
+    void checkUnprojectedFilter()
+            throws IOException
+    {
+        byte[] file = multiPageNumbers(10, 100);
+        HoglakePageSourceProvider provider = new HoglakePageSourceProvider(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, file)));
+        try (ConnectorPageSource source = provider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, 1000, Optional.empty(), 0),
+                TABLE.withConstraint(TupleDomain.withColumnDomains(Map.of(NUMBER, Domain.singleValue(BIGINT, 550L)))),
+                Optional.empty(),
+                List.of(HoglakeColumnHandle.ROW_ID),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT)) {
+            assertThat(ConnectorTestFixtures.readAll(source, List.of(HoglakeColumnHandle.ROW_ID.type())))
+                    .contains(List.of(List.of(0L, 550L)));
+        }
+    }
+
+    @Test
+    void checkPartialOffsetIndexes()
+            throws IOException
+    {
+        byte[] file = multiPageNumbers(10, 100);
+        HoglakePageSourceProvider provider = new HoglakePageSourceProvider(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, file)));
+        try (ConnectorPageSource source = provider.createPageSource(
+                HoglakeTransactionHandle.INSTANCE,
+                ConnectorTestFixtures.session(),
+                new HoglakeSplit(PATH, file.length, 1000, Optional.empty(), 0),
+                TABLE.withConstraint(TupleDomain.withColumnDomains(Map.of(NUMBER, Domain.singleValue(BIGINT, 550L)))),
+                Optional.empty(),
+                List.of(NUMBER, new HoglakeColumnHandle("payload", 3, BIGINT, true)),
+                DynamicFilter.EMPTY,
+                MemoryContext.NO_LIMIT)) {
+            assertThat(ConnectorTestFixtures.readAll(source, List.of(BIGINT, BIGINT)))
+                    .contains(List.of(550L, 550L));
+        }
+    }
+
+    private static byte[] multiPageNumbers(int pages, int rowsPerPage)
+            throws IOException
+    {
+        MessageType schema = new MessageType(
+                "hoglake_test",
+                optional(INT64).id(1).named("number"),
+                optional(INT64).id(3).named("payload"));
+        ParquetWriterOptions options = ParquetWriterOptions.builder()
+                .setMaxRowGroupRowCount(pages * rowsPerPage * 2)
+                .setMaxPageValueCount(rowsPerPage)
+                .build();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ParquetWriter writer = new ParquetWriter(
+                out,
+                schema,
+                Map.of(List.of("number"), BIGINT, List.of("payload"), BIGINT),
+                options,
+                CompressionCodec.UNCOMPRESSED,
+                "hoglake-test",
+                Optional.empty(),
+                Optional.empty())) {
+            for (int page = 0; page < pages; page++) {
+                BlockBuilder builder = BIGINT.createFixedSizeBlockBuilder(rowsPerPage);
+                for (int i = 0; i < rowsPerPage; i++) {
+                    BIGINT.writeLong(builder, (long) page * rowsPerPage + i);
+                }
+                Block values = builder.build();
+                writer.write(new Page(rowsPerPage, values, values));
+            }
+        }
+        return attachColumnAndOffsetIndex(out.toByteArray(), pages, rowsPerPage);
+    }
+
+    private static byte[] attachColumnAndOffsetIndex(byte[] file, int expectedPages, int rowsPerPage)
+            throws IOException
+    {
+        int footerOffset = file.length - 8 - toIntExact(ConnectorTestFixtures.footerSize(file));
+        FileMetaData metadata = ConnectorTestFixtures.fileMetaData(file);
+        ColumnChunk chunk = metadata.getRow_groups().getFirst().getColumns().getFirst();
+        long chunkStart = chunk.getMeta_data().isSetDictionary_page_offset()
+                ? chunk.getMeta_data().getDictionary_page_offset()
+                : chunk.getMeta_data().getData_page_offset();
+        long chunkEnd = chunkStart + chunk.getMeta_data().getTotal_compressed_size();
+
+        List<PageLocation> pageLocations = new ArrayList<>();
+        List<Boolean> nullPages = new ArrayList<>();
+        List<ByteBuffer> minValues = new ArrayList<>();
+        List<ByteBuffer> maxValues = new ArrayList<>();
+        List<Long> nullCounts = new ArrayList<>();
+
+        long offset = chunkStart;
+        long firstRowIndex = 0;
+        while (offset < chunkEnd) {
+            ByteArrayInputStream in = new ByteArrayInputStream(file, toIntExact(offset), toIntExact(chunkEnd - offset));
+            int before = in.available();
+            PageHeader header = Util.readPageHeader(in);
+            int headerLength = before - in.available();
+            int totalPageSize = headerLength + header.getCompressed_page_size();
+            if (header.getType() == PageType.DATA_PAGE || header.getType() == PageType.DATA_PAGE_V2) {
+                int pageIndex = pageLocations.size();
+                pageLocations.add(new PageLocation(offset, totalPageSize, firstRowIndex));
+                nullPages.add(false);
+                minValues.add(ByteBuffer.wrap(littleEndianLong((long) pageIndex * rowsPerPage)));
+                maxValues.add(ByteBuffer.wrap(littleEndianLong((long) (pageIndex + 1) * rowsPerPage - 1)));
+                nullCounts.add(0L);
+                firstRowIndex += rowsPerPage;
+            }
+            offset += totalPageSize;
+        }
+        assertThat(pageLocations).hasSize(expectedPages);
+
+        ColumnIndex columnIndex = new ColumnIndex(nullPages, minValues, maxValues, BoundaryOrder.ASCENDING);
+        columnIndex.setNull_counts(nullCounts);
+        OffsetIndex offsetIndex = new OffsetIndex(pageLocations);
+
+        ByteArrayOutputStream columnIndexBytes = new ByteArrayOutputStream();
+        Util.writeColumnIndex(columnIndex, columnIndexBytes);
+        ByteArrayOutputStream offsetIndexBytes = new ByteArrayOutputStream();
+        Util.writeOffsetIndex(offsetIndex, offsetIndexBytes);
+
+        long columnIndexOffset = footerOffset;
+        long offsetIndexOffset = columnIndexOffset + columnIndexBytes.size();
+        chunk.setColumn_index_offset(columnIndexOffset);
+        chunk.setColumn_index_length(columnIndexBytes.size());
+        chunk.setOffset_index_offset(offsetIndexOffset);
+        chunk.setOffset_index_length(offsetIndexBytes.size());
+
+        ByteArrayOutputStream footerBytes = new ByteArrayOutputStream();
+        Util.writeFileMetaData(metadata, footerBytes);
+
+        ByteArrayOutputStream result = new ByteArrayOutputStream();
+        result.write(file, 0, footerOffset);
+        columnIndexBytes.writeTo(result);
+        offsetIndexBytes.writeTo(result);
+        footerBytes.writeTo(result);
+        result.write(ByteBuffer.allocate(4).order(LITTLE_ENDIAN).putInt(footerBytes.size()).array());
+        result.write(file, file.length - 4, 4);
+        return result.toByteArray();
+    }
+
+    private static DynamicFilter staticDynamicFilter(TupleDomain<ColumnHandle> predicate)
+    {
+        return new DynamicFilter()
+        {
+            @Override
+            public Set<ColumnHandle> getColumnsCovered()
+            {
+                return predicate.getDomains().map(Map::keySet).orElse(Set.of());
+            }
+
+            @Override
+            public CompletableFuture<?> isBlocked()
+            {
+                return NOT_BLOCKED;
+            }
+
+            @Override
+            public boolean isComplete()
+            {
+                return true;
+            }
+
+            @Override
+            public boolean isAwaitable()
+            {
+                return false;
+            }
+
+            @Override
+            public TupleDomain<ColumnHandle> getCurrentPredicate()
+            {
+                return predicate;
+            }
+        };
     }
 
     private static Domain range(Type type, long lower, long upper)

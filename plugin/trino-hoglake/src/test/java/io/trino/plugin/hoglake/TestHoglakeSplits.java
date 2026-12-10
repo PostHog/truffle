@@ -75,8 +75,10 @@ class TestHoglakeSplits
         assertThat(paired.path()).isEqualTo("s3://lake/t/b.parquet");
         assertThat(paired.deleteFilePath()).contains("s3://lake/t/b.dv");
         assertThat(paired.deleteFileFormat()).contains("puffin-dv");
+        assertThat(paired.deleteFileSizeBytes()).isEqualTo(OptionalLong.of(64));
         assertThat(paired.deleteCount()).isEqualTo(3);
         assertThat(paired.recordCount()).isEqualTo(17);
+        assertThat(bare.deleteFileSizeBytes()).isEmpty();
     }
 
     /**
@@ -153,7 +155,7 @@ class TestHoglakeSplits
     @Test
     void fileNoLargerThanTheTargetIsOneWholeFileSplit()
     {
-        for (long size : new long[] {0, 1, TARGET - 1, TARGET}) {
+        for (long size : new long[] {0, 1, TARGET / 2, TARGET - 1, TARGET}) {
             HoglakeDtos.DataFile file = new HoglakeDtos.DataFile(10, "s3://lake/t/small.parquet", "parquet", 25, size, 321L, 0, "provided", 3);
             List<HoglakeSplit> splits = HoglakeSplitManager.toSplits(List.of(new HoglakeDtos.ScanFile(file, null)), TARGET);
 
@@ -163,7 +165,13 @@ class TestHoglakeSplits
             assertThat(split.length()).isEqualTo(size);
             assertThat(split.wholeFile()).isTrue();
             assertThat(split.recordCount()).isEqualTo(25);
-            assertThat(split.getSplitWeight()).isEqualTo(SplitWeight.standard());
+            assertThat(split.getSplitWeight()).isEqualTo(HoglakeSplitManager.splitWeight(size, TARGET));
+            if (size == TARGET) {
+                assertThat(split.getSplitWeight()).isEqualTo(SplitWeight.standard());
+            }
+            else if (size <= 1) {
+                assertThat(split.getSplitWeight()).isEqualTo(SplitWeight.fromProportion(0.05));
+            }
             assertThat(split.getAffinityKey()).isEmpty();
             assertThat(split.footerSize()).isEqualTo(OptionalLong.of(321));
         }
@@ -256,6 +264,7 @@ class TestHoglakeSplits
             assertThat(split.deleteFilePath()).contains("s3://lake/t/b.dv");
             assertThat(split.deleteCount()).isEqualTo(3);
             assertThat(split.deleteFileFormat()).contains("puffin-dv");
+            assertThat(split.deleteFileSizeBytes()).isEqualTo(OptionalLong.of(64));
             assertThat(split.footerSize()).isEmpty();
             assertThat(split.recordCount()).isEqualTo(17);
         });
@@ -409,6 +418,11 @@ class TestHoglakeSplits
             assertThat(deserialized.getAffinityKey()).isEqualTo(split.getAffinityKey()).isPresent();
             assertThat(deserialized.recordCount()).isEqualTo(split.recordCount()).isNotNegative();
         }
+
+        // An older coordinator omitting deleteFileSizeBytes deserializes cleanly with OptionalLong.empty().
+        HoglakeSplit dvSplit = splits.getLast();
+        String withoutDeleteSize = codec.toJson(dvSplit).replace("\"deleteFileSizeBytes\" : 64,", "").replace("\"deleteFileSizeBytes\":64,", "");
+        assertThat(codec.fromJson(withoutDeleteSize).deleteFileSizeBytes()).isEmpty();
     }
 
     @Test

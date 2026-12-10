@@ -119,6 +119,7 @@ import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -134,6 +135,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_ACCESS_KEY_PROPERTY;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_EXCLUSIVE_CREATE_PROPERTY;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_SECRET_KEY_PROPERTY;
@@ -175,6 +177,12 @@ final class HoglakeDedicatedReadPath
     private static final Pattern COMMIT_ROUTE = Pattern.compile("/namespaces/([^/]+)/tables/([^/]+)/commit");
     private static final Pattern NON_NEGATIVE_INTEGER = Pattern.compile("0|[1-9][0-9]*");
     private static final Pattern POSITIVE_INTEGER = Pattern.compile("[1-9][0-9]*");
+    private static final int MAX_STATS_FIELDS = HoglakeClient.MAX_PINNED_STATS_FIELDS;
+    private static final Set<String> ALLOWED_PINNED_INCLUDES = ImmutableSet.of(
+            "column_stats",
+            "split_offsets",
+            "column_stats,split_offsets",
+            "split_offsets,column_stats");
     private static final ObjectMapper FRAGMENT_MAPPER = new ObjectMapper();
 
     private final HoglakeReadSessionVerifier verifier;
@@ -183,7 +191,7 @@ final class HoglakeDedicatedReadPath
     private final String basePath;
     private final Duration requestTimeout;
     private final HttpClient httpClient;
-    private final TrinoFileSystemFactory sessionFileSystems;
+    private final DedicatedSessionFileSystemFactory sessionFileSystems;
     private final ConnectorSplitManager splitManager;
     private final ConnectorPageSourceProvider pageSourceProvider;
     private final ConnectorPageSinkProvider pageSinkProvider;
@@ -279,7 +287,7 @@ final class HoglakeDedicatedReadPath
                 scope);
         this.splitManager = new DedicatedSplitManager();
         // Disable footer and data caches so workers never share state across callers.
-        this.pageSourceProvider = new DedicatedPageSourceProvider(verifier, new HoglakePageSourceProvider(sessionFileSystems), scope);
+        this.pageSourceProvider = new DedicatedPageSourceProvider(verifier, new HoglakePageSourceProvider(sessionFileSystems), sessionFileSystems, scope);
         this.pageSinkProvider = new DedicatedPageSinkProvider(
                 verifier,
                 new HoglakePageSinkProvider(sessionFileSystems, trinoVersion, pageSorter),
@@ -514,7 +522,7 @@ final class HoglakeDedicatedReadPath
 
                 Matcher scanMatch = SCAN_ROUTE.matcher(suffix);
                 if (scanMatch.matches()) {
-                    if (!isAllowedLocalNamespaceSegment(scanMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(scanMatch.group(2)) || !isValidPinnedScanQuery(rawQuery)) {
+                    if (!isAllowedLocalNamespaceSegment(scanMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(scanMatch.group(2)) || !isValidPinnedScanQuery(rawQuery, false)) {
                         throw requestDenied();
                     }
                     return;
@@ -671,17 +679,24 @@ final class HoglakeDedicatedReadPath
         return !lower.contains("%2f") && !lower.contains("%5c");
     }
 
-    private static boolean isValidPinnedScanQuery(String rawQuery)
+    static boolean isValidPinnedScanQuery(String rawQuery)
+    {
+        return isValidPinnedScanQuery(rawQuery, true);
+    }
+
+    private static boolean isValidPinnedScanQuery(String rawQuery, boolean allowPlanningIncludes)
     {
         if (rawQuery == null || rawQuery.isEmpty()) {
             return false;
         }
         String[] pairs = rawQuery.split("&", -1);
-        if (pairs.length != 2) {
+        if (pairs.length < 2 || pairs.length > (allowPlanningIncludes ? 4 : 2)) {
             return false;
         }
         String snapshotValue = null;
         String tableUuidValue = null;
+        String includeValue = null;
+        String statsFieldsValue = null;
         for (String pair : pairs) {
             int separator = pair.indexOf('=');
             if (separator <= 0 || separator >= pair.length() - 1) {
@@ -701,6 +716,18 @@ final class HoglakeDedicatedReadPath
                 }
                 tableUuidValue = value;
             }
+            else if (allowPlanningIncludes && name.equals("include")) {
+                if (includeValue != null) {
+                    return false;
+                }
+                includeValue = value;
+            }
+            else if (allowPlanningIncludes && name.equals("stats_fields")) {
+                if (statsFieldsValue != null) {
+                    return false;
+                }
+                statsFieldsValue = value;
+            }
             else {
                 return false;
             }
@@ -719,7 +746,47 @@ final class HoglakeDedicatedReadPath
         catch (NumberFormatException _) {
             return false;
         }
-        return isCanonicalUuid(tableUuidValue);
+        if (!isCanonicalUuid(tableUuidValue)) {
+            return false;
+        }
+        if (includeValue != null && !ALLOWED_PINNED_INCLUDES.contains(includeValue)) {
+            return false;
+        }
+        if (statsFieldsValue != null) {
+            boolean includesColumnStats = includeValue != null
+                    && (includeValue.equals("column_stats")
+                    || includeValue.equals("column_stats,split_offsets")
+                    || includeValue.equals("split_offsets,column_stats"));
+            if (!includesColumnStats || !isValidStatsFields(statsFieldsValue)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidStatsFields(String value)
+    {
+        String[] parts = value.split(",", -1);
+        if (parts.length == 0 || parts.length > MAX_STATS_FIELDS) {
+            return false;
+        }
+        Set<Long> seen = new HashSet<>();
+        for (String part : parts) {
+            if (!POSITIVE_INTEGER.matcher(part).matches()) {
+                return false;
+            }
+            long fieldId;
+            try {
+                fieldId = Long.parseLong(part);
+            }
+            catch (NumberFormatException _) {
+                return false;
+            }
+            if (fieldId <= 0 || !seen.add(fieldId)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isCanonicalUuid(String value)
@@ -974,6 +1041,9 @@ final class HoglakeDedicatedReadPath
             Optional<String> deletePath = deleteFile == null ? Optional.empty() : Optional.of(deleteFile.path());
             long deleteCount = deleteFile == null ? 0 : deleteFile.deleteCount();
             Optional<String> deleteFormat = deleteFile == null ? Optional.empty() : Optional.ofNullable(deleteFile.fileFormat());
+            OptionalLong deleteFileSizeBytes = deleteFile == null || deleteFile.fileSizeBytes() <= 0
+                    ? OptionalLong.empty()
+                    : OptionalLong.of(deleteFile.fileSizeBytes());
 
             // Leave recordCount negative so count queries always read the Parquet file.
             HoglakeSplit wholeFile = new HoglakeSplit(
@@ -984,6 +1054,7 @@ final class HoglakeDedicatedReadPath
                     deletePath,
                     deleteCount,
                     deleteFormat,
+                    deleteFileSizeBytes,
                     0,
                     dataFile.fileSizeBytes(),
                     SplitWeight.standard(),
@@ -991,7 +1062,11 @@ final class HoglakeDedicatedReadPath
                     Optional.empty());
             long fileSizeBytes = dataFile.fileSizeBytes();
             if (fileSizeBytes <= maxSplitSize) {
-                splits.add(wholeFile);
+                splits.add(wholeFile.withRange(
+                        0,
+                        fileSizeBytes,
+                        HoglakeSplitManager.splitWeight(fileSizeBytes, maxSplitSize),
+                        Optional.empty()));
                 continue;
             }
             for (HoglakeSplitManager.ByteRange range : HoglakeSplitManager.planRanges(fileSizeBytes, footerSize, dataFile.splitOffsets(), maxSplitSize)) {
@@ -1018,6 +1093,7 @@ final class HoglakeDedicatedReadPath
                 split.deleteFilePath(),
                 split.deleteCount(),
                 split.deleteFileFormat(),
+                split.deleteFileSizeBytes(),
                 split.start(),
                 split.length(),
                 split.splitWeight(),
@@ -1153,12 +1229,31 @@ final class HoglakeDedicatedReadPath
                 return new FixedSplitSource(ImmutableList.of());
             }
 
-            List<HoglakeDtos.ScanFile> scanFiles = discover(() -> reader.clientFor(session, handle.remote())
-                    .scanPinned(handle.schemaName(), handle.tableName(), handle.snapshotId(), handle.tableUuid()));
+            Set<Long> statsFields = handle.remote()
+                    ? HoglakeFilePruner.prunableFieldIds(handle.constraint()).stream()
+                      .filter(id -> id > 0)
+                      .collect(toImmutableSet())
+                    : ImmutableSet.of();
+            List<HoglakeDtos.ScanFile> scanFiles = discover(() -> {
+                HoglakeClient client = reader.clientFor(session, handle.remote());
+                if (handle.remote()) {
+                    return client.planningScanPinned(
+                            handle.schemaName(),
+                            handle.tableName(),
+                            handle.snapshotId(),
+                            handle.tableUuid(),
+                            statsFields);
+                }
+                return client.scanPinned(
+                        handle.schemaName(),
+                        handle.tableName(),
+                        handle.snapshotId(),
+                        handle.tableUuid());
+            });
 
             HoglakeReadSessionContext context = reader.context();
 
-            // Validate every returned file and deletion vector before emitting any split.
+            // Validate every returned file and deletion vector before pruning or emitting any split.
             for (HoglakeDtos.ScanFile file : scanFiles) {
                 if (file == null || file.dataFile() == null) {
                     throw scope.tableDenied(handle.remote());
@@ -1171,10 +1266,16 @@ final class HoglakeDedicatedReadPath
                 HoglakeDtos.DeleteFile deleteFile = file.deleteFile();
                 if (deleteFile != null) {
                     scope.requireLocation(context, deleteFile.path(), handle.remote());
-                    if (deleteFile.dataFileId() != dataFile.dataFileId()) {
+                    if (deleteFile.dataFileId() != dataFile.dataFileId() || deleteFile.fileSizeBytes() < 0) {
                         throw scope.tableDenied(handle.remote());
                     }
                 }
+            }
+
+            if (handle.remote() && !statsFields.isEmpty()) {
+                scanFiles = scanFiles.stream()
+                        .filter(file -> HoglakeFilePruner.mayContain(handle.constraint(), file.dataFile()))
+                        .toList();
             }
 
             long maxSplitSize = HoglakeSessionProperties.getMaxSplitSize(session).toBytes();
@@ -2194,13 +2295,19 @@ final class HoglakeDedicatedReadPath
             implements ConnectorPageSourceProvider
     {
         private final HoglakeReadSessionVerifier verifier;
-        private final ConnectorPageSourceProvider delegate;
+        private final HoglakePageSourceProvider delegate;
+        private final DedicatedSessionFileSystemFactory sessionFileSystems;
         private final Scope scope;
 
-        private DedicatedPageSourceProvider(HoglakeReadSessionVerifier verifier, ConnectorPageSourceProvider delegate, Scope scope)
+        private DedicatedPageSourceProvider(
+                HoglakeReadSessionVerifier verifier,
+                HoglakePageSourceProvider delegate,
+                DedicatedSessionFileSystemFactory sessionFileSystems,
+                Scope scope)
         {
             this.verifier = requireNonNull(verifier, "verifier is null");
             this.delegate = requireNonNull(delegate, "delegate is null");
+            this.sessionFileSystems = requireNonNull(sessionFileSystems, "sessionFileSystems is null");
             this.scope = requireNonNull(scope, "scope is null");
         }
 
@@ -2237,7 +2344,8 @@ final class HoglakeDedicatedReadPath
                         tableCredentials,
                         columns,
                         dynamicFilter,
-                        memoryContext);
+                        memoryContext,
+                        () -> sessionFileSystems.create(context));
                 return HoglakeStorageRedaction.redactPageSource(pageSource, HoglakeDedicatedReadPath::storageDenial);
             }
             catch (RuntimeException failure) {
@@ -2267,7 +2375,11 @@ final class HoglakeDedicatedReadPath
         @Override
         public TrinoFileSystem create(ConnectorIdentity identity)
         {
-            HoglakeReadSessionContext context = verifier.verify(identity);
+            return create(verifier.verify(identity));
+        }
+
+        private TrinoFileSystem create(HoglakeReadSessionContext context)
+        {
             StorageSession storage = context.storage();
             ImmutableMap.Builder<String, String> credentials = ImmutableMap.<String, String>builder()
                     .put(EXTRA_CREDENTIALS_ACCESS_KEY_PROPERTY, storage.accessKeyId())

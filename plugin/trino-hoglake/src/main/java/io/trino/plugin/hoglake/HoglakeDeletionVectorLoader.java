@@ -99,21 +99,35 @@ final class HoglakeDeletionVectorLoader
                     "Unsupported hoglake deletion vector format '%s' for %s (only '%s' is supported)"
                             .formatted(format.get(), sanitizedPath, HoglakeDeletionVector.PUFFIN_DELETION_VECTOR_FORMAT));
         }
-        TrinoInputFile inputFile = fileSystem.newInputFile(Location.of(path));
+        TrinoInputFile inputFile;
         long length;
-        try {
-            length = inputFile.length();
+        if (split.deleteFileSizeBytes().isPresent()) {
+            length = split.deleteFileSizeBytes().orElseThrow();
+            if (length < 0 || length > MAX_DELETION_VECTOR_BYTES) {
+                log.debug("hoglake deletion vector %s is %d bytes, outside limit %d", path, length, MAX_DELETION_VECTOR_BYTES);
+                throw new TrinoException(
+                        HOGLAKE_DELETION_VECTOR_NOT_FOUND,
+                        "hoglake deletion vector %s is %d bytes, outside the 0-to-%d-byte limit this connector reads"
+                                .formatted(sanitizedPath, length, MAX_DELETION_VECTOR_BYTES));
+            }
+            inputFile = fileSystem.newInputFile(Location.of(path), length);
         }
-        catch (IOException e) {
-            log.debug(e, "Failed to read hoglake deletion vector %s", path);
-            throw new TrinoException(HOGLAKE_DELETION_VECTOR_NOT_FOUND, "Failed to read hoglake deletion vector " + sanitizedPath, e);
-        }
-        if (length < 0 || length > MAX_DELETION_VECTOR_BYTES) {
-            log.debug("hoglake deletion vector %s is %d bytes, outside limit %d", path, length, MAX_DELETION_VECTOR_BYTES);
-            throw new TrinoException(
-                    HOGLAKE_DELETION_VECTOR_NOT_FOUND,
-                    "hoglake deletion vector %s is %d bytes, outside the 0-to-%d-byte limit this connector reads"
-                            .formatted(sanitizedPath, length, MAX_DELETION_VECTOR_BYTES));
+        else {
+            inputFile = fileSystem.newInputFile(Location.of(path));
+            try {
+                length = inputFile.length();
+            }
+            catch (IOException e) {
+                log.debug(e, "Failed to read hoglake deletion vector %s", path);
+                throw new TrinoException(HOGLAKE_DELETION_VECTOR_NOT_FOUND, "Failed to read hoglake deletion vector " + sanitizedPath, e);
+            }
+            if (length < 0 || length > MAX_DELETION_VECTOR_BYTES) {
+                log.debug("hoglake deletion vector %s is %d bytes, outside limit %d", path, length, MAX_DELETION_VECTOR_BYTES);
+                throw new TrinoException(
+                        HOGLAKE_DELETION_VECTOR_NOT_FOUND,
+                        "hoglake deletion vector %s is %d bytes, outside the 0-to-%d-byte limit this connector reads"
+                                .formatted(sanitizedPath, length, MAX_DELETION_VECTOR_BYTES));
+            }
         }
         LocalMemoryContext inputMemory = resources.allocation().newLocalMemoryContext("hoglake_deletion_vector_input");
         inputMemory.setBytes(sizeOfByteArray(toIntExact(length)));
