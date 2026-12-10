@@ -96,6 +96,7 @@ public class HoglakeClient
 
     private static final String COLUMN_STATS = "column_stats";
     private static final String SPLIT_OFFSETS = "split_offsets";
+    public static final int MAX_PINNED_STATS_FIELDS = 256;
 
     // The detail of the catalog's 422 for an include value it does not
     // know (Routes.parseScanIncludes), e.g.
@@ -589,10 +590,33 @@ public class HoglakeClient
      */
     public List<HoglakeDtos.ScanFile> planningScan(String namespace, String table, long snapshot, Set<Long> statsFields)
     {
+        return planningScan(namespace, table, snapshot, Optional.empty(), statsFields);
+    }
+
+    /**
+     * Pinned planning scan for remote served tables: pins {@code snapshot} and
+     * {@code table_uuid} while requesting row-group offsets and, when
+     * {@code statsFields} is non-empty (and within {@link #MAX_PINNED_STATS_FIELDS}),
+     * per-file column bounds for those positive field ids.
+     */
+    public List<HoglakeDtos.ScanFile> planningScanPinned(String namespace, String table, long snapshot, String tableUuid, Set<Long> statsFields)
+    {
+        checkArgument(snapshot >= 0, "snapshot must be non-negative: %s", snapshot);
+        checkArgument(tableUuid != null && !tableUuid.isBlank(), "tableUuid must be non-blank");
+        requireNonNull(statsFields, "statsFields is null");
+        for (Long fieldId : statsFields) {
+            checkArgument(fieldId != null && fieldId > 0, "statsField must be positive: %s", fieldId);
+        }
+        Set<Long> boundedStatsFields = statsFields.size() <= MAX_PINNED_STATS_FIELDS ? statsFields : Set.of();
+        return planningScan(namespace, table, snapshot, Optional.of(tableUuid), boundedStatsFields);
+    }
+
+    private List<HoglakeDtos.ScanFile> planningScan(String namespace, String table, long snapshot, Optional<String> tableUuid, Set<Long> statsFields)
+    {
         boolean columnStats = !statsFields.isEmpty() && columnStatsSupport.shouldRequest();
         boolean splitOffsets = splitOffsetsSupport.shouldRequest();
         while (true) {
-            URI uri = URI.create(baseUri + tablePath(namespace, table, planningQuery(snapshot, columnStats ? statsFields : Set.of(), splitOffsets)));
+            URI uri = URI.create(baseUri + tablePath(namespace, table, planningQuery(snapshot, tableUuid, columnStats ? statsFields : Set.of(), splitOffsets)));
             HttpResponse<String> response = fetch(uri, requestTimeout, true);
             Set<String> unknown = unknownIncludes(response);
             boolean retry = false;
@@ -619,7 +643,7 @@ public class HoglakeClient
         }
     }
 
-    private static String planningQuery(long snapshot, Set<Long> statsFields, boolean splitOffsets)
+    private static String planningQuery(long snapshot, Optional<String> tableUuid, Set<Long> statsFields, boolean splitOffsets)
     {
         List<String> includes = new ArrayList<>();
         if (!statsFields.isEmpty()) {
@@ -629,6 +653,9 @@ public class HoglakeClient
             includes.add(SPLIT_OFFSETS);
         }
         String query = "/scan?snapshot=" + snapshot;
+        if (tableUuid.isPresent()) {
+            query += "&table_uuid=" + encode(tableUuid.get());
+        }
         if (!includes.isEmpty()) {
             query += "&include=" + String.join(",", includes);
         }

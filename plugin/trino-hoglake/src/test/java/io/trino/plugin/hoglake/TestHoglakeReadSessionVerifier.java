@@ -250,6 +250,65 @@ final class TestHoglakeReadSessionVerifier
     }
 
     @Test
+    void testVerifiedTokenCacheHitExpiryJwksRotationAndTamperedRejection()
+    {
+        long base = NOW.getEpochSecond();
+        AtomicLong nowSeconds = new AtomicLong(base);
+        HoglakeReadSessionVerifier cachedVerifier = verifier(new AdjustableClock(nowSeconds, ZoneOffset.UTC));
+
+        Map<String, Object> claims = validClaims();
+        claims.put("nbf", base - 1);
+        claims.put("iat", base - 1);
+        claims.put("exp", base + 60);
+        aws(claims).put("expires_at", base + 120);
+        claims.put("session_deadline", base + 180);
+        String jwt = token(key, KID, claims);
+
+        // First verify performs ECDSA signature check; repeated verifies hit the cache.
+        HoglakeReadSessionContext first = cachedVerifier.verify(session(USER, PRINCIPAL, jwt));
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(1L);
+        HoglakeReadSessionContext second = cachedVerifier.verify(session(USER, PRINCIPAL, jwt));
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(1L);
+        assertThat(second.catalog()).isEqualTo(first.catalog());
+        assertThat(second.user()).isEqualTo(USER);
+        assertThat(second.token()).isEqualTo(jwt);
+
+        // Same principal with another user in the same database still hits the cache and reflects the caller's user.
+        HoglakeReadSessionContext sameDb = cachedVerifier.verify(session("example.other_alice", PRINCIPAL, jwt));
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(1L);
+        assertThat(sameDb.user()).isEqualTo("example.other_alice");
+
+        // Identity mismatch on a cached token is still rejected without leaking authority.
+        assertAuthorityDenied(() -> cachedVerifier.verify(session("example.bob", "example.bob", jwt)), jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+        assertAuthorityDenied(() -> cachedVerifier.verify(session("other.alice", PRINCIPAL, jwt)), jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+
+        // Tampered signature is always rejected and never cached.
+        String tampered = jwt.substring(0, jwt.length() - 2) + (jwt.endsWith("AA") ? "BB" : "AA");
+        assertAuthorityDenied(() -> cachedVerifier.verify(session(USER, PRINCIPAL, tampered)), tampered, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+        assertAuthorityDenied(() -> cachedVerifier.verify(session(USER, PRINCIPAL, tampered)), tampered, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+
+        // Advancing clock to exp bypasses the cache; advancing past aws.expires_at rejects immediately.
+        long verificationsBeforeExpiry = cachedVerifier.signatureVerificationCount();
+        nowSeconds.set(base + 60);
+        assertThat(cachedVerifier.verify(session(USER, PRINCIPAL, jwt)).catalog()).isEqualTo(CATALOG);
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(verificationsBeforeExpiry + 1);
+        nowSeconds.set(base + 120);
+        assertAuthorityDenied(() -> cachedVerifier.verify(session(USER, PRINCIPAL, jwt)), jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+
+        // Reset clock inside the valid window, warm the cache, then rotate JWKS removing the signing key.
+        nowSeconds.set(base);
+        assertThat(cachedVerifier.verify(session(USER, PRINCIPAL, jwt)).catalog()).isEqualTo(CATALOG);
+        long verificationsBeforeRotation = cachedVerifier.signatureVerificationCount();
+        assertThat(cachedVerifier.verify(session(USER, PRINCIPAL, jwt)).catalog()).isEqualTo(CATALOG);
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(verificationsBeforeRotation);
+
+        KeyPair replacementKey = keyPair();
+        writeJwks(jwksFile, replacementKey, "rotated-key");
+        ticker.addAndGet(SECONDS.toNanos(30));
+        assertAuthorityDenied(() -> cachedVerifier.verify(session(USER, PRINCIPAL, jwt)), jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+    }
+
+    @Test
     void testLegacyProfilesRejectedByDedicatedVerifier()
     {
         Map<String, Object> plainClaims = claims(CATALOG, PRINCIPAL, "fixture_3", NOW);

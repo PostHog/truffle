@@ -18,10 +18,14 @@ import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
+import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.plugin.hoglake.HoglakeReadSessionContext.Placement;
 import io.trino.plugin.hoglake.HoglakeReadSessionContext.StorageGrant;
 import io.trino.plugin.hoglake.HoglakeReadSessionContext.StorageSession;
@@ -36,6 +40,8 @@ import java.nio.file.Path;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.ECFieldFp;
@@ -44,6 +50,8 @@ import java.security.spec.ECParameterSpec;
 import java.security.spec.ECPoint;
 import java.security.spec.ECPublicKeySpec;
 import java.time.Clock;
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
@@ -51,6 +59,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
@@ -63,6 +72,7 @@ import static io.trino.plugin.hoglake.HoglakeSharedConfig.MAX_TOKEN_BYTES;
 import static io.trino.plugin.hoglake.HoglakeSharedConfig.MAX_VERIFICATION_FILE_BYTES;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
@@ -86,6 +96,8 @@ final class HoglakeReadSessionVerifier
     private static final int MAX_TEAMS = 200;
     private static final long DEFAULT_MAX_LIFETIME_SECONDS = 900;
     private static final long RELOAD_NANOS = SECONDS.toNanos(30);
+    private static final long MAX_VERIFIED_CACHE_SIZE = 4_096;
+    private static final Duration VERIFIED_CACHE_TTL = Duration.ofSeconds(60);
     private static final UUID NIL_UUID = new UUID(0, 0);
     private static final Pattern BASE64URL = Pattern.compile("[A-Za-z0-9_-]+");
     private static final Pattern CATALOG = Pattern.compile("[a-z0-9][a-z0-9_-]{0,62}");
@@ -107,8 +119,10 @@ final class HoglakeReadSessionVerifier
     private final long maxLifetimeSeconds;
     private final Clock clock;
     private final LongSupplier ticker;
+    private final Cache<TokenDigest, VerifiedToken> verifiedCache;
+    private final AtomicLong signatureVerifications = new AtomicLong();
     private volatile Map<String, PublicKey> keys;
-    private long lastReload;
+    private volatile long nextReloadNanos;
 
     HoglakeReadSessionVerifier(
             String issuer,
@@ -196,7 +210,19 @@ final class HoglakeReadSessionVerifier
             this.clock = clock;
             this.ticker = ticker;
             this.keys = readKeys(true);
-            this.lastReload = ticker.getAsLong();
+            this.nextReloadNanos = ticker.getAsLong() + RELOAD_NANOS;
+            this.verifiedCache = EvictableCacheBuilder.newBuilder()
+                    .maximumSize(MAX_VERIFIED_CACHE_SIZE)
+                    .expireAfterWrite(VERIFIED_CACHE_TTL)
+                    .ticker(new Ticker()
+                    {
+                        @Override
+                        public long read()
+                        {
+                            return ticker.getAsLong();
+                        }
+                    })
+                    .build();
         }
         catch (Exception _) {
             // Do not expose file paths or parser causes in configuration failures.
@@ -256,6 +282,25 @@ final class HoglakeReadSessionVerifier
             require(identity != null);
             String token = identity.getExtraCredentials().get(SESSION_TOKEN);
             require(token != null && !token.isEmpty() && token.length() <= MAX_TOKEN_BYTES);
+
+            reloadIfDue();
+            Map<String, PublicKey> currentKeys = keys;
+            TokenDigest digest = TokenDigest.of(token);
+            VerifiedToken cached = verifiedCache.getIfPresent(digest);
+            if (cached != null) {
+                long now = clock.instant().getEpochSecond();
+                if (cached.verifiedWithKeys() == currentKeys
+                        && now >= cached.issuedAt()
+                        && now < Math.min(cached.expiresAt(), cached.storage().expiresAt())) {
+                    require(identity.getPrincipal().isPresent());
+                    require(cached.principal().equals(identity.getPrincipal().orElseThrow().getName()));
+                    String user = identity.getUser();
+                    require(sameDatabase(cached.principal(), user));
+                    return cached.toContext(token, user);
+                }
+                verifiedCache.invalidate(digest);
+            }
+
             String[] segments = token.split("\\.", -1);
             require(segments.length == 3);
             for (String segment : segments) {
@@ -271,11 +316,11 @@ final class HoglakeReadSessionVerifier
             // Reject headers that inject keys or alter compact payload encoding.
             require(!header.has("jku") && !header.has("jwk") && !header.has("x5u") && !header.has("b64"));
 
-            reloadIfDue();
-            PublicKey key = keys.get(keyId);
+            PublicKey key = currentKeys.get(keyId);
             require(key != null);
             byte[] signature = decode(segments[2], 64);
             require(signature.length == 64);
+            signatureVerifications.incrementAndGet();
             Signature verifier = Signature.getInstance("SHA256withECDSAinP1363Format");
             verifier.initVerify(key);
             verifier.update((segments[0] + "." + segments[1]).getBytes(US_ASCII));
@@ -321,29 +366,40 @@ final class HoglakeReadSessionVerifier
             long expiry = positiveSeconds(claims, "exp");
             long sessionDeadline = positiveSeconds(claims, "session_deadline");
             StorageSession storage = storageSession(claims.get("aws"));
-            validateTimes(issued, notBefore, expiry, storage.expiresAt(), sessionDeadline);
+            long now = validateTimes(issued, notBefore, expiry, storage.expiresAt(), sessionDeadline);
 
             Placement placement = placement(claims.get("rtg"));
             List<StorageGrant> grants = validateGrants(claims.get("grants"), primaryCatalog, placement, storage.region(), teamIds, writable);
-            return new HoglakeReadSessionContext(
+            VerifiedToken verified = new VerifiedToken(
+                    currentKeys,
                     primaryCatalog,
-                    token,
                     principal,
-                    user,
                     organization,
                     sessionId,
                     generation,
+                    issued,
+                    expiry,
                     sessionDeadline,
                     teamIds,
                     placement,
                     storage,
                     grants,
                     writable);
+            if (keys == currentKeys && now >= issued && now < Math.min(expiry, storage.expiresAt())) {
+                verifiedCache.get(digest, () -> verified);
+            }
+            return verified.toContext(token, user);
         }
         catch (Exception _) {
             // Refuse without exposing the JWT, claim values, or parser causes.
             throw authorityDenied();
         }
+    }
+
+    @VisibleForTesting
+    long signatureVerificationCount()
+    {
+        return signatureVerifications.get();
     }
 
     /**
@@ -469,7 +525,7 @@ final class HoglakeReadSessionVerifier
         return new StorageSession(accessKeyId, secretAccessKey, sessionToken, region, expiresAt);
     }
 
-    private void validateTimes(long issued, long notBefore, long expiry, long awsExpiry, long sessionDeadline)
+    private long validateTimes(long issued, long notBefore, long expiry, long awsExpiry, long sessionDeadline)
     {
         require(notBefore <= issued && issued < expiry && expiry <= awsExpiry && awsExpiry <= sessionDeadline);
         long lifetime = Math.subtractExact(expiry, issued);
@@ -483,6 +539,7 @@ final class HoglakeReadSessionVerifier
         if (issued > now) {
             require(Math.subtractExact(issued, now) <= skewSeconds);
         }
+        return now;
     }
 
     private Placement placement(JsonNode route)
@@ -624,16 +681,28 @@ final class HoglakeReadSessionVerifier
                 principal.substring(0, principalSeparator).equals(user.substring(0, userSeparator));
     }
 
-    private synchronized void reloadIfDue()
+    private void reloadIfDue()
     {
         long now = ticker.getAsLong();
-        if (now - lastReload < RELOAD_NANOS) {
+        if (now - nextReloadNanos < 0) {
             return;
         }
-        lastReload = now;
+        reloadKeys(now);
+    }
+
+    private synchronized void reloadKeys(long now)
+    {
+        if (now - nextReloadNanos < 0) {
+            return;
+        }
+        nextReloadNanos = now + RELOAD_NANOS;
         try {
             // Apply a well-formed empty key set so withdrawal of the last signing key takes effect.
-            keys = readKeys(false);
+            Map<String, PublicKey> reloaded = readKeys(false);
+            if (!reloaded.equals(keys)) {
+                keys = reloaded;
+                verifiedCache.invalidateAll();
+            }
         }
         catch (Exception _) {
             // Keep the previous public keys when a mounted file reload fails.
@@ -755,5 +824,86 @@ final class HoglakeReadSessionVerifier
     private static TrinoException authorityDenied()
     {
         return new TrinoException(PERMISSION_DENIED, "Dedicated Hoglake read session authority is invalid or unavailable");
+    }
+
+    private static final class TokenDigest
+    {
+        private final byte[] bytes;
+        private final int hashCode;
+
+        private TokenDigest(byte[] bytes)
+        {
+            this.bytes = bytes;
+            this.hashCode = Arrays.hashCode(bytes);
+        }
+
+        private static TokenDigest of(String token)
+        {
+            try {
+                return new TokenDigest(MessageDigest.getInstance("SHA-256").digest(token.getBytes(UTF_8)));
+            }
+            catch (NoSuchAlgorithmException e) {
+                throw new AssertionError("SHA-256 unavailable", e);
+            }
+        }
+
+        @Override
+        public boolean equals(Object other)
+        {
+            return other instanceof TokenDigest that && Arrays.equals(bytes, that.bytes);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return hashCode;
+        }
+
+        @Override
+        public String toString()
+        {
+            return "TokenDigest{redacted}";
+        }
+    }
+
+    private record VerifiedToken(
+            Map<String, PublicKey> verifiedWithKeys,
+            String primaryCatalog,
+            String principal,
+            String organization,
+            String sessionId,
+            long generation,
+            long issuedAt,
+            long expiresAt,
+            long sessionDeadline,
+            Set<Long> teamIds,
+            Placement placement,
+            StorageSession storage,
+            List<StorageGrant> grants,
+            boolean writable)
+    {
+        HoglakeReadSessionContext toContext(String token, String user)
+        {
+            return new HoglakeReadSessionContext(
+                    primaryCatalog,
+                    token,
+                    principal,
+                    user,
+                    organization,
+                    sessionId,
+                    generation,
+                    sessionDeadline,
+                    teamIds,
+                    placement,
+                    storage,
+                    grants,
+                    writable);
+        }
+
+        @Override
+        public String toString()
+        {
+            return "VerifiedToken{redacted}";
+        }
     }
 }

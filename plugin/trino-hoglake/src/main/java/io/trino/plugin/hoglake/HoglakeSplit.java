@@ -60,6 +60,7 @@ public record HoglakeSplit(
         @JsonProperty("deleteFilePath") Optional<String> deleteFilePath,
         @JsonProperty("deleteCount") long deleteCount,
         @JsonProperty("deleteFileFormat") Optional<String> deleteFileFormat,
+        @JsonProperty("deleteFileSizeBytes") OptionalLong deleteFileSizeBytes,
         @JsonProperty("start") long start,
         @JsonProperty("length") long length,
         @JsonProperty("splitWeight") SplitWeight splitWeight,
@@ -75,12 +76,42 @@ public record HoglakeSplit(
         requireNonNull(path, "path is null");
         requireNonNull(deleteFilePath, "deleteFilePath is null");
         requireNonNull(deleteFileFormat, "deleteFileFormat is null");
+        deleteFileSizeBytes = deleteFileSizeBytes == null ? OptionalLong.empty() : deleteFileSizeBytes;
         requireNonNull(splitWeight, "splitWeight is null");
         requireNonNull(footerSize, "footerSize is null");
         requireNonNull(affinityKey, "affinityKey is null");
         checkArgument(start >= 0, "start is negative: %s", start);
         checkArgument(length >= 0, "length is negative: %s", length);
         checkArgument(start + length <= fileSizeBytes, "range [%s, %s) exceeds file size %s", start, start + length, fileSizeBytes);
+    }
+
+    public HoglakeSplit(
+            long dataFileId,
+            String path,
+            long fileSizeBytes,
+            long recordCount,
+            Optional<String> deleteFilePath,
+            long deleteCount,
+            Optional<String> deleteFileFormat,
+            long start,
+            long length,
+            SplitWeight splitWeight,
+            OptionalLong footerSize,
+            Optional<String> affinityKey)
+    {
+        this(dataFileId,
+                path,
+                fileSizeBytes,
+                recordCount,
+                deleteFilePath,
+                deleteCount,
+                deleteFileFormat,
+                OptionalLong.empty(),
+                start,
+                length,
+                splitWeight,
+                footerSize,
+                affinityKey);
     }
 
     /**
@@ -129,7 +160,7 @@ public record HoglakeSplit(
      */
     public HoglakeSplit withRange(long start, long length, SplitWeight splitWeight, Optional<String> affinityKey)
     {
-        return new HoglakeSplit(dataFileId, path, fileSizeBytes, recordCount, deleteFilePath, deleteCount, deleteFileFormat, start, length, splitWeight, footerSize, affinityKey);
+        return new HoglakeSplit(dataFileId, path, fileSizeBytes, recordCount, deleteFilePath, deleteCount, deleteFileFormat, deleteFileSizeBytes, start, length, splitWeight, footerSize, affinityKey);
     }
 
     /**
@@ -182,6 +213,7 @@ public record HoglakeSplit(
                 + estimatedSizeOf(path)
                 + sizeOf(deleteFilePath, SizeOf::estimatedSizeOf)
                 + sizeOf(deleteFileFormat, SizeOf::estimatedSizeOf)
+                + sizeOf(deleteFileSizeBytes)
                 + splitWeight.getRetainedSizeInBytes()
                 + sizeOf(footerSize)
                 + sizeOf(affinityKey, SizeOf::estimatedSizeOf);

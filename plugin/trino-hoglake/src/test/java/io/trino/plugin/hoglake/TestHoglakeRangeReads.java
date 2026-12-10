@@ -16,7 +16,11 @@ package io.trino.plugin.hoglake;
 import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
+import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.memory.MemoryFileSystem;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSource;
@@ -42,11 +46,14 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.LongStream;
 
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -295,6 +302,92 @@ class TestHoglakeRangeReads
         }
     }
 
+    @Test
+    void smallWholeFileUsesMemoryParquetDataSourceWithRedactedId()
+            throws IOException
+    {
+        AtomicInteger inputOpens = new AtomicInteger();
+        AtomicReference<ParquetDataSource> captured = new AtomicReference<>();
+        String secretPath = "s3://secret-bucket/secret-prefix/small.parquet";
+        MemoryFileSystem backing = new MemoryFileSystem();
+        backing.newOutputFile(Location.of("memory:///secret-bucket/secret-prefix/small.parquet")).createOrOverwrite(FILE);
+        MemoryFileSystem observed = new MemoryFileSystem()
+        {
+            @Override
+            public TrinoInputFile newInputFile(Location location, long length)
+            {
+                TrinoInputFile delegate = backing.newInputFile(Location.of("memory:///secret-bucket/secret-prefix/small.parquet"), length);
+                return new TrinoInputFile()
+                {
+                    @Override
+                    public TrinoInput newInput()
+                            throws IOException
+                    {
+                        inputOpens.incrementAndGet();
+                        return delegate.newInput();
+                    }
+
+                    @Override
+                    public TrinoInputStream newStream()
+                            throws IOException
+                    {
+                        return delegate.newStream();
+                    }
+
+                    @Override
+                    public long length()
+                            throws IOException
+                    {
+                        return delegate.length();
+                    }
+
+                    @Override
+                    public Instant lastModified()
+                            throws IOException
+                    {
+                        return delegate.lastModified();
+                    }
+
+                    @Override
+                    public boolean exists()
+                            throws IOException
+                    {
+                        return delegate.exists();
+                    }
+
+                    @Override
+                    public Location location()
+                    {
+                        return location;
+                    }
+                };
+            }
+        };
+
+        HoglakePageSourceProvider provider = new HoglakePageSourceProvider(_ -> observed)
+        {
+            @Override
+            ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext)
+                    throws IOException
+            {
+                ParquetDataSource source = super.createDataSource(inputFile, fileSize, options, memoryContext);
+                captured.set(source);
+                return source;
+            }
+        };
+
+        HoglakeSplit whole = new HoglakeSplit(secretPath, FILE.length, ROWS, Optional.empty(), 0);
+        assertThat(values(read(provider, whole, List.of(VALUE), TupleDomain.all()))).containsExactlyElementsOf(allValues());
+        assertThat(captured.get()).isInstanceOf(HoglakeMemoryParquetDataSource.class);
+        assertThat(captured.get().getId().toString()).isEqualTo("small.parquet").doesNotContain("secret-bucket", "secret-prefix");
+        assertThat(inputOpens).hasValue(1);
+
+        // Range splits disable smallFileThreshold and use streaming HoglakeParquetDataSource.
+        HoglakeSplit rangeSplit = whole.withRange(0, FILE.length - 1, SplitWeight.standard());
+        read(provider, rangeSplit, List.of(VALUE), TupleDomain.all());
+        assertThat(captured.get()).isInstanceOf(HoglakeParquetDataSource.class);
+    }
+
     private static HoglakeSplit range(long start, long length)
     {
         return WHOLE_FILE.withRange(start, length, SplitWeight.standard());
@@ -404,10 +497,10 @@ class TestHoglakeRangeReads
         }
 
         @Override
-        ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options)
+        ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext)
                 throws IOException
         {
-            return new TailCountingDataSource(super.createDataSource(inputFile, fileSize, options));
+            return new TailCountingDataSource(super.createDataSource(inputFile, fileSize, options, memoryContext));
         }
 
         private final class TailCountingDataSource

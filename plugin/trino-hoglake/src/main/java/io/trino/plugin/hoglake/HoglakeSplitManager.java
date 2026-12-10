@@ -222,9 +222,11 @@ public class HoglakeSplitManager
             HoglakeSplit wholeFile = toSplit(file);
             long fileSizeBytes = wholeFile.fileSizeBytes();
             if (fileSizeBytes <= maxSplitSize) {
-                // Unchanged from whole-file planning: one split, the catalog's
-                // record count, and a standard weight.
-                splits.add(wholeFile.withRange(0, fileSizeBytes, SplitWeight.standard(), affinityProvider.getKey(wholeFile.path(), 0, fileSizeBytes)));
+                splits.add(wholeFile.withRange(
+                        0,
+                        fileSizeBytes,
+                        splitWeight(fileSizeBytes, maxSplitSize),
+                        affinityProvider.getKey(wholeFile.path(), 0, fileSizeBytes)));
                 continue;
             }
             for (ByteRange range : planRanges(fileSizeBytes, wholeFile.footerSize(), file.dataFile().splitOffsets(), maxSplitSize)) {
@@ -366,7 +368,7 @@ public class HoglakeSplitManager
         OptionalLong footerSize = dataFile.footerSize() == null ? OptionalLong.empty() : OptionalLong.of(dataFile.footerSize());
         HoglakeDtos.DeleteFile deleteFile = file.deleteFile();
         if (deleteFile == null) {
-            return wholeFileSplit(dataFile, Optional.empty(), 0, Optional.empty(), footerSize);
+            return wholeFileSplit(dataFile, Optional.empty(), 0, Optional.empty(), OptionalLong.empty(), footerSize);
         }
         if (deleteFile.path() == null) {
             throw new TrinoException(
@@ -382,7 +384,8 @@ public class HoglakeSplitManager
                     "hoglake scan paired deletion vector %s (data_file_id %d) with data file %s (data_file_id %d)"
                             .formatted(deleteFile.path(), deleteFile.dataFileId(), dataFile.path(), dataFile.dataFileId()));
         }
-        return wholeFileSplit(dataFile, Optional.of(deleteFile.path()), deleteFile.deleteCount(), Optional.ofNullable(deleteFile.fileFormat()), footerSize);
+        OptionalLong deleteFileSizeBytes = deleteFile.fileSizeBytes() > 0 ? OptionalLong.of(deleteFile.fileSizeBytes()) : OptionalLong.empty();
+        return wholeFileSplit(dataFile, Optional.of(deleteFile.path()), deleteFile.deleteCount(), Optional.ofNullable(deleteFile.fileFormat()), deleteFileSizeBytes, footerSize);
     }
 
     private static HoglakeSplit wholeFileSplit(
@@ -390,6 +393,7 @@ public class HoglakeSplitManager
             Optional<String> deleteFilePath,
             long deleteCount,
             Optional<String> deleteFileFormat,
+            OptionalLong deleteFileSizeBytes,
             OptionalLong footerSize)
     {
         return new HoglakeSplit(
@@ -400,6 +404,7 @@ public class HoglakeSplitManager
                 deleteFilePath,
                 deleteCount,
                 deleteFileFormat,
+                deleteFileSizeBytes,
                 0,
                 dataFile.fileSizeBytes(),
                 SplitWeight.standard(),

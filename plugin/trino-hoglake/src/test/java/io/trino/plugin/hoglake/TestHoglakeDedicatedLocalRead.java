@@ -48,10 +48,12 @@ import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplitManager;
+import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.DynamicFilterSnapshot;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
@@ -65,6 +67,7 @@ import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryFailedException;
 import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingConnectorContext;
+import io.trino.testing.TestingConnectorSession;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Types;
@@ -100,6 +103,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static io.trino.connector.CatalogHandle.createRootCatalogHandle;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_ACCESS_KEY_PROPERTY;
@@ -122,6 +126,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Locale.ENGLISH;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -211,6 +216,8 @@ final class TestHoglakeDedicatedLocalRead
                 local + "/namespaces/reports/tables/metrics/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID.toUpperCase(ENGLISH),
                 local + "/namespaces/reports/tables/metrics/scan?snapshot=5&table_uuid=not-a-uuid",
                 local + "/namespaces/reports/tables/metrics/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&extra=1",
+                local + "/namespaces/reports/tables/metrics/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets",
+                local + "/namespaces/reports/tables/metrics/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats&stats_fields=1",
                 local + "/namespaces/reports/tables/metrics/scan?snapshot=5&snapshot=6&table_uuid=" + ALICE_TABLE_UUID,
                 local + "/namespaces/..%2fother/tables/metrics",
                 local + "/namespaces/reports/tables/metrics#fragment");
@@ -518,6 +525,10 @@ final class TestHoglakeDedicatedLocalRead
         guard.check("GET", URI.create("http://metadata.example.test" + team + "/tables"));
         guard.check("GET", URI.create("http://metadata.example.test" + team + "/tables/events"));
         guard.check("GET", URI.create("http://metadata.example.test" + team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID));
+        guard.check("GET", URI.create("http://metadata.example.test" + team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets"));
+        guard.check("GET", URI.create("http://metadata.example.test" + team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats"));
+        guard.check("GET", URI.create("http://metadata.example.test" + team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats,split_offsets&stats_fields=1,2"));
+        guard.check("GET", URI.create("http://metadata.example.test" + team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets,column_stats&stats_fields=2,1"));
 
         List<String> disallowedPaths = List.of(
                 // Another team, a local schema, another catalog and the local-only routes are never sent.
@@ -540,7 +551,13 @@ final class TestHoglakeDedicatedLocalRead
                 team + "/tables/events/scan",
                 team + "/tables/events/scan?snapshot=5",
                 team + "/tables/events/scan?table_uuid=" + ALICE_TABLE_UUID,
-                team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats",
+                team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats,column_stats",
+                team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=unknown",
+                team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&stats_fields=1",
+                team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets&stats_fields=1",
+                team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats&stats_fields=1,1",
+                team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats&stats_fields=0",
+                team + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats&stats_fields=01",
                 team + "/tables/..%2fother",
                 team + "/tables/events#fragment");
         for (String path : disallowedPaths) {
@@ -614,13 +631,341 @@ final class TestHoglakeDedicatedLocalRead
                         "/v1/catalogs/catalog-a/namespaces/team_4",
                         "/v1/catalogs/catalog-a/namespaces/team_4/tables",
                         "/v1/catalogs/catalog-a/namespaces/team_4/tables/events",
-                        "/v1/catalogs/catalog-a/namespaces/team_4/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID);
+                        "/v1/catalogs/catalog-a/namespaces/team_4/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets");
             });
         }
         assertThat(fileSystems.reads()).isNotEmpty().allSatisfy(read -> {
             assertThat(read.credentials()).isEqualTo(alice.credentials());
             assertThat(read.location()).isEqualTo(dataPath);
         });
+    }
+
+    @Test
+    void testIsValidPinnedScanQueryCanonicalValidation()
+    {
+        String base = "snapshot=5&table_uuid=" + ALICE_TABLE_UUID;
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base)).isTrue();
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery("table_uuid=" + ALICE_TABLE_UUID + "&snapshot=0")).isTrue();
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base + "&include=column_stats")).isTrue();
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base + "&include=split_offsets")).isTrue();
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base + "&include=column_stats,split_offsets")).isTrue();
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base + "&include=split_offsets,column_stats")).isTrue();
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base + "&include=column_stats&stats_fields=1")).isTrue();
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base + "&include=column_stats,split_offsets&stats_fields=1,2,42")).isTrue();
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base + "&include=split_offsets,column_stats&stats_fields=2,1")).isTrue();
+
+        String maxFields = IntStream.rangeClosed(1, HoglakeClient.MAX_PINNED_STATS_FIELDS)
+                .mapToObj(String::valueOf)
+                .collect(joining(","));
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(base + "&include=column_stats&stats_fields=" + maxFields)).isTrue();
+
+        String tooManyFields = IntStream.rangeClosed(1, HoglakeClient.MAX_PINNED_STATS_FIELDS + 1)
+                .mapToObj(String::valueOf)
+                .collect(joining(","));
+        for (String invalid : List.of(
+                "",
+                "snapshot=5",
+                "table_uuid=" + ALICE_TABLE_UUID,
+                base + "&include=",
+                base + "&include=column_stats,column_stats",
+                base + "&include=split_offsets,split_offsets",
+                base + "&include=other",
+                base + "&include=column_stats%2Csplit_offsets",
+                base + "&include=column_stats&include=split_offsets",
+                base + "&stats_fields=1",
+                base + "&include=split_offsets&stats_fields=1",
+                base + "&include=column_stats&stats_fields=",
+                base + "&include=column_stats&stats_fields=0",
+                base + "&include=column_stats&stats_fields=01",
+                base + "&include=column_stats&stats_fields=-1",
+                base + "&include=column_stats&stats_fields=1,1",
+                base + "&include=column_stats&stats_fields=1,",
+                base + "&include=column_stats&stats_fields=,1",
+                base + "&include=column_stats&stats_fields=1,,2",
+                base + "&include=column_stats&stats_fields=99999999999999999999999",
+                base + "&include=column_stats&stats_fields=1&stats_fields=2",
+                base + "&include=column_stats&stats_fields=" + tooManyFields,
+                base + "&include=column_stats&extra=1")) {
+            assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(invalid))
+                    .as("query=%s", invalid)
+                    .isFalse();
+        }
+        assertThat(HoglakeDedicatedReadPath.isValidPinnedScanQuery(null)).isFalse();
+    }
+
+    @Test
+    void testRemoteServedScanPrunesFilesValidatesLocationsBeforePruningAndCutsOnSplitOffsets()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("remote-planning-jwks.json");
+        writeJwks(jwksFile, key, KID);
+
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
+        byte[] lowFile = writeMetricsParquet(List.of(10L, 20L), List.of("a", "b"));
+        byte[] highFile = writeMetricsParquet(List.of(100L, 200L), List.of("c", "d"));
+        String lowPath = "s3://example-remote/events/team_id=4/low.parquet";
+        String highPath = "s3://example-remote/events/team_id=4/high.parquet";
+        CredentialCheckingFileSystemFactory fileSystems = new CredentialCheckingFileSystemFactory(
+                Map.of(alice.credentials(), Map.of(lowPath, lowFile, highPath, highFile)));
+
+        String teamPrefix = "/v1/catalogs/catalog-a/namespaces/team_4";
+        List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
+        try (DedicatedTestServer server = DedicatedTestServer.start(requests, request -> {
+            if (request.isLocalOnly()) {
+                return new Response(404, "{}");
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix)) {
+                return new Response(200, "{\"name\":\"team_4\",\"remote\":true}");
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events")) {
+                return new Response(200,
+                        """
+                        {
+                          "name": "events",
+                          "namespace": "team_4",
+                          "table_uuid": "%s",
+                          "read_snapshot_id": 5,
+                          "remote": true,
+                          "columns": [
+                            {"field_id": 1, "ordinal": 0, "name": "id", "type": "long", "nullable": false},
+                            {"field_id": 2, "ordinal": 1, "name": "label", "type": "string", "nullable": true}
+                          ],
+                          "record_count": 4,
+                          "file_count": 2,
+                          "file_size_bytes": %d
+                        }
+                        """.formatted(ALICE_TABLE_UUID, lowFile.length + highFile.length));
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats,split_offsets&stats_fields=1")) {
+                return new Response(200,
+                        """
+                        [
+                          {
+                            "data_file": {
+                              "data_file_id": 1,
+                              "path": "%s",
+                              "record_count": 2,
+                              "file_size_bytes": %d,
+                              "file_format": "parquet",
+                              "begin_snapshot": 5,
+                              "column_stats": [
+                                {"field_id": 1, "value_count": 2, "null_count": 0, "lower_bound": 10, "upper_bound": 20}
+                              ]
+                            }
+                          },
+                          {
+                            "data_file": {
+                              "data_file_id": 2,
+                              "path": "%s",
+                              "record_count": 2,
+                              "file_size_bytes": %d,
+                              "file_format": "parquet",
+                              "begin_snapshot": 5,
+                              "column_stats": [
+                                {"field_id": 1, "value_count": 2, "null_count": 0, "lower_bound": 100, "upper_bound": 200}
+                              ]
+                            }
+                          }
+                        ]
+                        """.formatted(lowPath, lowFile.length, highPath, highFile.length));
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets")) {
+                return new Response(200,
+                        """
+                        [
+                          {
+                            "data_file": {
+                              "data_file_id": 3,
+                              "path": "%s",
+                              "record_count": 2,
+                              "file_size_bytes": 600000000,
+                              "footer_size": 1000,
+                              "file_format": "parquet",
+                              "begin_snapshot": 5,
+                              "split_offsets": [4, 100000000, 200000000, 350000000, 500000000]
+                            }
+                          }
+                        ]
+                        """.formatted(lowPath));
+            }
+            return new Response(404, "{}");
+        });
+                HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), fileSystems, REMOTE_TARGETS);
+                StandaloneQueryRunner runner = createRunner(readPath)) {
+            Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4");
+
+            // Filtered remote scan sends include=column_stats,split_offsets&stats_fields=1 and prunes low.parquet.
+            MaterializedResult rows = runner.execute(session, "SELECT id, label FROM hoglake.team_4.events WHERE id >= 100 ORDER BY id");
+            assertThat(rows.getMaterializedRows())
+                    .extracting(row -> List.of(row.getField(0), row.getField(1)))
+                    .containsExactly(List.of(100L, "c"), List.of(200L, "d"));
+            assertThat(requests).extracting(RecordedRequest::rawPathAndQuery)
+                    .contains(teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats,split_offsets&stats_fields=1");
+            assertThat(fileSystems.reads()).extracting(RecordedRead::location).containsOnly(highPath);
+
+            // Unfiltered remote scan sends include=split_offsets (without column_stats) and cuts on split_offsets.
+            ConnectorSession connectorSession = TestingConnectorSession.builder()
+                    .setPropertyMetadata(new HoglakeSessionProperties(new HoglakeConfig()).getSessionProperties())
+                    .setIdentity(session.getIdentity().toConnectorIdentity())
+                    .build();
+            ConnectorTransactionHandle tx = new HoglakeTransactionHandle(UUID.randomUUID());
+            try {
+                ConnectorMetadata metadata = readPath.metadata(connectorSession, tx);
+                ConnectorTableHandle handle = metadata.getTableHandle(connectorSession, new SchemaTableName("team_4", "events"), Optional.empty(), Optional.empty());
+                ConnectorSplitSource splitSource = readPath.splitManager().getSplits(tx, connectorSession, handle, Set.of(), Constraint.alwaysTrue());
+                List<HoglakeSplit> splits = splitSource.getNextBatch(100, DynamicFilterSnapshot.EMPTY).get().stream()
+                        .map(HoglakeSplit.class::cast)
+                        .toList();
+                assertThat(splits).extracting(HoglakeSplit::start).containsExactly(0L, 200_000_000L, 350_000_000L);
+                assertThat(splits).allSatisfy(split -> assertThat(split.recordCount()).isEqualTo(-1L));
+            }
+            finally {
+                readPath.end(tx);
+            }
+        }
+
+        // Security invariant: an out-of-grant file MUST be rejected BEFORE HoglakeFilePruner drops it.
+        String foreignPath = "s3://example-remote/events/team_id=5/prunable.parquet";
+        try (DedicatedTestServer server = DedicatedTestServer.start(new CopyOnWriteArrayList<>(), request -> {
+            if (request.rawPathAndQuery().equals(teamPrefix)) {
+                return new Response(200, "{\"name\":\"team_4\",\"remote\":true}");
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events")) {
+                return new Response(200,
+                        """
+                        {
+                          "name": "events",
+                          "namespace": "team_4",
+                          "table_uuid": "%s",
+                          "read_snapshot_id": 5,
+                          "remote": true,
+                          "columns": [
+                            {"field_id": 1, "ordinal": 0, "name": "id", "type": "long", "nullable": false}
+                          ],
+                          "record_count": 2,
+                          "file_count": 1,
+                          "file_size_bytes": 100
+                        }
+                        """.formatted(ALICE_TABLE_UUID));
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=column_stats,split_offsets&stats_fields=1")) {
+                return new Response(200,
+                        """
+                        [
+                          {
+                            "data_file": {
+                              "data_file_id": 1,
+                              "path": "%s",
+                              "record_count": 2,
+                              "file_size_bytes": 100,
+                              "file_format": "parquet",
+                              "begin_snapshot": 5,
+                              "column_stats": [
+                                {"field_id": 1, "value_count": 2, "null_count": 0, "lower_bound": 1, "upper_bound": 2}
+                              ]
+                            }
+                          }
+                        ]
+                        """.formatted(foreignPath));
+            }
+            return new Response(404, "{}");
+        });
+                HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), new CredentialCheckingFileSystemFactory(Map.of()), REMOTE_TARGETS);
+                StandaloneQueryRunner runner = createRunner(readPath)) {
+            Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4");
+            assertThatThrownBy(() -> runner.execute(session, "SELECT id FROM hoglake.team_4.events WHERE id >= 100"))
+                    .isInstanceOf(QueryFailedException.class)
+                    .hasMessage(TARGET_DENIED);
+        }
+    }
+
+    @Test
+    void testLocalOnlyScanKeepsSnapshotAndTableUuidOnlyEvenWithPredicate()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("local-only-query-jwks.json");
+        writeJwks(jwksFile, key, KID);
+
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
+        byte[] localBytes = writeMetricsParquet(List.of(10L, 200L), List.of("alpha", "beta"));
+        String localPath = alice.tableFile("metrics/part-0.parquet");
+        CredentialCheckingFileSystemFactory fileSystems = new CredentialCheckingFileSystemFactory(
+                Map.of(alice.credentials(), Map.of(localPath, localBytes)));
+
+        List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
+        try (DedicatedTestServer server = DedicatedTestServer.start(requests, request -> routeLocalTable(
+                request, "catalog-a", "local_team_4", "metrics", BOB_TABLE_UUID, 8L, localPath, localBytes.length, 2L, null));
+                HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forSharedReadSession(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), fileSystems, REMOTE_TARGETS);
+                StandaloneQueryRunner runner = createRunner(readPath)) {
+            Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "local_team_4");
+            MaterializedResult rows = runner.execute(session, "SELECT id, label FROM hoglake.local_team_4.metrics WHERE id >= 100");
+            assertThat(rows.getMaterializedRows())
+                    .extracting(row -> List.of(row.getField(0), row.getField(1)))
+                    .containsExactly(List.of(200L, "beta"));
+        }
+
+        assertThat(requests).filteredOn(request -> request.rawPath().endsWith("/scan"))
+                .extracting(RecordedRequest::rawPathAndQuery)
+                .containsExactly("/v1/catalogs/catalog-a/namespaces/local_team_4/tables/metrics/scan?snapshot=8&table_uuid=" + BOB_TABLE_UUID);
+    }
+
+    @Test
+    void testDedicatedPageSourceProviderVerifiesSessionOncePerSplit()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("single-verify-jwks.json");
+        writeJwks(jwksFile, key, KID);
+
+        long base = NOW.getEpochSecond();
+        CallerFixture alice = callerWithAwsExpiry(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA", base + 110);
+        byte[] parquetBytes = writeMetricsParquet(List.of(1L, 2L), List.of("a", "b"));
+        String dataPath = alice.tableFile("metrics/part-0.parquet");
+        CredentialCheckingFileSystemFactory fileSystems = new CredentialCheckingFileSystemFactory(
+                Map.of(alice.credentials(), Map.of(dataPath, parquetBytes)));
+
+        // Advance clock into JWT skew window (exp <= now < aws.expires_at) where verifiedCache
+        // does not cache, so any duplicate verifier.verify(...) call runs a second ECDSA verification.
+        HoglakeReadSessionVerifier skewedVerifier = new HoglakeReadSessionVerifier(
+                ISSUER,
+                jwksFile,
+                DEFAULT_PROFILE,
+                REMOTE_TARGETS,
+                ImmutableSet.of(BACKEND_UUID),
+                Optional.of(REGION),
+                Clock.fixed(Instant.ofEpochSecond(base + 60), ZoneOffset.UTC),
+                () -> 0L);
+
+        try (HoglakeDedicatedReadPath readPath = new HoglakeDedicatedReadPath(
+                URI.create("http://127.0.0.1:9"),
+                Duration.ofSeconds(10),
+                skewedVerifier,
+                fileSystems)) {
+            Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "reports");
+            ConnectorSession connectorSession = TestingConnectorSession.builder()
+                    .setPropertyMetadata(new HoglakeSessionProperties(new HoglakeConfig()).getSessionProperties())
+                    .setIdentity(session.getIdentity().toConnectorIdentity())
+                    .build();
+            HoglakeColumnHandle idColumn = new HoglakeColumnHandle("id", 1, BIGINT, false);
+            HoglakeTableHandle tableHandle = new HoglakeTableHandle("reports", "metrics", 5L, ALICE_TABLE_UUID, List.of(idColumn));
+            HoglakeSplit split = new HoglakeSplit(1L, dataPath, parquetBytes.length, -1L, Optional.empty(), 0, Optional.empty());
+
+            try (ConnectorPageSource pageSource = readPath.pageSourceProvider().createPageSource(
+                    new HoglakeTransactionHandle(UUID.randomUUID()),
+                    connectorSession,
+                    split,
+                    tableHandle,
+                    Optional.empty(),
+                    List.of(idColumn),
+                    DynamicFilter.EMPTY,
+                    MemoryContext.NO_LIMIT)) {
+                assertThat(ConnectorTestFixtures.readAll(pageSource, List.of(BIGINT)))
+                        .containsExactly(List.of(1L), List.of(2L));
+            }
+            assertThat(skewedVerifier.signatureVerificationCount()).isEqualTo(1L);
+        }
     }
 
     @Test
@@ -739,7 +1084,7 @@ final class TestHoglakeDedicatedLocalRead
 
         CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
         String namespace = "/v1/catalogs/catalog-a/namespaces/team_4";
-        String scan = namespace + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID;
+        String scan = namespace + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets";
         for (String failing : List.of(namespace, namespace + "/tables", namespace + "/tables/events", scan)) {
             List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
             try (DedicatedTestServer server = DedicatedTestServer.start(requests, request -> request.rawPathAndQuery().equals(failing)
@@ -837,7 +1182,7 @@ final class TestHoglakeDedicatedLocalRead
                     assertThat(request.rawPathAndQuery()).startsWith("/v1/catalogs/catalog-a/namespaces/team_4");
                 });
                 assertThat(requests).extracting(RecordedRequest::rawPathAndQuery)
-                        .contains("/v1/catalogs/catalog-a/namespaces/team_4/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID);
+                        .contains("/v1/catalogs/catalog-a/namespaces/team_4/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets");
                 // It reads no other team's schema, even one that the catalog relays, and never probes posthog.
                 assertThatThrownBy(() -> runner.execute(readSession, "SELECT count(*) FROM hoglake.team_7.events"))
                         .isInstanceOf(QueryFailedException.class);
@@ -1095,6 +1440,17 @@ final class TestHoglakeDedicatedLocalRead
         }
         if (request.rawPath().equals(prefix + "/tables/" + table + "/scan") && dataPath == null) {
             return new Response(200, "[]");
+        }
+        if (request.rawPathAndQuery().equals(prefix + "/tables/" + table + "/scan?snapshot=" + readSnapshotId + "&table_uuid=" + tableUuid + "&include=split_offsets")) {
+            request = new RecordedRequest(
+                    request.method(),
+                    request.rawPath(),
+                    prefix + "/tables/" + table + "/scan?snapshot=" + readSnapshotId + "&table_uuid=" + tableUuid,
+                    request.authorization(),
+                    request.securityToken(),
+                    request.range(),
+                    false,
+                    request.wirePathAndQuery());
         }
         if (request.rawPath().equals(prefix + "/tables/" + table)) {
             // The table answers any query: the first profile's reader sends totals=false or a snapshot.
@@ -1698,7 +2054,8 @@ final class TestHoglakeDedicatedLocalRead
                 dataPath,
                 parquetBytes.length,
                 999L,
-                deletePath));
+                deletePath,
+                deletionVectorBytes.length));
                 HoglakeDedicatedReadPath readPath = new HoglakeDedicatedReadPath(
                         server.baseUri(),
                         Duration.ofSeconds(10),
@@ -2180,6 +2537,22 @@ final class TestHoglakeDedicatedLocalRead
             long metadataRecordCount,
             String deletePath)
     {
+        return routeLocalTable(request, catalog, namespace, table, tableUuid, readSnapshotId, dataPath, fileSizeBytes, metadataRecordCount, deletePath, 0L);
+    }
+
+    private static Response routeLocalTable(
+            RecordedRequest request,
+            String catalog,
+            String namespace,
+            String table,
+            String tableUuid,
+            long readSnapshotId,
+            String dataPath,
+            long fileSizeBytes,
+            long metadataRecordCount,
+            String deletePath,
+            long deleteFileSizeBytes)
+    {
         String prefix = "/v1/catalogs/" + catalog;
         if (request.rawPathAndQuery().equals(prefix + "/namespaces/" + namespace)) {
             return new Response(200,
@@ -2218,10 +2591,10 @@ final class TestHoglakeDedicatedLocalRead
                         "data_file_id": 1,
                         "path": "%s",
                         "delete_count": 1,
-                        "file_size_bytes": 16,
+                        "file_size_bytes": %d,
                         "file_format": "%s"
                       }
-                      """.formatted(deletePath, HoglakeDeletionVector.PUFFIN_DELETION_VECTOR_FORMAT);
+                      """.formatted(deletePath, deleteFileSizeBytes, HoglakeDeletionVector.PUFFIN_DELETION_VECTOR_FORMAT);
             return new Response(200,
                     """
                     [

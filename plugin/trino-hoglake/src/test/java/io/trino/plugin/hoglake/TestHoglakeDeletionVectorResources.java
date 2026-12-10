@@ -30,6 +30,7 @@ import io.trino.parquet.reader.ChunkedInputStream;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures.FileColumn;
 import io.trino.plugin.hoglake.testing.PuffinDeletionVectorFixtures;
+import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
@@ -44,7 +45,9 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.trino.plugin.hoglake.testing.ConnectorTestFixtures.memoryFileSystem;
@@ -118,6 +121,113 @@ class TestHoglakeDeletionVectorResources
                 assertThatThrownBy(() -> HoglakeDeletionVectorLoader.load(fileSystem, split, 3, resources))
                         .hasMessageContaining("outside the 0-to-");
                 assertThat(memory.bytes).isZero();
+            }
+        }
+    }
+
+    @Test
+    void knownDeleteFileSizeAvoidsHeadLengthLookup()
+            throws IOException
+    {
+        byte[] vector = PuffinDeletionVectorFixtures.deletionVector(DATA_PATH, 1);
+        AtomicInteger sizedLookups = new AtomicInteger();
+        MemoryFileSystem fileSystem = new MemoryFileSystem()
+        {
+            @Override
+            public TrinoInputFile newInputFile(Location location)
+            {
+                throw new AssertionError("should pass known deleteFileSizeBytes instead of unsized newInputFile");
+            }
+
+            @Override
+            public TrinoInputFile newInputFile(Location location, long length)
+            {
+                sizedLookups.incrementAndGet();
+                assertThat(length).isEqualTo(vector.length);
+                TrinoInputFile delegate = super.newInputFile(location, length);
+                return new TrinoInputFile()
+                {
+                    @Override
+                    public TrinoInput newInput()
+                            throws IOException
+                    {
+                        return delegate.newInput();
+                    }
+
+                    @Override
+                    public TrinoInputStream newStream()
+                    {
+                        throw new UnsupportedOperationException();
+                    }
+
+                    @Override
+                    public long length()
+                    {
+                        throw new AssertionError("length() HEAD lookup must not be called when deleteFileSizeBytes is known");
+                    }
+
+                    @Override
+                    public Instant lastModified()
+                            throws IOException
+                    {
+                        return delegate.lastModified();
+                    }
+
+                    @Override
+                    public boolean exists()
+                            throws IOException
+                    {
+                        return delegate.exists();
+                    }
+
+                    @Override
+                    public Location location()
+                    {
+                        return delegate.location();
+                    }
+                };
+            }
+        };
+        fileSystem.newOutputFile(Location.of(VECTOR_PATH)).createOrOverwrite(vector);
+        RecordingMemory memory = new RecordingMemory(Long.MAX_VALUE);
+        try (HoglakeSplitResources resources = new HoglakeSplitResources(memory)) {
+            HoglakeSplit split = new HoglakeSplit(
+                    0,
+                    DATA_PATH,
+                    100,
+                    3,
+                    Optional.of(VECTOR_PATH),
+                    1,
+                    Optional.of("puffin-dv"),
+                    OptionalLong.of(vector.length),
+                    0,
+                    100,
+                    SplitWeight.standard(),
+                    OptionalLong.empty(),
+                    Optional.empty());
+            assertThat(HoglakeDeletionVectorLoader.load(fileSystem, split, 3, resources).cardinality()).isEqualTo(1);
+        }
+        assertThat(sizedLookups).hasValue(1);
+        assertThat(memory.bytes).isZero();
+
+        for (long badSize : new long[] {-1, HoglakeDeletionVectorLoader.MAX_DELETION_VECTOR_BYTES + 1}) {
+            try (HoglakeSplitResources resources = new HoglakeSplitResources(new RecordingMemory(0))) {
+                HoglakeSplit badSplit = new HoglakeSplit(
+                        0,
+                        DATA_PATH,
+                        100,
+                        3,
+                        Optional.of(VECTOR_PATH),
+                        1,
+                        Optional.of("puffin-dv"),
+                        OptionalLong.of(badSize),
+                        0,
+                        100,
+                        SplitWeight.standard(),
+                        OptionalLong.empty(),
+                        Optional.empty());
+                assertThatThrownBy(() -> HoglakeDeletionVectorLoader.load(fileSystem, badSplit, 3, resources))
+                        .hasMessageContaining("outside the 0-to-");
             }
         }
     }
@@ -298,10 +408,10 @@ class TestHoglakeDeletionVectorResources
         }
 
         @Override
-        ParquetDataSource createDataSource(TrinoInputFile file, long length, ParquetReaderOptions options)
+        ParquetDataSource createDataSource(TrinoInputFile file, long length, ParquetReaderOptions options, AggregatedMemoryContext memoryContext)
                 throws IOException
         {
-            source = new TrackingDataSource(super.createDataSource(file, length, options));
+            source = new TrackingDataSource(super.createDataSource(file, length, options, memoryContext));
             return source;
         }
 
