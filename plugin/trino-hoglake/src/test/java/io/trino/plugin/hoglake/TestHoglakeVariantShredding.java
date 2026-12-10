@@ -17,6 +17,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
+import io.trino.parquet.variant.VariantShreddingSchema;
 import io.trino.parquet.variant.VariantShreddingSchema.ArrayValue;
 import io.trino.parquet.variant.VariantShreddingSchema.ObjectField;
 import io.trino.parquet.variant.VariantShreddingSchema.ObjectValue;
@@ -26,8 +27,11 @@ import io.trino.parquet.variant.VariantShreddingSchema.ShreddedValue;
 import io.trino.plugin.hoglake.rest.HoglakeDtos;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
 import java.io.UncheckedIOException;
@@ -40,8 +44,8 @@ import java.util.stream.IntStream;
 
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_INVALID_VARIANT_SHREDDING;
 import static io.trino.spi.StandardErrorCode.INVALID_COLUMN_PROPERTY;
-import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -54,7 +58,7 @@ class TestHoglakeVariantShredding
     {
         Map<String, Object> shredding = Map.of("type", "object", "fields", List.of(Map.of("name", "a", "type", "int64")));
         assertThat(HoglakeVariantShredding.declaration(catalogColumn("variant", Map.of("shredding", shredding))))
-                .hasValueSatisfying(json -> assertThat(HoglakeVariantShredding.schema(column(json)).value())
+                .hasValueSatisfying(json -> assertThat(schema(column(json)).value())
                         .isEqualTo(object(field("a", primitive(ShreddedType.INT64)))));
         // A column of another type, and a column without a declaration, have no layout
         assertThat(HoglakeVariantShredding.declaration(catalogColumn("string", Map.of("shredding", shredding)))).isEmpty();
@@ -68,7 +72,7 @@ class TestHoglakeVariantShredding
     @Test
     void testLayout()
     {
-        assertThat(HoglakeVariantShredding.schema(column(
+        assertThat(schema(column(
                 """
                 {"type": "object", "fields": [
                     {"name": "$browser", "type": "string"},
@@ -117,7 +121,7 @@ class TestHoglakeVariantShredding
                         field("uuid", primitive(ShreddedType.UUID)),
                         field("tags", new ShreddedValue(Optional.of(new ArrayValue(primitive(ShreddedType.STRING))))),
                         field("$set", object(field("plan", primitive(ShreddedType.STRING))))));
-        assertThat(HoglakeVariantShredding.schema(column("{\"type\": \"string\"}")).value()).isEqualTo(primitive(ShreddedType.STRING));
+        assertThat(schema(column("{\"type\": \"string\"}")).value()).isEqualTo(primitive(ShreddedType.STRING));
     }
 
     @Test
@@ -162,15 +166,15 @@ class TestHoglakeVariantShredding
         for (int level = 0; level < HoglakeVariantShredding.MAX_DEPTH; level++) {
             deepest = "{\"type\": \"array\", \"element\": " + deepest + "}";
         }
-        HoglakeVariantShredding.schema(column(deepest));
+        schema(column(deepest));
         assertInvalid("{\"type\": \"array\", \"element\": " + deepest + "}", "$" + "[*]".repeat(HoglakeVariantShredding.MAX_DEPTH) + " is nested more than 16 levels deep");
 
-        HoglakeVariantShredding.schema(column(objectWithFields(HoglakeVariantShredding.MAX_FIELDS)));
+        schema(column(objectWithFields(HoglakeVariantShredding.MAX_FIELDS)));
         assertInvalid(objectWithFields(HoglakeVariantShredding.MAX_FIELDS + 1), "$ has more than 1000 fields and arrays");
         // An array counts as a field does: each gives every data file columns of its own, so
         // nested arrays would otherwise multiply the columns of a field
         String array = "\"type\": \"array\", \"element\": {\"type\": \"string\"}";
-        HoglakeVariantShredding.schema(column(objectWithFields(HoglakeVariantShredding.MAX_FIELDS - 1).replaceFirst("\"type\": \"string\"", array)));
+        schema(column(objectWithFields(HoglakeVariantShredding.MAX_FIELDS - 1).replaceFirst("\"type\": \"string\"", array)));
         assertInvalid(objectWithFields(HoglakeVariantShredding.MAX_FIELDS).replaceFirst("\"type\": \"string\"", array), "$ has more than 1000 fields and arrays");
     }
 
@@ -184,18 +188,87 @@ class TestHoglakeVariantShredding
     @Test
     void testNestedColumns()
     {
-        // Hoglake reads shredded files only in top-level columns
-        HoglakeColumnHandle field = new HoglakeColumnHandle("x", 2, VARIANT, true, List.of(), "variant", null, List.of(), Optional.of("{\"type\": \"string\"}"));
-        HoglakeColumnHandle struct = new HoglakeColumnHandle("r", 1, RowType.from(List.of(RowType.field("x", VARIANT))), true, List.of(field), "struct", null);
-        assertThatThrownBy(() -> HoglakeVariantShredding.checkWritable(List.of(struct)))
-                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Hoglake writes shredded VARIANT values only in top-level columns: x");
-        assertThatThrownBy(() -> HoglakeParquetSchema.create(List.of(struct)))
-                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode()))
-                .hasMessage("Hoglake writes shredded VARIANT values only in top-level columns: x");
-        assertThatThrownBy(() -> new HoglakeColumnHandle("id", 1, BIGINT, true, List.of(), "long", null, List.of(), Optional.of("{\"type\": \"string\"}")))
+        // A VARIANT field of a struct, list or map, at any depth, can be shredded
+        String string = "{\"type\": \"string\"}";
+        HoglakeColumnHandle struct = new HoglakeColumnHandle("r", 1, RowType.from(List.of(RowType.field("x", VARIANT))), true, List.of(declared("x", 2, string)), "struct", null);
+        HoglakeColumnHandle list = new HoglakeColumnHandle("l", 3, new ArrayType(VARIANT), true, List.of(declared("element", 4, string)), "list", null);
+        HoglakeColumnHandle map = new HoglakeColumnHandle(
+                "m",
+                5,
+                new MapType(VARCHAR, VARIANT, new TypeOperators()),
+                true,
+                List.of(new HoglakeColumnHandle("key", 6, VARCHAR, false, List.of(), "string", null), declared("value", 7, string)),
+                "map",
+                null);
+        HoglakeVariantShredding.checkWritable(List.of(struct, list, map));
+        HoglakeParquetSchema.create(List.of(struct, list, map));
+
+        // An invalid declaration names the path of the field
+        HoglakeColumnHandle invalidElement = new HoglakeColumnHandle(
+                "rl",
+                8,
+                new ArrayType(RowType.from(List.of(RowType.field("x", VARIANT)))),
+                true,
+                List.of(new HoglakeColumnHandle("element", 9, RowType.from(List.of(RowType.field("x", VARIANT))), true, List.of(declared("x", 10, "{\"type\": \"text\"}")), "struct", null)),
+                "list",
+                null);
+        assertThatThrownBy(() -> HoglakeVariantShredding.checkWritable(List.of(struct, invalidElement)))
+                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_INVALID_VARIANT_SHREDDING.toErrorCode()))
+                .hasMessage("Invalid type_params.shredding of column rl.element.x: $ has an unknown type: text");
+        assertThatThrownBy(() -> HoglakeParquetSchema.create(List.of(invalidElement)))
+                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_INVALID_VARIANT_SHREDDING.toErrorCode()))
+                .hasMessage("Invalid type_params.shredding of column rl.element.x: $ has an unknown type: text");
+        assertThatThrownBy(() -> new HoglakeColumnHandle("id", 1, BIGINT, true, List.of(), "long", null, List.of(), Optional.of(string)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Only a VARIANT column has a shredded layout: id");
+    }
+
+    @Test
+    void testNestedParquetSchema()
+    {
+        HoglakeColumnHandle struct = new HoglakeColumnHandle(
+                "r",
+                1,
+                RowType.from(List.of(RowType.field("x", VARIANT))),
+                true,
+                List.of(declared("x", 2, "{\"type\": \"object\", \"fields\": [{\"name\": \"$Browser\", \"type\": \"string\"}]}")),
+                "struct",
+                null);
+        HoglakeColumnHandle list = new HoglakeColumnHandle("l", 3, new ArrayType(VARIANT), true, List.of(declared("element", 4, "{\"type\": \"int64\"}")), "list", null);
+        HoglakeParquetSchema schema = HoglakeParquetSchema.create(List.of(struct, list));
+        // The field id is on the group, the columns of the group have none, and object keys keep their case
+        assertThat(schema.messageType().toString()).isEqualTo(
+                """
+                message hoglake_schema {
+                  optional group r = 1 {
+                    optional group x (VARIANT(1)) = 2 {
+                      required binary metadata;
+                      optional binary value;
+                      optional group typed_value {
+                        required group $Browser {
+                          optional binary value;
+                          optional binary typed_value (STRING);
+                        }
+                      }
+                    }
+                  }
+                  optional group l (LIST) = 3 {
+                    repeated group list {
+                      optional group element (VARIANT(1)) = 4 {
+                        required binary metadata;
+                        optional binary value;
+                        optional int64 typed_value;
+                      }
+                    }
+                  }
+                }
+                """);
+        assertThat(schema.primitiveTypes()).isEmpty();
+    }
+
+    private static HoglakeColumnHandle declared(String name, long fieldId, String declaration)
+    {
+        return new HoglakeColumnHandle(name, fieldId, VARIANT, true, List.of(), "variant", null, List.of(), Optional.of(declaration));
     }
 
     @Test
@@ -264,7 +337,7 @@ class TestHoglakeVariantShredding
         assertInvalidProperty(
                 columnWithProperty("v", VARIANT, "{\"type\": \"object\", \"fields\": [{\"name\": \"\\ud800\", \"type\": \"string\"}, {\"name\": \"\\udc00\", \"type\": \"string\"}]}"),
                 "Invalid shredding property of column v: $ has a field name with an unpaired surrogate");
-        assertThat(HoglakeVariantShredding.schema(column(objectWith("\\ud83d\\ude00"))).value())
+        assertThat(schema(column(objectWith("\\ud83d\\ude00"))).value())
                 .isEqualTo(object(field("\ud83d\ude00", primitive(ShreddedType.STRING))));
 
         // The names on the way to a field are counted in bytes of UTF-8, up to 1024: a name of
@@ -272,14 +345,14 @@ class TestHoglakeVariantShredding
         for (String character : ImmutableList.of("a", "\u00e9", "\u20ac", "\ud83d\ude00")) {
             int width = character.getBytes(UTF_8).length;
             String name = character.repeat(1024 / width) + "a".repeat(1024 % width);
-            HoglakeVariantShredding.schema(column(objectWith(name)));
+            schema(column(objectWith(name)));
             assertInvalid(objectWith(name + "a"), "$ has a field whose name, with the names above it, is longer than 1024 bytes");
         }
         String parent = "p".repeat(1000);
-        HoglakeVariantShredding.schema(column(objectWith(parent, "c".repeat(24))));
+        schema(column(objectWith(parent, "c".repeat(24))));
         assertInvalid(objectWith(parent, "c".repeat(25)), "$." + parent + " has a field whose name, with the names above it, is longer than 1024 bytes");
         // An array adds no name
-        HoglakeVariantShredding.schema(column("{\"type\": \"array\", \"element\": " + objectWith("a".repeat(1024)) + "}"));
+        schema(column("{\"type\": \"array\", \"element\": " + objectWith("a".repeat(1024)) + "}"));
         assertInvalid(
                 "{\"type\": \"object\", \"fields\": [{\"name\": \"" + parent + "\", \"type\": \"array\", \"element\": " + objectWith("c".repeat(25)) + "}]}",
                 "$." + parent + "[*] has a field whose name, with the names above it, is longer than 1024 bytes");
@@ -328,11 +401,16 @@ class TestHoglakeVariantShredding
 
     private static void assertInvalid(String declaration, String message)
     {
-        assertThatThrownBy(() -> HoglakeVariantShredding.schema(column(declaration)))
+        assertThatThrownBy(() -> schema(column(declaration)))
                 .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_INVALID_VARIANT_SHREDDING.toErrorCode()))
                 .hasMessage("Invalid type_params.shredding of column v: " + message);
         assertThatThrownBy(() -> HoglakeVariantShredding.checkWritable(List.of(column(declaration))))
                 .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_INVALID_VARIANT_SHREDDING.toErrorCode()));
+    }
+
+    private static VariantShreddingSchema schema(HoglakeColumnHandle column)
+    {
+        return HoglakeVariantShredding.schema(column, column.name());
     }
 
     private static HoglakeColumnHandle column(String declaration)

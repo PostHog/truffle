@@ -14,7 +14,6 @@
 package io.trino.plugin.hoglake;
 
 import com.google.common.collect.ImmutableMap;
-import io.trino.spi.TrinoException;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
@@ -28,7 +27,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.lang.Math.toIntExact;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.MICROS;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.NANOS;
@@ -43,19 +41,35 @@ import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REPEATED;
 import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 
-public record HoglakeParquetSchema(MessageType messageType, Map<List<String>, Type> primitiveTypes)
+/**
+ * @param shreddedVariantPaths the catalog path of each shredded VARIANT, such as
+ *         {@code l.element}, by its dotted Parquet path, such as {@code l.list.element}
+ */
+public record HoglakeParquetSchema(MessageType messageType, Map<List<String>, Type> primitiveTypes, Map<String, String> shreddedVariantPaths)
 {
     public static HoglakeParquetSchema create(List<HoglakeColumnHandle> columns)
     {
+        // Refuses an invalid declaration naming its catalog path, which has no list or map groups
+        HoglakeVariantShredding.checkWritable(columns);
         Types.MessageTypeBuilder message = Types.buildMessage();
         ImmutableMap.Builder<List<String>, Type> types = ImmutableMap.builder();
+        ImmutableMap.Builder<String, String> variantPaths = ImmutableMap.builder();
         for (HoglakeColumnHandle column : columns) {
-            message.addField(field(column, List.of(), types));
+            message.addField(field(column, List.of(), column.name(), types, variantPaths));
         }
-        return new HoglakeParquetSchema(message.named("hoglake_schema"), types.buildOrThrow());
+        return new HoglakeParquetSchema(message.named("hoglake_schema"), types.buildOrThrow(), variantPaths.buildOrThrow());
     }
 
-    private static org.apache.parquet.schema.Type field(HoglakeColumnHandle column, List<String> parent, ImmutableMap.Builder<List<String>, Type> types)
+    /**
+     * @param catalogPath the dotted catalog path of the column, with {@code element} for
+     *         the element of a list and {@code value} for the value of a map
+     */
+    private static org.apache.parquet.schema.Type field(
+            HoglakeColumnHandle column,
+            List<String> parent,
+            String catalogPath,
+            ImmutableMap.Builder<List<String>, Type> types,
+            ImmutableMap.Builder<String, String> variantPaths)
     {
         List<String> path = new ArrayList<>(parent);
         path.add(column.name());
@@ -63,7 +77,7 @@ public record HoglakeParquetSchema(MessageType messageType, Map<List<String>, Ty
         String wire = column.hoglakeType();
         if (wire.equals("struct")) {
             var group = Types.buildGroup(repetition);
-            column.children().forEach(child -> group.addField(field(child, path, types)));
+            column.children().forEach(child -> group.addField(field(child, path, catalogPath + "." + child.name(), types, variantPaths)));
             return group.id(toIntExact(column.fieldId())).named(column.name());
         }
         if (wire.equals("list") || wire.equals("map")) {
@@ -72,7 +86,7 @@ public record HoglakeParquetSchema(MessageType messageType, Map<List<String>, Ty
             String repeatedName = list ? "list" : "key_value";
             repeatedPath.add(repeatedName);
             var repeated = Types.buildGroup(REPEATED);
-            column.children().forEach(child -> repeated.addField(field(child, repeatedPath, types)));
+            column.children().forEach(child -> repeated.addField(field(child, repeatedPath, catalogPath + "." + child.name(), types, variantPaths)));
             return Types.buildGroup(repetition)
                     .as(list ? LogicalTypeAnnotation.listType() : LogicalTypeAnnotation.mapType())
                     .addField(repeated.named(repeatedName))
@@ -80,10 +94,8 @@ public record HoglakeParquetSchema(MessageType messageType, Map<List<String>, Ty
         }
         if (wire.equals("variant")) {
             if (column.variantShredding().isPresent()) {
-                if (!parent.isEmpty()) {
-                    throw new TrinoException(NOT_SUPPORTED, "Hoglake writes shredded VARIANT values only in top-level columns: " + column.name());
-                }
-                return HoglakeVariantShredding.schema(column).toParquetType(column.name(), repetition).withId(toIntExact(column.fieldId()));
+                variantPaths.put(String.join(".", path), catalogPath);
+                return HoglakeVariantShredding.schema(column, catalogPath).toParquetType(column.name(), repetition).withId(toIntExact(column.fieldId()));
             }
             return Types.buildGroup(repetition).as(LogicalTypeAnnotation.variantType((byte) 1))
                     .addField(Types.required(BINARY).named("metadata"))

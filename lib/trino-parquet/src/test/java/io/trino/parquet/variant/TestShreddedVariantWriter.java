@@ -1446,6 +1446,47 @@ public class TestShreddedVariantWriter
     }
 
     @Test
+    public void testNestedStatistics()
+            throws IOException
+    {
+        // A shredded VARIANT that is a list element has a leaf entry for each element, and
+        // one for each null or empty list
+        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("n", primitive(ShreddedType.INT64))));
+        MessageType messageType = Types.buildMessage()
+                .addField(Types.optionalGroup().as(listType())
+                        .addField(Types.repeatedGroup().addField(schema.toParquetType("element", OPTIONAL)).named("list"))
+                        .named("l"))
+                .named("test");
+        ArrayType listType = new ArrayType(VARIANT);
+        ArrayBlockBuilder lists = listType.createBlockBuilder(null, 5);
+        appendList(lists, Optional.of(ImmutableList.of(Optional.of(variantObject("n", 5L)), Optional.of(variantObject("n", "999")))));
+        appendList(lists, Optional.empty());
+        appendList(lists, Optional.of(ImmutableList.of()));
+        appendList(lists, Optional.of(ImmutableList.of(Optional.empty())));
+        appendList(lists, Optional.of(ImmutableList.of(Optional.of(variantObject("n", 10L)))));
+        Slice file = writeParquetFile(WRITER_OPTIONS, messageType, ImmutableMap.of(), ImmutableList.of(new Page(lists.build())));
+        try (ParquetDataSource dataSource = new TestingParquetDataSource(file, READER_OPTIONS)) {
+            ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+            Map<String, Statistics<?>> statistics = metadata.getBlocks().getFirst().columns().stream()
+                    .collect(toImmutableMap(column -> column.getPath().toDotString(), ColumnChunkMetadata::getStatistics));
+            assertThat(statistics.keySet()).containsExactly(
+                    "l.list.element.metadata",
+                    "l.list.element.value",
+                    "l.list.element.typed_value.n.value",
+                    "l.list.element.typed_value.n.typed_value");
+
+            // Six entries: three non-null elements, a null element, a null list and an empty list
+            assertThat(statistics.get("l.list.element.metadata").getNumNulls()).isEqualTo(3);
+            assertThat(statistics.get("l.list.element.value").getNumNulls()).isEqualTo(6);
+            assertThat(statistics.get("l.list.element.typed_value.n.value").getNumNulls()).isEqualTo(5);
+            Statistics<?> n = statistics.get("l.list.element.typed_value.n.typed_value");
+            assertThat(n.getNumNulls()).isEqualTo(4);
+            assertThat(n.genericGetMin()).isEqualTo(5L);
+            assertThat(n.genericGetMax()).isEqualTo(10L);
+        }
+    }
+
+    @Test
     public void testParquetTestingCasesRoundTrip()
             throws IOException
     {

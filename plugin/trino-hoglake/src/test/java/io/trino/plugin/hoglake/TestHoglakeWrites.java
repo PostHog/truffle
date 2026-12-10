@@ -717,12 +717,82 @@ final class TestHoglakeWrites
             assertQuery(
                     "SELECT CAST(properties['$browser'] AS varchar), CAST(properties['extra'] AS boolean) FROM shredded_events WHERE id = 2",
                     "VALUES ('Firefox', true)");
+        }
+        finally {
+            idempotentMutation = false;
+        }
+    }
 
-            // Hoglake reads shredded files only in top-level columns
-            runner.execute("CREATE TABLE nested_shredding (r row(x variant))");
-            declareShredding("nested_shredding", List.of("r", "x"), Map.of("type", "string"));
-            assertThatThrownBy(() -> runner.execute("INSERT INTO nested_shredding SELECT CAST(ROW(CAST(JSON '\"a\"' AS variant)) AS row(x variant))"))
-                    .hasMessage("Hoglake writes shredded VARIANT values only in top-level columns: x");
+    @Test
+    void testNestedShreddedVariantWrites()
+            throws IOException
+    {
+        // A ROW field, an ARRAY element and a MAP value with declared layouts, written by
+        // INSERT, UPDATE and MERGE, read back as the same table without declarations
+        idempotentMutation = true;
+        try {
+            for (String table : List.of("nested_shredded", "nested_twin")) {
+                runner.execute("CREATE TABLE " + table + " (id bigint, r row(x variant, y bigint), l array(variant), m map(varchar, variant))");
+            }
+            Map<String, Object> object = Map.of("type", "object", "fields", List.of(
+                    Map.of("name", "a", "type", "int64"),
+                    Map.of("name", "Plan", "type", "string"),
+                    Map.of("name", "tags", "type", "array", "element", Map.of("type", "string"))));
+            declareShredding("nested_shredded", List.of("r", "x"), object);
+            declareShredding("nested_shredded", List.of("l", "element"), Map.of("type", "int64"));
+            declareShredding("nested_shredded", List.of("m", "value"), object);
+
+            String rows =
+                    """
+                    (1, '{"a": 1, "Plan": "free", "tags": ["x", null]}', '[1, 2]', '{"a": 5, "plan": "lower"}'),
+                    (2, '{"a": "not a number", "Plan": 7, "tags": "no", "other": true}', '["s", null, 3.5]', '"scalar"'),
+                    (3, 'null', '[]', '{}'),
+                    (4, NULL, NULL, NULL),
+                    (5, '[1, {"a": 2}]', '[{"a": 1}]', '{"Plan": "pro", "PLAN": "upper", "tags": []}')
+                    """;
+            for (String table : List.of("nested_shredded", "nested_twin")) {
+                runner.execute(
+                        """
+                        INSERT INTO %s
+                        SELECT
+                            id,
+                            CASE WHEN x IS NULL THEN NULL ELSE CAST(ROW(CAST(json_parse(x) AS variant), id * 10) AS row(x variant, y bigint)) END,
+                            CASE WHEN l IS NULL THEN NULL ELSE transform(CAST(json_parse(l) AS array(json)), e -> CAST(e AS variant)) END,
+                            CASE WHEN m IS NULL THEN NULL ELSE MAP(ARRAY['k1', 'k2', 'k3'], ARRAY[CAST(json_parse(m) AS variant), NULL, CAST(JSON 'null' AS variant)]) END
+                        FROM (VALUES %s) AS t(id, x, l, m)
+                        """.formatted(table, rows));
+                runner.execute("UPDATE " + table + " SET r = CAST(ROW(CAST(JSON '{\"a\": 99, \"new\": [1]}' AS variant), 0) AS row(x variant, y bigint)) WHERE id = 2");
+                runner.execute(
+                        """
+                        MERGE INTO %s t USING (VALUES 3, 6) s(id) ON t.id = s.id
+                        WHEN MATCHED THEN UPDATE SET l = ARRAY[CAST(JSON '7' AS variant), NULL]
+                        WHEN NOT MATCHED THEN INSERT VALUES (s.id, NULL, ARRAY[CAST(JSON '"six"' AS variant)], MAP(ARRAY['k'], ARRAY[CAST(JSON '{"a": 6}' AS variant)]))
+                        """.formatted(table));
+            }
+
+            String read = "SELECT id, r IS NULL, r.y, json_format(CAST(r.x AS json)), r.x IS NULL, transform(l, e -> coalesce(json_format(CAST(e AS json)), 'SQL NULL')), " +
+                    "transform_values(m, (k, v) -> coalesce(json_format(CAST(v AS json)), 'SQL NULL')), " +
+                    "try(CAST(r.x['a'] AS varchar)), try(CAST(r.x['Plan'] AS varchar)), try(CAST(m['k1']['PLAN'] AS varchar)) FROM ";
+            assertThat(runner.execute("SELECT count(*) FROM nested_shredded").getOnlyValue()).isEqualTo(6L);
+            assertQuery(read + "nested_shredded", read + "nested_twin");
+
+            // The files have the shredded layout at each nested position, with the field id only on the group
+            List<SchemaElement> schema = writtenSchema("nested_shredded");
+            for (String parent : List.of("r", "l", "m")) {
+                SchemaElement parentGroup = schema.stream().filter(element -> element.getName().equals(parent)).collect(onlyElement());
+                int index = schema.indexOf(parentGroup);
+                SchemaElement variant = schema.subList(index + 1, schema.size()).stream()
+                        .filter(element -> element.isSetLogicalType() && element.getLogicalType().equals(LogicalTypes.VARIANT((byte) 1)))
+                        .findFirst()
+                        .orElseThrow();
+                assertThat(variant.isSetField_id()).as(parent).isTrue();
+                List<SchemaElement> variantChildren = schema.subList(schema.indexOf(variant) + 1, schema.indexOf(variant) + 1 + variant.getNum_children());
+                assertThat(variantChildren).as(parent).extracting(SchemaElement::getName).containsExactly("metadata", "value", "typed_value");
+                assertThat(variantChildren).as(parent).allSatisfy(element -> assertThat(element.isSetField_id()).isFalse());
+            }
+            // Object keys keep their case in the footer
+            assertThat(schema).extracting(SchemaElement::getName).contains("Plan");
+            assertThat(writtenSchema("nested_twin")).extracting(SchemaElement::getName).doesNotContain("typed_value");
         }
         finally {
             idempotentMutation = false;

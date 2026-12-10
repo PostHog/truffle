@@ -30,6 +30,7 @@ import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
+import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
 import io.trino.spi.Plugin;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
@@ -63,6 +64,7 @@ import io.trino.spi.transaction.IsolationLevel;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.StandaloneQueryRunner;
 import io.trino.transaction.TransactionId;
+import org.apache.parquet.format.SchemaElement;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -221,6 +223,19 @@ final class TestHoglakeLocalWrites
                 // Unfiltered DELETE reaches the row-level merge writer via applyDelete returning empty
                 runner.execute(writer, "DELETE FROM hoglake.scratch.items");
                 assertThat(runner.execute(writer, "SELECT count(*) FROM hoglake.scratch.items").getOnlyValue()).isEqualTo(0L);
+
+                // A VARIANT field of a struct with a declared layout is written shredded
+                server.nestedShredding = Map.of("type", "object", "fields", List.of(Map.of("name", "a", "type", "int64")));
+                runner.execute(writer, "CREATE TABLE hoglake.scratch.nested_variants (id BIGINT, r ROW(v VARIANT))");
+                server.nestedShredding = null;
+                runner.execute(writer, "INSERT INTO hoglake.scratch.nested_variants VALUES " +
+                        "(1, ROW(CAST(JSON '{\"a\": 1, \"b\": \"x\"}' AS VARIANT))), (2, ROW(CAST(JSON '{\"a\": \"text\"}' AS VARIANT))), (3, ROW(NULL)), (4, NULL)");
+                assertThat(runner.execute(writer, "SELECT id, json_format(CAST(r.v AS JSON)), r IS NULL FROM hoglake.scratch.nested_variants ORDER BY id").getMaterializedRows())
+                        .extracting(row -> row.getField(0) + ":" + row.getField(1) + ":" + row.getField(2))
+                        .containsExactly("1:{\"a\":1,\"b\":\"x\"}:false", "2:{\"a\":\"text\"}:false", "3:null:false", "4:null:true");
+                assertThat(writtenSchemaNames(memoryFs, server.tables.get("scratch").get("nested_variants").files.stream().map(file -> file.path).toList()))
+                        .containsSubsequence("r", "v", "metadata", "value", "typed_value", "a", "value", "typed_value");
+                runner.execute(writer, "DROP TABLE hoglake.scratch.nested_variants");
 
                 // Default-precision TIMESTAMP normalization and NOT NULL constraint enforcement
                 runner.execute(writer, "CREATE TABLE hoglake.scratch.strict_items (id BIGINT NOT NULL, ts TIMESTAMP)");
@@ -639,6 +654,21 @@ final class TestHoglakeLocalWrites
                 .build();
     }
 
+    /**
+     * The field names of the Thrift schema of the one data file of a table.
+     */
+    private static List<String> writtenSchemaNames(MemoryFileSystemFactory storage, List<String> paths)
+            throws IOException
+    {
+        assertThat(paths).hasSize(1);
+        Location location = S3ToMemoryFileSystem.rewrite(Location.of(paths.getFirst()));
+        try (var input = storage.create(ConnectorIdentity.ofUser("test")).newInputFile(location).newStream()) {
+            return ConnectorTestFixtures.fileMetaData(input.readAllBytes()).getSchema().stream()
+                    .map(SchemaElement::getName)
+                    .toList();
+        }
+    }
+
     private static List<String> storedObjects(MemoryFileSystemFactory storage)
             throws IOException
     {
@@ -820,11 +850,38 @@ final class TestHoglakeLocalWrites
         private final Map<String, Long> namespaces = new ConcurrentHashMap<>();
         private final Map<String, Map<String, TableState>> tables = new ConcurrentHashMap<>();
         private HttpServer httpServer;
+        // The layout that new tables declare for their nested VARIANT fields
+        private volatile Map<String, Object> nestedShredding;
 
         private FakeLocalOnlyServer()
         {
             namespaces.put("local_team_4", 1L);
             tables.put("local_team_4", new ConcurrentHashMap<>());
+        }
+
+        /**
+         * A catalog column for a requested column definition, with its children, and with
+         * the {@link #nestedShredding} layout on each VARIANT field of a struct, list or map.
+         */
+        private Map<String, Object> column(JsonNode definition, AtomicInteger fieldIds, boolean nested)
+        {
+            Map<String, Object> column = new LinkedHashMap<>();
+            column.put("field_id", fieldIds.getAndIncrement());
+            column.put("name", definition.get("name").asText());
+            column.put("type", definition.get("type").asText());
+            column.put("nullable", definition.path("nullable").asBoolean(true));
+            Map<String, Object> shredding = nestedShredding;
+            if (nested && shredding != null && definition.get("type").asText().equals("variant")) {
+                column.put("type_params", Map.of("shredding", shredding));
+            }
+            List<Map<String, Object>> children = new ArrayList<>();
+            for (JsonNode child : definition.path("children")) {
+                children.add(column(child, fieldIds, true));
+            }
+            if (!children.isEmpty()) {
+                column.put("children", children);
+            }
+            return column;
         }
 
         private void seedLocalTable(String namespace, String tableName, String tableUuid)
@@ -961,13 +1018,9 @@ final class TestHoglakeLocalWrites
                         return;
                     }
                     List<Map<String, Object>> cols = new ArrayList<>();
-                    int colId = 1;
+                    AtomicInteger colId = new AtomicInteger(1);
                     for (JsonNode c : req.get("columns")) {
-                        cols.add(Map.of(
-                                "field_id", colId++,
-                                "name", c.get("name").asText(),
-                                "type", c.get("type").asText(),
-                                "nullable", c.path("nullable").asBoolean(true)));
+                        cols.add(column(c, colId, false));
                     }
                     long snap = snapshot.incrementAndGet();
                     TableState state = new TableState(ns, name, UUID.randomUUID().toString(), snap, cols);
