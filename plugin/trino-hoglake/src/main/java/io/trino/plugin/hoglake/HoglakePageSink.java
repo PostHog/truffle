@@ -20,6 +20,7 @@ import io.airlift.slice.Slice;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.parquet.variant.InvalidVariantException;
 import io.trino.parquet.writer.ParquetWriter;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
@@ -213,6 +214,12 @@ public class HoglakePageSink
     private void writePage(Page page, List<String> values)
             throws IOException
     {
+        // Before a file is opened, so that an invalid value does not leave one to delete
+        Block[] physical = new Block[handle.columns().size()];
+        for (int index = 0; index < physical.length; index++) {
+            HoglakeColumnHandle column = handle.columns().get(index);
+            physical[index] = HoglakeUnsigned.convert(column, HoglakeVariantValues.repair(column, page.getBlock(index)), true);
+        }
         if (!partitionValues.equals(values)) {
             closeFile();
             partitionValues = values;
@@ -241,11 +248,13 @@ public class HoglakePageSink
                     Optional.empty(),
                     Optional.empty());
         }
-        Block[] physical = new Block[handle.columns().size()];
-        for (int index = 0; index < physical.length; index++) {
-            physical[index] = HoglakeUnsigned.convert(handle.columns().get(index), page.getBlock(index), true);
+        try {
+            writer.write(new Page(page.getPositionCount(), physical));
         }
-        writer.write(new Page(page.getPositionCount(), physical));
+        catch (InvalidVariantException e) {
+            // A shredded VARIANT that cannot be written; the message starts with its Parquet path
+            throw new TrinoException(CONSTRAINT_VIOLATION, "Invalid VARIANT value: " + e.getMessage(), e);
+        }
         rows += page.getPositionCount();
         if (writer.getEstimatedWrittenBytes() >= TARGET_FILE_SIZE) {
             closeFile();

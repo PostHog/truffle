@@ -824,9 +824,27 @@ residuals. Statistics remain field-ID keyed and are populated by the existing
 server hydrator. VARIANT columns are written unshredded unless they declare a
 shredded layout, see [](hoglake-shredded-variant).
 
+Every `VARIANT` value is written with the fields of each object in field name
+order, and with a `sorted_strings` flag only on a dictionary that is sorted, at
+any depth and whether or not the column declares a layout. Some writers, such as
+DuckDB, write values without both, and reads copy values as they are, so an
+`INSERT ... SELECT` from such files repairs them. A value whose encoding is
+invalid, such as a truncated value or an object with two fields of the same
+name, fails the write with `CONSTRAINT_VIOLATION`, and the message names the
+column. A repair rebuilds a value it changes recursively, so such a value fails
+the write if it nests more than 1000 levels deep; values without defects are
+written at any depth. A SQL NULL and a variant null, such as
+`CAST(JSON 'null' AS VARIANT)`, are written as they are in every position: the
+first as a NULL, the second as a non-NULL value that is a variant null. A
+`NOT NULL` column refuses a SQL NULL and accepts a variant null.
+
 An insert registers all its files in one catalog commit. Its table UUID and read
 snapshot guard against concurrent table replacement or schema changes. Concurrent
-appends are allowed. Empty inserts do not create files or commits.
+appends are allowed. Empty inserts do not create files or commits. A schema
+change after the insert read the table, such as a new `VARIANT` layout, fails
+the insert with `TRANSACTION_CONFLICT` and a message that contains
+`ddl_since_read_snapshot`. No file is registered, and the insert must run again
+so that it writes the new layout.
 
 CREATE and CTAS require a server advertising `atomic-table-creation-v1`.
 The connector prepares an unpublished operation, writes its files, then publishes
