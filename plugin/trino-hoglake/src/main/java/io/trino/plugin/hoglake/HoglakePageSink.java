@@ -390,8 +390,10 @@ public class HoglakePageSink
                 writer.close();
             }
         }
-        catch (IOException e) {
-            // Still attempt to remove every file opened by this sink.
+        catch (IOException | RuntimeException e) {
+            // Still attempt to remove every file opened by this sink. A write that failed
+            // part way, such as on an invalid VARIANT value, leaves the columns before it
+            // with buffered values that closing refuses to write.
         }
         finally {
             writer = null;
