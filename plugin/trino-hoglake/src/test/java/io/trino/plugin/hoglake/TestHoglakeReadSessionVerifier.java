@@ -47,6 +47,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -247,6 +252,116 @@ final class TestHoglakeReadSessionVerifier
             assertThat(grant.toString()).isEqualTo("StorageGrant{redacted}");
         }
         assertThatThrownBy(() -> context.grants().clear()).isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void testVerifiedTokenCacheHitExpiryJwksRotationAndTamperedRejection()
+    {
+        long base = NOW.getEpochSecond();
+        AtomicLong nowSeconds = new AtomicLong(base);
+        HoglakeReadSessionVerifier cachedVerifier = verifier(new AdjustableClock(nowSeconds, ZoneOffset.UTC));
+
+        Map<String, Object> claims = validClaims();
+        claims.put("nbf", base - 1);
+        claims.put("iat", base - 1);
+        claims.put("exp", base + 60);
+        aws(claims).put("expires_at", base + 120);
+        claims.put("session_deadline", base + 180);
+        String jwt = token(key, KID, claims);
+
+        // First verify performs ECDSA signature check; repeated verifies hit the cache.
+        HoglakeReadSessionContext first = cachedVerifier.verify(session(USER, PRINCIPAL, jwt));
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(1L);
+        HoglakeReadSessionContext second = cachedVerifier.verify(session(USER, PRINCIPAL, jwt));
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(1L);
+        assertThat(second.catalog()).isEqualTo(first.catalog());
+        assertThat(second.user()).isEqualTo(USER);
+        assertThat(second.token()).isEqualTo(jwt);
+
+        // Same principal with another user in the same database still hits the cache and reflects the caller's user.
+        HoglakeReadSessionContext sameDb = cachedVerifier.verify(session("example.other_alice", PRINCIPAL, jwt));
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(1L);
+        assertThat(sameDb.user()).isEqualTo("example.other_alice");
+
+        // Identity mismatch on a cached token is still rejected without leaking authority.
+        assertAuthorityDenied(() -> cachedVerifier.verify(session("example.bob", "example.bob", jwt)), jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+        assertAuthorityDenied(() -> cachedVerifier.verify(session("other.alice", PRINCIPAL, jwt)), jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+
+        // Tampered signature is always rejected and never cached.
+        String tampered = jwt.substring(0, jwt.length() - 2) + (jwt.endsWith("AA") ? "BB" : "AA");
+        assertAuthorityDenied(() -> cachedVerifier.verify(session(USER, PRINCIPAL, tampered)), tampered, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+        assertAuthorityDenied(() -> cachedVerifier.verify(session(USER, PRINCIPAL, tampered)), tampered, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+
+        // Advancing clock to exp bypasses the cache; advancing past aws.expires_at rejects immediately.
+        long verificationsBeforeExpiry = cachedVerifier.signatureVerificationCount();
+        nowSeconds.set(base + 60);
+        assertThat(cachedVerifier.verify(session(USER, PRINCIPAL, jwt)).catalog()).isEqualTo(CATALOG);
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(verificationsBeforeExpiry + 1);
+        nowSeconds.set(base + 120);
+        assertAuthorityDenied(() -> cachedVerifier.verify(session(USER, PRINCIPAL, jwt)), jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+
+        // Reset clock inside the valid window, warm the cache, then rotate JWKS removing the signing key.
+        nowSeconds.set(base);
+        assertThat(cachedVerifier.verify(session(USER, PRINCIPAL, jwt)).catalog()).isEqualTo(CATALOG);
+        long verificationsBeforeRotation = cachedVerifier.signatureVerificationCount();
+        assertThat(cachedVerifier.verify(session(USER, PRINCIPAL, jwt)).catalog()).isEqualTo(CATALOG);
+        assertThat(cachedVerifier.signatureVerificationCount()).isEqualTo(verificationsBeforeRotation);
+
+        KeyPair replacementKey = keyPair();
+        writeJwks(jwksFile, replacementKey, "rotated-key");
+        ticker.addAndGet(SECONDS.toNanos(30));
+        assertAuthorityDenied(() -> cachedVerifier.verify(session(USER, PRINCIPAL, jwt)), jwt, ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
+    }
+
+    @Test
+    void testConcurrentVerificationWaitsForInFlightJwksWithdrawal()
+            throws Exception
+    {
+        CountDownLatch reloadStarted = new CountDownLatch(1);
+        CountDownLatch releaseReload = new CountDownLatch(1);
+        AtomicLong localTicker = new AtomicLong();
+        HoglakeReadSessionVerifier reloadingVerifier = new HoglakeReadSessionVerifier(
+                ISSUER,
+                jwksFile,
+                DEFAULT_PROFILE,
+                REMOTE_TARGETS,
+                ImmutableSet.of(BACKEND_UUID),
+                Optional.of(REGION),
+                60,
+                900,
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                localTicker::get,
+                () -> {
+                    reloadStarted.countDown();
+                    try {
+                        releaseReload.await(10, TimeUnit.SECONDS);
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+
+        String jwt = token(key, KID, validClaims());
+        assertThat(reloadingVerifier.verify(session(USER, PRINCIPAL, jwt)).catalog()).isEqualTo(CATALOG);
+        assertThat(reloadingVerifier.signatureVerificationCount()).isEqualTo(1L);
+
+        // Withdraw the original key and make the reload due.
+        writeJwks(jwksFile, keyPair(), "replacement-key");
+        localTicker.addAndGet(SECONDS.toNanos(30));
+
+        try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
+            Future<?> first = executor.submit(() -> assertAuthorityDenied(() -> reloadingVerifier.verify(session(USER, PRINCIPAL, jwt)), jwt));
+            assertThat(reloadStarted.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // A concurrent verification arriving while reload is in flight must wait for the
+            // new keys rather than taking the fast path and accepting the withdrawn key.
+            Future<?> second = executor.submit(() -> assertAuthorityDenied(() -> reloadingVerifier.verify(session(USER, PRINCIPAL, jwt)), jwt));
+            assertThat(second.isDone()).isFalse();
+
+            releaseReload.countDown();
+            first.get(10, TimeUnit.SECONDS);
+            second.get(10, TimeUnit.SECONDS);
+        }
     }
 
     @Test
