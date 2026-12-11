@@ -27,6 +27,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.connector.ViewNotFoundException;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -495,10 +496,19 @@ public class HoglakeClient
         if (addFiles != null && !addFiles.isEmpty()) {
             body.put("add_files", addFiles);
         }
-        HoglakeDtos.Table result = post(
-                namespacePath(namespace, "/tables"),
-                body,
-                new TypeReference<HoglakeDtos.Table>() {});
+        HoglakeDtos.Table result;
+        try {
+            result = post(
+                    namespacePath(namespace, "/tables"),
+                    body,
+                    new TypeReference<HoglakeDtos.Table>() {});
+        }
+        catch (TrinoException e) {
+            if (!replace && StandardErrorCode.TRANSACTION_CONFLICT.toErrorCode().equals(e.getErrorCode())) {
+                throw new TrinoException(StandardErrorCode.ALREADY_EXISTS, "Hoglake table already exists");
+            }
+            throw e;
+        }
         if (result == null || !table.equals(result.name()) || result.tableUuid() == null) {
             throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake create table response; outcome may be unknown");
         }
@@ -546,6 +556,8 @@ public class HoglakeClient
             String dialect,
             String sql,
             boolean replace,
+            String expectedViewUuid,
+            String expectedDialect,
             HoglakeDtos.OperationMetadata operationMetadata)
     {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -554,6 +566,12 @@ public class HoglakeClient
         body.put("sql", sql);
         if (replace) {
             body.put("replace", true);
+            if (expectedViewUuid != null && !expectedViewUuid.isBlank()) {
+                body.put("expected_view_uuid", expectedViewUuid);
+            }
+            if (expectedDialect != null && !expectedDialect.isBlank()) {
+                body.put("expected_dialect", expectedDialect);
+            }
         }
         if (operationMetadata != null) {
             body.put("author", operationMetadata.author());
@@ -568,11 +586,19 @@ public class HoglakeClient
 
     public void dropView(String namespace, String view, HoglakeDtos.OperationMetadata operationMetadata)
     {
-        validateLifecycleResult(write(
-                "DELETE",
-                viewPath(namespace, view, "?" + operationMetadataQuery(operationMetadata)),
-                null,
-                new TypeReference<HoglakeDtos.CommitResult>() {}));
+        try {
+            validateLifecycleResult(write(
+                    "DELETE",
+                    viewPath(namespace, view, "?" + operationMetadataQuery(operationMetadata)),
+                    null,
+                    new TypeReference<HoglakeDtos.CommitResult>() {}));
+        }
+        catch (TrinoException e) {
+            if (HOGLAKE_CATALOG_NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                throw new ViewNotFoundException(new SchemaTableName(namespace, view), e);
+            }
+            throw e;
+        }
     }
 
     public HoglakeDtos.View renameView(String namespace, String view, String newName, HoglakeDtos.OperationMetadata operationMetadata)
@@ -583,7 +609,16 @@ public class HoglakeClient
             body.put("author", operationMetadata.author());
             body.put("message", operationMetadata.message());
         }
-        HoglakeDtos.View result = post(viewPath(namespace, view, "/rename"), body, new TypeReference<HoglakeDtos.View>() {});
+        HoglakeDtos.View result;
+        try {
+            result = post(viewPath(namespace, view, "/rename"), body, new TypeReference<HoglakeDtos.View>() {});
+        }
+        catch (TrinoException e) {
+            if (HOGLAKE_CATALOG_NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                throw new ViewNotFoundException(new SchemaTableName(namespace, view), e);
+            }
+            throw e;
+        }
         if (result == null || result.name() == null) {
             throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake rename view response; outcome may be unknown");
         }
@@ -621,7 +656,14 @@ public class HoglakeClient
         return get(viewPath(namespace, view, ""), new TypeReference<HoglakeDtos.View>() {});
     }
 
-    public HoglakeDtos.View createLocalView(String namespace, String name, String dialect, String sql, boolean replace)
+    public HoglakeDtos.View createLocalView(
+            String namespace,
+            String name,
+            String dialect,
+            String sql,
+            boolean replace,
+            String expectedViewUuid,
+            String expectedDialect)
     {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("name", name);
@@ -629,8 +671,23 @@ public class HoglakeClient
         body.put("sql", sql);
         if (replace) {
             body.put("replace", true);
+            if (expectedViewUuid != null && !expectedViewUuid.isBlank()) {
+                body.put("expected_view_uuid", expectedViewUuid);
+            }
+            if (expectedDialect != null && !expectedDialect.isBlank()) {
+                body.put("expected_dialect", expectedDialect);
+            }
         }
-        HoglakeDtos.View result = post(namespacePath(namespace, "/views"), body, new TypeReference<HoglakeDtos.View>() {});
+        HoglakeDtos.View result;
+        try {
+            result = post(namespacePath(namespace, "/views"), body, new TypeReference<HoglakeDtos.View>() {});
+        }
+        catch (TrinoException e) {
+            if (!replace && StandardErrorCode.TRANSACTION_CONFLICT.toErrorCode().equals(e.getErrorCode())) {
+                throw new TrinoException(StandardErrorCode.ALREADY_EXISTS, "Hoglake view already exists");
+            }
+            throw e;
+        }
         if (result == null || result.name() == null) {
             throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake create view response; outcome may be unknown");
         }
@@ -640,11 +697,20 @@ public class HoglakeClient
     public void dropLocalView(String namespace, String view, String viewUuid)
     {
         String suffix = (viewUuid != null && !viewUuid.isBlank()) ? "?view_uuid=" + encode(viewUuid) : "";
-        HoglakeDtos.LocalViewDrop result = write(
-                "DELETE",
-                viewPath(namespace, view, suffix),
-                null,
-                new TypeReference<HoglakeDtos.LocalViewDrop>() {});
+        HoglakeDtos.LocalViewDrop result;
+        try {
+            result = write(
+                    "DELETE",
+                    viewPath(namespace, view, suffix),
+                    null,
+                    new TypeReference<HoglakeDtos.LocalViewDrop>() {});
+        }
+        catch (TrinoException e) {
+            if (HOGLAKE_CATALOG_NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                throw new ViewNotFoundException(new SchemaTableName(namespace, view), e);
+            }
+            throw e;
+        }
         if (result == null || result.droppedSnapshot() == null) {
             throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake drop view response; outcome may be unknown");
         }
@@ -652,10 +718,19 @@ public class HoglakeClient
 
     public HoglakeDtos.View renameLocalView(String namespace, String view, String newName)
     {
-        HoglakeDtos.View result = post(
-                viewPath(namespace, view, "/rename"),
-                Map.of("new_name", newName),
-                new TypeReference<HoglakeDtos.View>() {});
+        HoglakeDtos.View result;
+        try {
+            result = post(
+                    viewPath(namespace, view, "/rename"),
+                    Map.of("new_name", newName),
+                    new TypeReference<HoglakeDtos.View>() {});
+        }
+        catch (TrinoException e) {
+            if (HOGLAKE_CATALOG_NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                throw new ViewNotFoundException(new SchemaTableName(namespace, view), e);
+            }
+            throw e;
+        }
         if (result == null || result.name() == null) {
             throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake rename view response; outcome may be unknown");
         }
@@ -749,15 +824,13 @@ public class HoglakeClient
      */
     public Optional<HoglakeDtos.Table> getTableWithTotals(String namespace, String table)
     {
-        try {
-            return get(tablePath(namespace, table, "?totals=true"), new TypeReference<HoglakeDtos.Table>() {});
+        URI uri = URI.create(baseUri + tablePath(namespace, table, "?totals=true"));
+        FetchedResponse response = fetch(uri, requestTimeout, true);
+        if (response.statusCode() == 400) {
+            response.close();
+            return getTable(namespace, table);
         }
-        catch (TrinoException e) {
-            if (e.getErrorCode().equals(StandardErrorCode.INVALID_ARGUMENTS.toErrorCode())) {
-                return getTable(namespace, table);
-            }
-            throw e;
-        }
+        return interpret(uri, response, new TypeReference<HoglakeDtos.Table>() {});
     }
 
     /**
@@ -1359,8 +1432,8 @@ public class HoglakeClient
                     : send(request, HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
             if (status == 409) {
-                if (method.equals("POST") && path.equals(catalogPath("/namespaces")) && isAlreadyExists(response.body())) {
-                    throw new TrinoException(StandardErrorCode.ALREADY_EXISTS, "Hoglake namespace already exists");
+                if (method.equals("POST") && isAlreadyExists(response.body())) {
+                    throw new TrinoException(StandardErrorCode.ALREADY_EXISTS, "Hoglake resource already exists");
                 }
                 throw new TrinoException(StandardErrorCode.TRANSACTION_CONFLICT, "Hoglake write conflict: " + response.body());
             }

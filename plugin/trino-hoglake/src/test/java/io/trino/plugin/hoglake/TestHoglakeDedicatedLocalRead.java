@@ -599,17 +599,10 @@ final class TestHoglakeDedicatedLocalRead
                     .extracting(row -> List.of(row.getField(0), row.getField(1)))
                     .containsExactly(List.of(101L, "alpha"), List.of(202L, "beta"), List.of(303L, "gamma"));
 
-            // With aggregation pushdown disabled, the count comes from the Parquet file rather than the catalog's 999.
-            Session noAggPushdown = Session.builder(session)
-                    .setCatalogSessionProperty("hoglake", "aggregation_pushdown_enabled", "false")
-                    .build();
+            // The Host reports 999 rows for the table and for the file. The count comes from the Parquet file.
             int readsBeforeCount = fileSystems.reads().size();
-            assertThat(runner.execute(noAggPushdown, "SELECT count(*) FROM hoglake.team_4.events").getOnlyValue()).isEqualTo(3L);
+            assertThat(runner.execute(session, "SELECT count(*) FROM hoglake.team_4.events").getOnlyValue()).isEqualTo(3L);
             assertThat(fileSystems.reads().size()).isGreaterThan(readsBeforeCount);
-            // With aggregation pushdown enabled, the catalog's count is returned with zero object storage reads.
-            int readsBeforePushedCount = fileSystems.reads().size();
-            assertThat(runner.execute(session, "SELECT count(*) FROM hoglake.team_4.events").getOnlyValue()).isEqualTo(999L);
-            assertThat(fileSystems.reads().size()).isEqualTo(readsBeforePushedCount);
 
             // The session sees its own team schema and that schema's tables, and no other schema.
             assertThat(runner.execute(session, "SHOW SCHEMAS FROM hoglake").getOnlyColumnAsSet())
@@ -1384,12 +1377,9 @@ final class TestHoglakeDedicatedLocalRead
                     .extracting(row -> List.of(row.getField(0), row.getField(1)))
                     .containsExactly(List.of(1L, "alpha"), List.of(2L, "beta"), List.of(3L, "gamma"));
 
-            // With aggregation pushdown disabled, counts come from Parquet files rather than server totals.
-            Session noAggPushdown = Session.builder(session)
-                    .setCatalogSessionProperty("hoglake", "aggregation_pushdown_enabled", "false")
-                    .build();
-            assertThat(runner.execute(noAggPushdown, "SELECT count(*) FROM hoglake.team_4.events").getOnlyValue()).isEqualTo(2L);
-            assertThat(runner.execute(noAggPushdown, "SELECT count(*) FROM hoglake.local_team_4.metrics").getOnlyValue()).isEqualTo(3L);
+            // Counts come from Parquet files, not server totals.
+            assertThat(runner.execute(session, "SELECT count(*) FROM hoglake.team_4.events").getOnlyValue()).isEqualTo(2L);
+            assertThat(runner.execute(session, "SELECT count(*) FROM hoglake.local_team_4.metrics").getOnlyValue()).isEqualTo(3L);
 
             // Other reserved schemas are absent with zero HTTP requests; writes are refused on both schemas.
             int beforeRefused = requests.size();
@@ -1633,11 +1623,8 @@ final class TestHoglakeDedicatedLocalRead
             int readsBeforeCount = fileSystems.reads().size();
             assertThat(readsBeforeCount).isGreaterThan(0);
 
-            // With aggregation pushdown disabled, SELECT count(*) reads the 3-row Parquet file rather than the catalog's 999.
-            Session noAggPushdown = Session.builder(session)
-                    .setCatalogSessionProperty("hoglake", "aggregation_pushdown_enabled", "false")
-                    .build();
-            MaterializedResult count = runner.execute(noAggPushdown, "SELECT count(*) FROM hoglake.reports.metrics");
+            // SELECT count(*) reads the 3-row Parquet file rather than the catalog's 999.
+            MaterializedResult count = runner.execute(session, "SELECT count(*) FROM hoglake.reports.metrics");
             assertThat(count.getOnlyValue()).isEqualTo(3L);
             assertThat(fileSystems.reads().size()).isGreaterThan(readsBeforeCount);
 

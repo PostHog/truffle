@@ -506,7 +506,7 @@ public class HoglakeMetadata
                         snapshot,
                         table.tableUuid(),
                         table.columns().stream().map(HoglakeMetadata::toColumnHandle).toList())
-                        .withTotals(table.exactRecordCount(snapshot), table.exactFileSizeBytes(snapshot), table.exactDeleteCount(snapshot))
+                        .withTotals(table.exactRecordCount(snapshot), table.exactDeleteCount(snapshot))
                         .withStoredNames(storedNamespace(tableName, table), storedTableName(tableName, table)))
                 .map(handle -> (ConnectorTableHandle) (transaction == null ? handle : transaction.overlay(handle)))
                 .orElse(null);
@@ -556,7 +556,7 @@ public class HoglakeMetadata
                 pin,
                 table.tableUuid(),
                 table.columns().stream().map(HoglakeMetadata::toColumnHandle).toList())
-                .withTotals(table.exactRecordCount(pin), table.exactFileSizeBytes(pin), table.exactDeleteCount(pin))
+                .withTotals(table.exactRecordCount(pin), table.exactDeleteCount(pin))
                 .withRemote()
                 .withStoredNames(storedNamespace, storedTableName);
     }
@@ -596,7 +596,7 @@ public class HoglakeMetadata
     @Override
     public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        return HoglakeStatistics.build(session, (HoglakeTableHandle) tableHandle);
+        return HoglakeStatistics.build(session, (HoglakeTableHandle) tableHandle, false);
     }
 
     @Override
@@ -660,6 +660,8 @@ public class HoglakeMetadata
                     HoglakeViews.DIALECT,
                     encoded,
                     saveMode == SaveMode.REPLACE,
+                    null,
+                    saveMode == SaveMode.REPLACE ? HoglakeViews.DIALECT : null,
                     operationMetadata(session, saveMode == SaveMode.REPLACE ? "CREATE OR REPLACE VIEW" : "CREATE VIEW"));
         }
         catch (TrinoException e) {
@@ -714,7 +716,9 @@ public class HoglakeMetadata
         checkCallerExchangeWrite();
         checkWritable(viewName.getSchemaName());
         checkAutocommitDdl();
-        ConnectorViewDefinition existing = getView(session, viewName)
+        HoglakeDtos.View raw = client.getView(viewName.getSchemaName(), viewName.getTableName())
+                .orElseThrow(() -> new ViewNotFoundException(viewName));
+        ConnectorViewDefinition existing = HoglakeViews.decode(raw)
                 .orElseThrow(() -> new ViewNotFoundException(viewName));
         String encoded = HoglakeViews.encode(HoglakeViews.withComment(existing, comment));
         client.createView(
@@ -723,6 +727,8 @@ public class HoglakeMetadata
                 HoglakeViews.DIALECT,
                 encoded,
                 true,
+                raw.viewUuid(),
+                HoglakeViews.DIALECT,
                 operationMetadata(session, "COMMENT ON VIEW"));
     }
 

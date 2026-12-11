@@ -390,14 +390,6 @@ public final class HoglakeDtos
             return OptionalLong.of(recordCount);
         }
 
-        public OptionalLong exactFileSizeBytes(long snapshot)
-        {
-            if (fileSizeBytes == null || fileSizeBytes < 0 || totalsSnapshotId != null || (readSnapshotId != null && readSnapshotId != snapshot)) {
-                return OptionalLong.empty();
-            }
-            return OptionalLong.of(fileSizeBytes);
-        }
-
         public OptionalLong exactDeleteCount(long snapshot)
         {
             if (deleteCount == null || deleteCount < 0 || totalsSnapshotId != null || (readSnapshotId != null && readSnapshotId != snapshot)) {

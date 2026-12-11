@@ -150,6 +150,7 @@ import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_SES
 import static io.trino.spi.StandardErrorCode.ALREADY_EXISTS;
 import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
 import static io.trino.spi.StandardErrorCode.INVALID_COLUMN_REFERENCE;
+import static io.trino.spi.StandardErrorCode.NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static io.trino.spi.StandardErrorCode.TABLE_ALREADY_EXISTS;
@@ -1647,7 +1648,6 @@ final class HoglakeDedicatedReadPath
                     table.name())
                     .withTotals(
                             table.exactRecordCount(readSnapshotId),
-                            table.exactFileSizeBytes(readSnapshotId),
                             table.exactDeleteCount(readSnapshotId));
             HoglakeTableHandle existing = reader.pinnedTables().putIfAbsent(tableName, handle);
             return existing != null ? existing : handle;
@@ -1690,7 +1690,7 @@ final class HoglakeDedicatedReadPath
         {
             Reader reader = reader(session, transaction);
             HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
-            return HoglakeStatistics.build(session, handle);
+            return HoglakeStatistics.build(session, handle, true);
         }
 
         @Override
@@ -1759,53 +1759,10 @@ final class HoglakeDedicatedReadPath
                 List<List<ColumnHandle>> groupingSets)
         {
             Reader reader = reader(session, transaction);
-            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
-            return HoglakeAggregationPushdown.applyAggregation(
-                    session,
-                    handle,
-                    aggregates,
-                    assignments,
-                    groupingSets,
-                    statsFields -> {
-                        if (!statsFields.isEmpty() && !handle.remote()) {
-                            return null;
-                        }
-                        List<HoglakeDtos.ScanFile> scanFiles = discover(() -> {
-                            HoglakeClient client = reader.clientFor(session, handle.remote());
-                            if (handle.remote() && !statsFields.isEmpty()) {
-                                return client.planningScanPinned(
-                                        handle.schemaName(),
-                                        handle.tableName(),
-                                        handle.snapshotId(),
-                                        handle.tableUuid(),
-                                        statsFields);
-                            }
-                            return client.scanPinned(
-                                    handle.schemaName(),
-                                    handle.tableName(),
-                                    handle.snapshotId(),
-                                    handle.tableUuid());
-                        });
-                        HoglakeReadSessionContext context = reader.context();
-                        for (HoglakeDtos.ScanFile file : scanFiles) {
-                            if (file == null || file.dataFile() == null) {
-                                throw scope.tableDenied(handle.remote());
-                            }
-                            HoglakeDtos.DataFile dataFile = file.dataFile();
-                            scope.requireLocation(context, dataFile.path(), handle.remote());
-                            if (dataFile.fileSizeBytes() < 0) {
-                                throw scope.tableDenied(handle.remote());
-                            }
-                            HoglakeDtos.DeleteFile deleteFile = file.deleteFile();
-                            if (deleteFile != null) {
-                                scope.requireLocation(context, deleteFile.path(), handle.remote());
-                                if (deleteFile.dataFileId() != dataFile.dataFileId() || deleteFile.fileSizeBytes() < 0) {
-                                    throw scope.tableDenied(handle.remote());
-                                }
-                            }
-                        }
-                        return scanFiles;
-                    });
+            validateLocalTableHandle(tableHandle, reader);
+            // Keep dedicated read-session query answers on the Parquet read path until
+            // file registrations carry catalog-verified row counts.
+            return Optional.empty();
         }
 
         @Override
@@ -2079,18 +2036,20 @@ final class HoglakeDedicatedReadPath
                 // The server would create the table in a local team namespace spelled otherwise
                 throw new SchemaNotFoundException(tableName.getSchemaName());
             }
-            boolean replace = saveMode == SaveMode.REPLACE;
-            String expectedTableUuid = replace
+            String expectedTableUuid = saveMode == SaveMode.REPLACE
                     ? discover(() -> reader.clientFor(session, false).getTable(tableName.getSchemaName(), tableName.getTableName()))
                       .map(HoglakeDtos.Table::tableUuid)
                       .orElse(null)
                     : null;
+            // Use create-only semantics when an absent target is replaced so a concurrent create
+            // cannot be silently dropped and replaced unconditionally.
+            boolean effectiveReplace = expectedTableUuid != null;
             try {
                 discover(() -> reader.clientFor(session, false).createLocalTable(
                         tableName.getSchemaName(),
                         tableName.getTableName(),
                         columns,
-                        replace,
+                        effectiveReplace,
                         expectedTableUuid,
                         List.of()));
             }
@@ -2285,7 +2244,9 @@ final class HoglakeDedicatedReadPath
                         viewName.getTableName(),
                         HoglakeViews.DIALECT,
                         encoded,
-                        saveMode == SaveMode.REPLACE));
+                        saveMode == SaveMode.REPLACE,
+                        null,
+                        saveMode == SaveMode.REPLACE ? HoglakeViews.DIALECT : null));
             }
             catch (TrinoException e) {
                 if (saveMode == SaveMode.IGNORE
@@ -2309,8 +2270,13 @@ final class HoglakeDedicatedReadPath
                     return null;
                 });
             }
-            catch (TableNotFoundException e) {
-                throw new ViewNotFoundException(viewName, e);
+            catch (TrinoException e) {
+                if (e instanceof TableNotFoundException
+                        || e instanceof ViewNotFoundException
+                        || NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                    throw new ViewNotFoundException(viewName);
+                }
+                throw e;
             }
         }
 
@@ -2330,8 +2296,13 @@ final class HoglakeDedicatedReadPath
                         source.getTableName(),
                         target.getTableName()));
             }
-            catch (TableNotFoundException e) {
-                throw new ViewNotFoundException(source, e);
+            catch (TrinoException e) {
+                if (e instanceof TableNotFoundException
+                        || e instanceof ViewNotFoundException
+                        || NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                    throw new ViewNotFoundException(source);
+                }
+                throw e;
             }
         }
 
@@ -2341,7 +2312,9 @@ final class HoglakeDedicatedReadPath
             Reader reader = reader(session, transaction);
             scope.requireLocalWrite(reader.context(), viewName.getSchemaName(), false);
             requireAutocommit();
-            ConnectorViewDefinition existing = getView(session, viewName)
+            HoglakeDtos.View raw = discover(() -> reader.clientFor(session, false).getLocalView(viewName.getSchemaName(), viewName.getTableName()))
+                    .orElseThrow(() -> new ViewNotFoundException(viewName));
+            ConnectorViewDefinition existing = HoglakeViews.decode(raw)
                     .orElseThrow(() -> new ViewNotFoundException(viewName));
             String encoded = HoglakeViews.encode(HoglakeViews.withComment(existing, comment));
             discover(() -> reader.clientFor(session, false).createLocalView(
@@ -2349,7 +2322,9 @@ final class HoglakeDedicatedReadPath
                     viewName.getTableName(),
                     HoglakeViews.DIALECT,
                     encoded,
-                    true));
+                    true,
+                    raw.viewUuid(),
+                    HoglakeViews.DIALECT));
         }
 
         @Override
@@ -2516,6 +2491,10 @@ final class HoglakeDedicatedReadPath
             }
             String dataPath = tableWritePath(grant, tableName.getSchemaName(), tableName.getTableName());
             reader.context().requirePrimaryWriteLocation(dataPath + "/probe.parquet", reader.context().storage().region());
+            Optional<String> expectedTableUuid = replace ? existing.map(HoglakeDtos.Table::tableUuid) : Optional.empty();
+            // When replacing an absent table, keep create-only semantics so a competing create
+            // between begin and finish conflicts instead of being silently dropped.
+            boolean effectiveReplace = expectedTableUuid.isPresent();
             return new HoglakeWriteHandle(
                     tableName.getSchemaName(),
                     tableName.getTableName(),
@@ -2531,8 +2510,8 @@ final class HoglakeDedicatedReadPath
                     false,
                     tableName.getSchemaName(),
                     tableName.getTableName(),
-                    replace,
-                    replace ? existing.map(HoglakeDtos.Table::tableUuid) : Optional.empty());
+                    effectiveReplace,
+                    expectedTableUuid);
         }
 
         @Override

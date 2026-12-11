@@ -17,6 +17,8 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
 
+import java.util.OptionalLong;
+
 /**
  * Shared table statistics computation for standalone and dedicated Hoglake metadata paths.
  */
@@ -24,24 +26,27 @@ final class HoglakeStatistics
 {
     private HoglakeStatistics() {}
 
-    static TableStatistics build(ConnectorSession session, HoglakeTableHandle handle)
+    static TableStatistics build(ConnectorSession session, HoglakeTableHandle handle, boolean requireDeleteCount)
     {
         if (handle.pushedAggregates().isPresent()) {
             return TableStatistics.builder()
                     .setRowCount(Estimate.of(1))
                     .build();
         }
-        if (!HoglakeSessionProperties.isStatisticsEnabled(session) || handle.recordCount().isEmpty()) {
+        if (!HoglakeSessionProperties.isStatisticsEnabled(session)) {
             return TableStatistics.empty();
         }
-        long baseRows = handle.deleteCount().isPresent()
-                ? Math.max(0L, handle.recordCount().orElseThrow() - handle.deleteCount().orElseThrow())
-                : handle.recordCount().orElseThrow();
+        OptionalLong liveRows = requireDeleteCount
+                ? handle.exactLiveRecordCount()
+                : (handle.deleteCount().isPresent() ? handle.exactLiveRecordCount() : handle.recordCount());
+        if (liveRows.isEmpty()) {
+            return TableStatistics.empty();
+        }
         long stagedRows = handle.stagedFiles().stream()
                 .mapToLong(file -> file.dataFile().recordCount())
                 .sum();
         return TableStatistics.builder()
-                .setRowCount(Estimate.of(baseRows + stagedRows))
+                .setRowCount(Estimate.of(liveRows.orElseThrow() + stagedRows))
                 .build();
     }
 }

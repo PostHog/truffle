@@ -42,6 +42,7 @@ import io.trino.spi.connector.ConnectorContext;
 import io.trino.spi.connector.ConnectorFactory;
 import io.trino.spi.connector.ConnectorInsertTableHandle;
 import io.trino.spi.connector.ConnectorMetadata;
+import io.trino.spi.connector.ConnectorOutputTableHandle;
 import io.trino.spi.connector.ConnectorPageSinkProvider;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.connector.ConnectorSession;
@@ -244,6 +245,36 @@ final class TestHoglakeLocalWrites
                         .extracting(row -> row.getField(0) + ":" + row.getField(1))
                         .containsExactly("10:alpha", "20:beta");
                 runner.execute(writer, "DROP VIEW hoglake.scratch.v_scaled");
+
+                // CREATE OR REPLACE VIEW refuses to overwrite a foreign-dialect (DuckDB) view
+                server.views.computeIfAbsent("scratch", _ -> new ConcurrentHashMap<>())
+                        .put("v_duck", new ViewState("scratch", "v_duck", UUID.randomUUID().toString(), "duckdb", "SELECT 42", server.snapshot.incrementAndGet()));
+                assertThatThrownBy(() -> runner.execute(writer, "CREATE OR REPLACE VIEW hoglake.scratch.v_duck SECURITY INVOKER AS SELECT 1 AS x"))
+                        .isInstanceOf(RuntimeException.class);
+                assertThat(server.views.get("scratch").get("v_duck").dialect).isEqualTo("duckdb");
+                server.views.get("scratch").remove("v_duck");
+
+                // Replacing an absent table uses create-only semantics so a competing create between begin and finish conflicts
+                ConnectorTransactionHandle raceTx = new HoglakeTransactionHandle(UUID.randomUUID());
+                ConnectorSession writerSession = writer.toConnectorSession(CatalogHandle.createRootCatalogHandle(new CatalogName("hoglake"), new CatalogVersion("test")));
+                try {
+                    ConnectorMetadata md = path.metadata(writerSession, raceTx);
+                    ConnectorTableMetadata meta = new ConnectorTableMetadata(
+                            new SchemaTableName("scratch", "raced_tbl"),
+                            List.of(new ColumnMetadata("id", BIGINT)));
+                    ConnectorOutputTableHandle out = md.beginCreateTable(writerSession, meta, Optional.empty(), RetryMode.NO_RETRIES, true);
+                    // Another session creates raced_tbl before finishCreateTable commits
+                    runner.execute(writer, "CREATE TABLE hoglake.scratch.raced_tbl (id BIGINT)");
+                    String winnerUuid = server.tables.get("scratch").get("raced_tbl").uuid;
+                    assertThatThrownBy(() -> md.finishCreateTable(writerSession, out, List.of(), List.of()))
+                            .isInstanceOf(TrinoException.class);
+                    assertThat(server.tables.get("scratch").get("raced_tbl").uuid).isEqualTo(winnerUuid);
+                }
+                finally {
+                    path.end(raceTx);
+                }
+                runner.execute(writer, "DROP TABLE hoglake.scratch.raced_tbl");
+
                 runner.execute(writer, "DROP TABLE hoglake.scratch.ctas_renamed");
                 MaterializedResult inserted = runner.execute(writer, "SELECT id, name FROM hoglake.scratch.items ORDER BY id");
                 assertThat(inserted.getMaterializedRows())
@@ -1083,6 +1114,17 @@ final class TestHoglakeLocalWrites
                     }
                     if (!replace && nsViews.containsKey(name)) {
                         reply(exchange, 409, true, Map.of("error", "already_exists"));
+                        return;
+                    }
+                    ViewState existingView = nsViews.get(name);
+                    String expectedViewUuid = req.hasNonNull("expected_view_uuid") ? req.get("expected_view_uuid").asText() : null;
+                    String expectedDialect = req.hasNonNull("expected_dialect") ? req.get("expected_dialect").asText() : null;
+                    if (expectedViewUuid != null && (existingView == null || !expectedViewUuid.equals(existingView.uuid))) {
+                        reply(exchange, 409, true, Map.of("error", "conflict"));
+                        return;
+                    }
+                    if (expectedDialect != null && existingView != null && !expectedDialect.equalsIgnoreCase(existingView.dialect)) {
+                        reply(exchange, 409, true, Map.of("error", "conflict"));
                         return;
                     }
                     long snap = snapshot.incrementAndGet();

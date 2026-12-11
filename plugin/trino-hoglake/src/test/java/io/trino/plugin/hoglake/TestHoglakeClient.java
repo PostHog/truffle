@@ -491,6 +491,50 @@ class TestHoglakeClient
         }
     }
 
+    @Test
+    void getTableWithTotalsFallsBackOnHttp400ButNotHttp403()
+            throws IOException
+    {
+        List<String> seen = new CopyOnWriteArrayList<>();
+        HttpServer totalsServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            totalsServer.createContext("/v1/catalogs/lake/namespaces/analytics/tables/old_srv", exchange -> {
+                String query = exchange.getRequestURI().getRawQuery();
+                seen.add(query == null ? "" : query);
+                int status = "totals=true".equals(query) ? 400 : 200;
+                String payload = status == 400
+                        ? "{\"error\":\"bad_request\"}"
+                        : "{\"name\":\"old_srv\",\"namespace\":\"analytics\",\"table_uuid\":\"uuid-old\",\"read_snapshot_id\":3,\"columns\":[]}";
+                byte[] bytes = payload.getBytes(UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(status, bytes.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(bytes);
+                }
+            });
+            totalsServer.createContext("/v1/catalogs/lake/namespaces/analytics/tables/denied_srv", exchange -> {
+                byte[] bytes = "{\"error\":\"forbidden\"}".getBytes(UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(403, bytes.length);
+                try (OutputStream out = exchange.getResponseBody()) {
+                    out.write(bytes);
+                }
+            });
+            totalsServer.start();
+            try (HoglakeClient totalsClient = new HoglakeClient("http://127.0.0.1:" + totalsServer.getAddress().getPort(), "lake", Duration.ofSeconds(30))) {
+                HoglakeDtos.Table table = totalsClient.getTableWithTotals("analytics", "old_srv").orElseThrow();
+                assertThat(table.name()).isEqualTo("old_srv");
+                assertThat(seen).containsExactly("totals=true", "");
+
+                assertThatThrownBy(() -> totalsClient.getTableWithTotals("analytics", "denied_srv"))
+                        .isInstanceOf(TrinoException.class);
+            }
+        }
+        finally {
+            totalsServer.stop(0);
+        }
+    }
+
     /**
      * A catalog serving one table's scan and validating {@code include} as
      * Hoglake's scan route does: an unknown value is a 422 naming it, and

@@ -26,6 +26,7 @@ import io.trino.spi.expression.Variable;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.Type;
 
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -78,7 +79,8 @@ final class HoglakeAggregationPushdown
         if (handle.pushedAggregates().isPresent()
                 || !handle.constraint().isAll()
                 || !handle.stagedFiles().isEmpty()
-                || !handle.stagedDeletes().isEmpty()) {
+                || !handle.stagedDeletes().isEmpty()
+                || handle.deleteCount().orElse(0L) > 0) {
             return Optional.empty();
         }
         if (aggregates.isEmpty() || groupingSets.size() != 1 || !groupingSets.getFirst().isEmpty()) {
@@ -248,7 +250,7 @@ final class HoglakeAggregationPushdown
                 case MAX -> computeMinMax(agg.inputColumn(), files, fileStats, false);
             };
         }
-        catch (ArithmeticException | IllegalArgumentException _) {
+        catch (ArithmeticException | DateTimeParseException | IllegalArgumentException _) {
             return Optional.empty();
         }
     }

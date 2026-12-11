@@ -208,6 +208,9 @@ final class TestHoglakeAggregationPushdown
         // Table with deletion vector -> never pushed.
         assertThatThrownBy(() -> queryRunner.execute("SELECT min(id) FROM with_dv"))
                 .hasStackTraceContaining("Object storage must not be accessed");
+        // Undecodable temporal bound -> declines pushdown cleanly instead of failing with DateTimeParseException.
+        assertThatThrownBy(() -> queryRunner.execute("SELECT min(bad_dt) FROM metrics"))
+                .hasStackTraceContaining("Object storage must not be accessed");
         // Session property disables pushdown.
         Session disabled = Session.builder(queryRunner.getDefaultSession())
                 .setCatalogSessionProperty("hoglake", "aggregation_pushdown_enabled", "false")
@@ -248,7 +251,8 @@ final class TestHoglakeAggregationPushdown
                         {"field_id": 6, "ordinal": 5, "name": "tstz", "type": "timestamptz", "nullable": true},
                         {"field_id": 7, "ordinal": 6, "name": "all_null", "type": "long", "nullable": true},
                         {"field_id": 8, "ordinal": 7, "name": "label", "type": "string", "nullable": true},
-                        {"field_id": 9, "ordinal": 8, "name": "nan_score", "type": "double", "nullable": true}
+                        {"field_id": 9, "ordinal": 8, "name": "nan_score", "type": "double", "nullable": true},
+                        {"field_id": 10, "ordinal": 9, "name": "bad_dt", "type": "date", "nullable": true}
                       ]
                     }
                     """.formatted(name, name);
@@ -306,7 +310,8 @@ final class TestHoglakeAggregationPushdown
                             {"field_id": 6, "value_count": 4, "null_count": 0, "lower_bound": "2026-06-01T00:00Z", "upper_bound": "2026-12-31T12:30Z"},
                             {"field_id": 7, "value_count": 4, "null_count": 4},
                             {"field_id": 8, "value_count": 4, "null_count": 0, "lower_bound": "aaa", "upper_bound": "zzz"},
-                            {"field_id": 9, "value_count": 4, "null_count": 0, "nan_count": 1, "lower_bound": 1.0, "upper_bound": 2.0}
+                            {"field_id": 9, "value_count": 4, "null_count": 0, "nan_count": 1, "lower_bound": 1.0, "upper_bound": 2.0},
+                            {"field_id": 10, "value_count": 4, "null_count": 0, "lower_bound": "not-a-date", "upper_bound": "2026-12-31"}
                           ]
                         }
                       },
