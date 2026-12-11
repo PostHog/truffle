@@ -103,12 +103,32 @@ public class PageProcessor
         return processor.yieldingIterator();
     }
 
+    public interface PositionSelectionListener
+    {
+        PositionSelectionListener NOOP = new PositionSelectionListener() {};
+
+        default void beforeSelectPositions() {}
+
+        default void afterSelectPositions() {}
+    }
+
     public WorkProcessor<Page> createWorkProcessor(
             ConnectorSession session,
             LocalMemoryContext memoryContext,
             PageProcessorMetrics metrics,
             SourcePage page)
     {
+        return createWorkProcessor(session, memoryContext, metrics, page, PositionSelectionListener.NOOP);
+    }
+
+    public WorkProcessor<Page> createWorkProcessor(
+            ConnectorSession session,
+            LocalMemoryContext memoryContext,
+            PageProcessorMetrics metrics,
+            SourcePage page,
+            PositionSelectionListener positionSelectionListener)
+    {
+        requireNonNull(positionSelectionListener, "positionSelectionListener is null");
         // limit the scope of the dictionary ids to just one page
         dictionarySourceIdFunction.reset();
 
@@ -155,7 +175,9 @@ public class PageProcessor
                     positions[index] = selectedPositions.getOffset() + index;
                 }
             }
+            positionSelectionListener.beforeSelectPositions();
             if (page.trySelectPositions(positions, positionsOffset, selectedPositions.size())) {
+                positionSelectionListener.afterSelectPositions();
                 selectedPositions = positionsRange(0, selectedPositions.size());
             }
         }

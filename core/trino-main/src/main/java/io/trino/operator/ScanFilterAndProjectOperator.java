@@ -270,13 +270,16 @@ public class ScanFilterAndProjectOperator
                     .create(new ConnectorPageSourceToPages())
                     .yielding(yieldSignal::isSet)
                     .flatMap(page -> {
+                        // Note this is monitoring the original source page not the result page
+                        ProcessedBytesMonitor processedBytesMonitor = new ProcessedBytesMonitor(page, bytes -> processedBytes += bytes);
                         WorkProcessor<Page> workProcessor = pageProcessor.createWorkProcessor(
                                 connectorSession,
                                 outputMemoryContext,
                                 pageProcessorMetrics,
-                                page);
-                        // Note this is monitoring the original source page not the result page
-                        return workProcessor.withProcessStateMonitor(new ProcessedBytesMonitor(page, bytes -> processedBytes += bytes));
+                                page,
+                                processedBytesMonitor);
+                        processedBytesMonitor.update();
+                        return workProcessor.withProcessStateMonitor(processedBytesMonitor);
                     })
                     .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, processor, localAggregatedMemoryContext))
                     .blocking(() -> memoryContext.setBytes(localAggregatedMemoryContext.getBytes()));
@@ -284,7 +287,7 @@ public class ScanFilterAndProjectOperator
     }
 
     static class ProcessedBytesMonitor
-            implements Consumer<ProcessState<Page>>
+            implements Consumer<ProcessState<Page>>, PageProcessor.PositionSelectionListener
     {
         private final SourcePage page;
         private final LongConsumer processedBytesConsumer;
@@ -302,6 +305,18 @@ public class ScanFilterAndProjectOperator
         public void accept(ProcessState<Page> state)
         {
             update();
+        }
+
+        @Override
+        public void beforeSelectPositions()
+        {
+            update();
+        }
+
+        @Override
+        public void afterSelectPositions()
+        {
+            localProcessedBytes = page.getSizeInBytes();
         }
 
         void update()
