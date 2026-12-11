@@ -47,7 +47,9 @@ public record HoglakeWriteHandle(
         @JsonProperty("sortFields") List<SortField> sortFields,
         @JsonProperty("claimUploads") boolean claimUploads,
         @JsonProperty("storedNamespace") String storedNamespace,
-        @JsonProperty("storedTableName") String storedTableName)
+        @JsonProperty("storedTableName") String storedTableName,
+        @JsonProperty("replace") boolean replace,
+        @JsonProperty("expectedTableUuid") Optional<String> expectedTableUuid)
         implements ConnectorInsertTableHandle, ConnectorOutputTableHandle
 {
     public HoglakeWriteHandle(String namespace, String table, String tableUuid, long snapshot, String dataPath, List<HoglakeColumnHandle> columns, List<HoglakeColumnHandle> inputColumns, Optional<String> creationOperation)
@@ -75,6 +77,11 @@ public record HoglakeWriteHandle(
         this(namespace, table, tableUuid, snapshot, dataPath, columns, inputColumns, creationOperation, insertOperation, partitionFields, sortFields, claimUploads, namespace, table);
     }
 
+    public HoglakeWriteHandle(String namespace, String table, String tableUuid, long snapshot, String dataPath, List<HoglakeColumnHandle> columns, List<HoglakeColumnHandle> inputColumns, Optional<String> creationOperation, Optional<String> insertOperation, List<PartitionField> partitionFields, List<SortField> sortFields, boolean claimUploads, String storedNamespace, String storedTableName)
+    {
+        this(namespace, table, tableUuid, snapshot, dataPath, columns, inputColumns, creationOperation, insertOperation, partitionFields, sortFields, claimUploads, storedNamespace, storedTableName, false, Optional.empty());
+    }
+
     @JsonCreator
     public HoglakeWriteHandle
     {
@@ -89,6 +96,7 @@ public record HoglakeWriteHandle(
         requireNonNull(dataPath, "dataPath is null");
         requireNonNull(insertOperation, "insertOperation is null");
         requireNonNull(creationOperation, "creationOperation is null");
+        expectedTableUuid = requireNonNullElse(expectedTableUuid, Optional.empty());
         partitionFields = ImmutableList.copyOf(partitionFields);
         sortFields = ImmutableList.copyOf(sortFields);
         columns = ImmutableList.copyOf(columns);

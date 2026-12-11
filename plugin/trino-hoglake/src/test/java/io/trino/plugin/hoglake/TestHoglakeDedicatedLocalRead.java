@@ -548,7 +548,8 @@ final class TestHoglakeDedicatedLocalRead
                 team + "?x=1",
                 team + "/tables?snapshot=5",
                 team + "/tables/events?snapshot=5",
-                team + "/tables/events?totals=true",
+                team + "/tables/events?totals=false",
+                team + "/tables/events?totals=TRUE",
                 team + "/tables/events/files",
                 team + "/tables/events/scan",
                 team + "/tables/events/scan?snapshot=5",
@@ -633,6 +634,8 @@ final class TestHoglakeDedicatedLocalRead
                         "/v1/catalogs/catalog-a/namespaces/team_4",
                         "/v1/catalogs/catalog-a/namespaces/team_4/tables",
                         "/v1/catalogs/catalog-a/namespaces/team_4/tables/events",
+                        "/v1/catalogs/catalog-a/namespaces/team_4/tables/events?totals=true",
+                        "/v1/catalogs/catalog-a/namespaces/team_4/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID,
                         "/v1/catalogs/catalog-a/namespaces/team_4/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets");
             });
         }
@@ -720,7 +723,7 @@ final class TestHoglakeDedicatedLocalRead
             if (request.rawPathAndQuery().equals(teamPrefix)) {
                 return new Response(200, "{\"name\":\"team_4\",\"remote\":true}");
             }
-            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events")) {
+            if (request.rawPath().equals(teamPrefix + "/tables/events")) {
                 return new Response(200,
                         """
                         {
@@ -833,7 +836,7 @@ final class TestHoglakeDedicatedLocalRead
             if (request.rawPathAndQuery().equals(teamPrefix)) {
                 return new Response(200, "{\"name\":\"team_4\",\"remote\":true}");
             }
-            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events")) {
+            if (request.rawPath().equals(teamPrefix + "/tables/events")) {
                 return new Response(200,
                         """
                         {
@@ -1195,7 +1198,7 @@ final class TestHoglakeDedicatedLocalRead
         CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
         String namespace = "/v1/catalogs/catalog-a/namespaces/team_4";
         String scan = namespace + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets";
-        for (String failing : List.of(namespace, namespace + "/tables", namespace + "/tables/events", scan)) {
+        for (String failing : List.of(namespace, namespace + "/tables", namespace + "/tables/events?totals=true", scan)) {
             List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
             try (DedicatedTestServer server = DedicatedTestServer.start(requests, request -> request.rawPathAndQuery().equals(failing)
                     ? new Response(500, "{\"error\":\"sensitive-response-body\"}")
@@ -1285,6 +1288,7 @@ final class TestHoglakeDedicatedLocalRead
             try (StandaloneQueryRunner runner = sharedRunner(withCombinedReadSessions)) {
                 // The read session: its own team schema, with a pinned scan that names the table.
                 assertThat(runner.execute(readSession, "SELECT count(*) FROM hoglake.team_4.events").getOnlyValue()).isEqualTo(0L);
+                assertThat(runner.execute(readSession, "SELECT id FROM hoglake.team_4.events").getRowCount()).isZero();
                 assertThat(runner.execute(readSession, "SHOW TABLES FROM hoglake.team_4").getOnlyColumnAsSet()).containsExactly("events");
                 assertThat(requests).isNotEmpty().allSatisfy(request -> {
                     assertThat(request.authorization()).isEqualTo("Bearer " + alice.jwt());
@@ -1487,7 +1491,7 @@ final class TestHoglakeDedicatedLocalRead
         String namespacePath = "/v1/catalogs/catalog-a/namespaces/local_team_4";
         String tablePath = namespacePath + "/tables/metrics";
         String scanPath = tablePath + "/scan?snapshot=8&table_uuid=" + BOB_TABLE_UUID;
-        for (String failing : List.of(namespacePath, tablePath, scanPath)) {
+        for (String failing : List.of(namespacePath, tablePath + "?totals=true", scanPath)) {
             List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
             try (DedicatedTestServer server = DedicatedTestServer.start(requests, request -> request.isLocalOnly() && request.rawPathAndQuery().equals(failing)
                     ? new Response(500, "application/json", "{\"error\":\"sensitive-local-body\"}".getBytes(UTF_8), Map.of("X-Hoglake-Local-Only", "true"))
@@ -1619,7 +1623,7 @@ final class TestHoglakeDedicatedLocalRead
             int readsBeforeCount = fileSystems.reads().size();
             assertThat(readsBeforeCount).isGreaterThan(0);
 
-            // The fake catalog reports 999 rows, so SELECT count(*) reads the 3-row Parquet file.
+            // SELECT count(*) reads the 3-row Parquet file rather than the catalog's 999.
             MaterializedResult count = runner.execute(session, "SELECT count(*) FROM hoglake.reports.metrics");
             assertThat(count.getOnlyValue()).isEqualTo(3L);
             assertThat(fileSystems.reads().size()).isGreaterThan(readsBeforeCount);
@@ -1646,12 +1650,13 @@ final class TestHoglakeDedicatedLocalRead
                         "/v1/catalogs/catalog-a/namespaces/reports",
                         "/v1/catalogs/catalog-a/namespaces/missing",
                         "/v1/catalogs/catalog-a/namespaces/reports/tables/metrics",
+                        "/v1/catalogs/catalog-a/namespaces/reports/tables/metrics?totals=true",
                         "/v1/catalogs/catalog-a/namespaces/reports/tables/metrics/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID);
             });
             assertThat(requests).extracting(RecordedRequest::rawPathAndQuery)
                     .contains(
                             "/v1/catalogs/catalog-a/namespaces/reports",
-                            "/v1/catalogs/catalog-a/namespaces/reports/tables/metrics",
+                            "/v1/catalogs/catalog-a/namespaces/reports/tables/metrics?totals=true",
                             "/v1/catalogs/catalog-a/namespaces/reports/tables/metrics/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID);
 
             // Refuse listing and write queries without sending listing or write HTTP requests.
@@ -2326,7 +2331,7 @@ final class TestHoglakeDedicatedLocalRead
             List<RecordedRequest> requests = new CopyOnWriteArrayList<>();
 
             try (DedicatedTestServer server = DedicatedTestServer.start(requests, request -> {
-                if (request.rawPathAndQuery().equals(tableRoute)) {
+                if (request.rawPath().equals(tableRoute)) {
                     int lookup = tableLookups.incrementAndGet();
                     if (lookup > 1) {
                         if (dropAfterFirstLookup) {
@@ -2375,7 +2380,7 @@ final class TestHoglakeDedicatedLocalRead
                                 List.of(202L, "beta"),
                                 List.of(303L, "gamma"));
                 assertThat(tableLookups.get()).isEqualTo(1);
-                assertThat(requests).filteredOn(request -> request.rawPathAndQuery().equals(tableRoute)).hasSize(1);
+                assertThat(requests).filteredOn(request -> request.rawPath().equals(tableRoute)).hasSize(1);
                 assertThat(requests).filteredOn(request -> request.rawPath().endsWith("/scan"))
                         .isNotEmpty()
                         .allSatisfy(request -> assertThat(request.rawPathAndQuery()).isEqualTo(pinnedScanRoute));
@@ -2431,12 +2436,12 @@ final class TestHoglakeDedicatedLocalRead
             assertThat(relayed).isEmpty();
             assertThat(requests).extracting(RecordedRequest::rawPathAndQuery)
                     .contains(
-                            "/v1/catalogs/catalog-a/namespaces/team_4/tables/metrics",
+                            "/v1/catalogs/catalog-a/namespaces/team_4/tables/metrics?totals=true",
                             "/v1/catalogs/catalog-a/namespaces/team_4/tables/metrics/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID);
             assertThat(requests).allSatisfy(request -> assertThat(request.isLocalOnly()).isTrue());
             assertThat(requests).extracting(RecordedRequest::wirePathAndQuery)
                     .contains(
-                            "/v1/local-only/catalogs/catalog-a/namespaces/team_4/tables/metrics",
+                            "/v1/local-only/catalogs/catalog-a/namespaces/team_4/tables/metrics?totals=true",
                             "/v1/local-only/catalogs/catalog-a/namespaces/team_4/tables/metrics/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID);
 
             // The same service still relays the name on the ordinary route, as the shared catalog sends it.
@@ -2583,8 +2588,8 @@ final class TestHoglakeDedicatedLocalRead
             if (request.rawPathAndQuery().equals(teamPrefix)) {
                 return new Response(200, "{\"name\":\"team_4\",\"remote\":true}");
             }
-            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events") || request.rawPathAndQuery().equals(teamPrefix + "/tables/orders")) {
-                String tableName = request.rawPathAndQuery().endsWith("events") ? "events" : "orders";
+            if (request.rawPath().equals(teamPrefix + "/tables/events") || request.rawPath().equals(teamPrefix + "/tables/orders")) {
+                String tableName = request.rawPath().endsWith("events") ? "events" : "orders";
                 return new Response(200,
                         """
                         {
@@ -2870,7 +2875,8 @@ final class TestHoglakeDedicatedLocalRead
                     {"name":"%s","remote":false}
                     """.formatted(namespace));
         }
-        if (request.rawPathAndQuery().equals(prefix + "/namespaces/" + namespace + "/tables/" + table)) {
+        String tablePath = prefix + "/namespaces/" + namespace + "/tables/" + table;
+        if (request.rawPathAndQuery().equals(tablePath) || request.rawPathAndQuery().equals(tablePath + "?totals=true")) {
             return new Response(200,
                     """
                     {
@@ -2931,7 +2937,7 @@ final class TestHoglakeDedicatedLocalRead
             String remoteTargetPath,
             String outOfGrantDeletePath)
     {
-        String path = request.rawPathAndQuery();
+        String path = request.rawPath();
         if (path.endsWith("/tables/remote_tbl")) {
             return new Response(200,
                     """

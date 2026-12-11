@@ -27,6 +27,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.connector.ViewNotFoundException;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -45,6 +46,7 @@ import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -471,12 +473,266 @@ public class HoglakeClient
 
     public HoglakeDtos.Table createLocalTable(String namespace, String table, List<HoglakeDtos.ColumnDefinition> columns)
     {
-        HoglakeDtos.Table result = post(
-                namespacePath(namespace, "/tables"),
-                Map.of("name", table, "columns", columns),
-                new TypeReference<HoglakeDtos.Table>() {});
+        return createLocalTable(namespace, table, columns, false, null, List.of());
+    }
+
+    public HoglakeDtos.Table createLocalTable(
+            String namespace,
+            String table,
+            List<HoglakeDtos.ColumnDefinition> columns,
+            boolean replace,
+            String expectedTableUuid,
+            List<HoglakeDtos.LocalAddFile> addFiles)
+    {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("name", table);
+        body.put("columns", columns);
+        if (replace) {
+            body.put("replace", true);
+        }
+        if (expectedTableUuid != null && !expectedTableUuid.isBlank()) {
+            body.put("expected_table_uuid", expectedTableUuid);
+        }
+        if (addFiles != null && !addFiles.isEmpty()) {
+            body.put("add_files", addFiles);
+        }
+        HoglakeDtos.Table result;
+        try {
+            result = post(
+                    namespacePath(namespace, "/tables"),
+                    body,
+                    new TypeReference<HoglakeDtos.Table>() {});
+        }
+        catch (TrinoException e) {
+            if (!replace && StandardErrorCode.TRANSACTION_CONFLICT.toErrorCode().equals(e.getErrorCode())) {
+                throw new TrinoException(StandardErrorCode.ALREADY_EXISTS, "Hoglake table already exists");
+            }
+            throw e;
+        }
         if (result == null || !table.equals(result.name()) || result.tableUuid() == null) {
             throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake create table response; outcome may be unknown");
+        }
+        return result;
+    }
+
+    public HoglakeDtos.Table alterLocalTable(String namespace, String table, Map<String, Object> body)
+    {
+        HoglakeDtos.Table result = post(
+                tablePath(namespace, table, "/alter"),
+                body,
+                new TypeReference<HoglakeDtos.Table>() {});
+        if (result == null || result.tableUuid() == null) {
+            throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake alter table response; outcome may be unknown");
+        }
+        return result;
+    }
+
+    public HoglakeDtos.LocalTruncateResponse truncateLocalTable(String namespace, String table, String tableUuid)
+    {
+        HoglakeDtos.LocalTruncateResponse result = post(
+                tablePath(namespace, table, "/truncate"),
+                Map.of("table_uuid", tableUuid),
+                new TypeReference<HoglakeDtos.LocalTruncateResponse>() {});
+        if (result == null || result.snapshotId() == null || !tableUuid.equals(result.tableUuid())) {
+            throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake truncate table response; outcome may be unknown");
+        }
+        return result;
+    }
+
+    public List<HoglakeDtos.View> listViews(String namespace)
+    {
+        return get(namespacePath(namespace, "/views"), new TypeReference<List<HoglakeDtos.View>>() {})
+                .orElse(List.of());
+    }
+
+    public Optional<HoglakeDtos.View> getView(String namespace, String view)
+    {
+        return get(viewPath(namespace, view, ""), new TypeReference<HoglakeDtos.View>() {});
+    }
+
+    public HoglakeDtos.View createView(
+            String namespace,
+            String name,
+            String dialect,
+            String sql,
+            boolean replace,
+            String expectedViewUuid,
+            String expectedDialect,
+            HoglakeDtos.OperationMetadata operationMetadata)
+    {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("name", name);
+        body.put("dialect", dialect);
+        body.put("sql", sql);
+        if (replace) {
+            body.put("replace", true);
+            if (expectedViewUuid != null && !expectedViewUuid.isBlank()) {
+                body.put("expected_view_uuid", expectedViewUuid);
+            }
+            if (expectedDialect != null && !expectedDialect.isBlank()) {
+                body.put("expected_dialect", expectedDialect);
+            }
+        }
+        if (operationMetadata != null) {
+            body.put("author", operationMetadata.author());
+            body.put("message", operationMetadata.message());
+        }
+        HoglakeDtos.View result = post(namespacePath(namespace, "/views"), body, new TypeReference<HoglakeDtos.View>() {});
+        if (result == null || result.name() == null) {
+            throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake create view response; outcome may be unknown");
+        }
+        return result;
+    }
+
+    public void dropView(String namespace, String view, HoglakeDtos.OperationMetadata operationMetadata)
+    {
+        try {
+            validateLifecycleResult(write(
+                    "DELETE",
+                    viewPath(namespace, view, "?" + operationMetadataQuery(operationMetadata)),
+                    null,
+                    new TypeReference<HoglakeDtos.CommitResult>() {}));
+        }
+        catch (TrinoException e) {
+            if (HOGLAKE_CATALOG_NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                throw new ViewNotFoundException(new SchemaTableName(namespace, view), e);
+            }
+            throw e;
+        }
+    }
+
+    public HoglakeDtos.View renameView(String namespace, String view, String newName, HoglakeDtos.OperationMetadata operationMetadata)
+    {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("new_name", newName);
+        if (operationMetadata != null) {
+            body.put("author", operationMetadata.author());
+            body.put("message", operationMetadata.message());
+        }
+        HoglakeDtos.View result;
+        try {
+            result = post(viewPath(namespace, view, "/rename"), body, new TypeReference<HoglakeDtos.View>() {});
+        }
+        catch (TrinoException e) {
+            if (HOGLAKE_CATALOG_NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                throw new ViewNotFoundException(new SchemaTableName(namespace, view), e);
+            }
+            throw e;
+        }
+        if (result == null || result.name() == null) {
+            throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake rename view response; outcome may be unknown");
+        }
+        return result;
+    }
+
+    public List<HoglakeDtos.View> listLocalViews(String namespace)
+    {
+        List<HoglakeDtos.View> all = new ArrayList<>();
+        String after = null;
+        for (int page = 0; page < 1000; page++) {
+            String suffix = after == null ? "/views" : "/views?after=" + encode(after);
+            Optional<HoglakeDtos.LocalViewList> pageResponse = get(namespacePath(namespace, suffix), new TypeReference<HoglakeDtos.LocalViewList>() {});
+            if (pageResponse.isEmpty()) {
+                return page == 0 ? List.of() : List.copyOf(all);
+            }
+            HoglakeDtos.LocalViewList response = pageResponse.get();
+            if (response.views() != null) {
+                all.addAll(response.views());
+            }
+            String nextAfter = response.nextAfter();
+            if (nextAfter == null || nextAfter.isEmpty()) {
+                return List.copyOf(all);
+            }
+            if (after != null && nextAfter.compareTo(after) <= 0) {
+                throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake pagination cursor");
+            }
+            after = nextAfter;
+        }
+        throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Hoglake view pagination exceeded limit");
+    }
+
+    public Optional<HoglakeDtos.View> getLocalView(String namespace, String view)
+    {
+        return get(viewPath(namespace, view, ""), new TypeReference<HoglakeDtos.View>() {});
+    }
+
+    public HoglakeDtos.View createLocalView(
+            String namespace,
+            String name,
+            String dialect,
+            String sql,
+            boolean replace,
+            String expectedViewUuid,
+            String expectedDialect)
+    {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("name", name);
+        body.put("dialect", dialect);
+        body.put("sql", sql);
+        if (replace) {
+            body.put("replace", true);
+            if (expectedViewUuid != null && !expectedViewUuid.isBlank()) {
+                body.put("expected_view_uuid", expectedViewUuid);
+            }
+            if (expectedDialect != null && !expectedDialect.isBlank()) {
+                body.put("expected_dialect", expectedDialect);
+            }
+        }
+        HoglakeDtos.View result;
+        try {
+            result = post(namespacePath(namespace, "/views"), body, new TypeReference<HoglakeDtos.View>() {});
+        }
+        catch (TrinoException e) {
+            if (!replace && StandardErrorCode.TRANSACTION_CONFLICT.toErrorCode().equals(e.getErrorCode())) {
+                throw new TrinoException(StandardErrorCode.ALREADY_EXISTS, "Hoglake view already exists");
+            }
+            throw e;
+        }
+        if (result == null || result.name() == null) {
+            throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake create view response; outcome may be unknown");
+        }
+        return result;
+    }
+
+    public void dropLocalView(String namespace, String view, String viewUuid)
+    {
+        String suffix = (viewUuid != null && !viewUuid.isBlank()) ? "?view_uuid=" + encode(viewUuid) : "";
+        HoglakeDtos.LocalViewDrop result;
+        try {
+            result = write(
+                    "DELETE",
+                    viewPath(namespace, view, suffix),
+                    null,
+                    new TypeReference<HoglakeDtos.LocalViewDrop>() {});
+        }
+        catch (TrinoException e) {
+            if (HOGLAKE_CATALOG_NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                throw new ViewNotFoundException(new SchemaTableName(namespace, view), e);
+            }
+            throw e;
+        }
+        if (result == null || result.droppedSnapshot() == null) {
+            throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake drop view response; outcome may be unknown");
+        }
+    }
+
+    public HoglakeDtos.View renameLocalView(String namespace, String view, String newName)
+    {
+        HoglakeDtos.View result;
+        try {
+            result = post(
+                    viewPath(namespace, view, "/rename"),
+                    Map.of("new_name", newName),
+                    new TypeReference<HoglakeDtos.View>() {});
+        }
+        catch (TrinoException e) {
+            if (HOGLAKE_CATALOG_NOT_FOUND.toErrorCode().equals(e.getErrorCode())) {
+                throw new ViewNotFoundException(new SchemaTableName(namespace, view), e);
+            }
+            throw e;
+        }
+        if (result == null || result.name() == null) {
+            throw new TrinoException(HOGLAKE_INVALID_RESPONSE, "Invalid Hoglake rename view response; outcome may be unknown");
         }
         return result;
     }
@@ -560,6 +816,21 @@ public class HoglakeClient
     public Optional<HoglakeDtos.Table> getTable(String namespace, String table)
     {
         return get(tablePath(namespace, table, ""), new TypeReference<HoglakeDtos.Table>() {});
+    }
+
+    /**
+     * Request a table with {@code ?totals=true}; falls back to the plain table lookup
+     * when talking to an older server that rejects the {@code totals=true} query parameter.
+     */
+    public Optional<HoglakeDtos.Table> getTableWithTotals(String namespace, String table)
+    {
+        URI uri = URI.create(baseUri + tablePath(namespace, table, "?totals=true"));
+        FetchedResponse response = fetch(uri, requestTimeout, true);
+        if (response.statusCode() == 400) {
+            response.close();
+            return getTable(namespace, table);
+        }
+        return interpret(uri, response, new TypeReference<HoglakeDtos.Table>() {});
     }
 
     /**
@@ -1161,8 +1432,8 @@ public class HoglakeClient
                     : send(request, HttpResponse.BodyHandlers.ofString());
             int status = response.statusCode();
             if (status == 409) {
-                if (method.equals("POST") && path.equals(catalogPath("/namespaces")) && isAlreadyExists(response.body())) {
-                    throw new TrinoException(StandardErrorCode.ALREADY_EXISTS, "Hoglake namespace already exists");
+                if (method.equals("POST") && isAlreadyExists(response.body())) {
+                    throw new TrinoException(StandardErrorCode.ALREADY_EXISTS, "Hoglake resource already exists");
                 }
                 throw new TrinoException(StandardErrorCode.TRANSACTION_CONFLICT, "Hoglake write conflict: " + response.body());
             }
@@ -1673,6 +1944,11 @@ public class HoglakeClient
     private String tablePath(String namespace, String table, String suffix)
     {
         return namespacePath(namespace, "/tables/" + encode(table) + suffix);
+    }
+
+    private String viewPath(String namespace, String view, String suffix)
+    {
+        return namespacePath(namespace, "/views/" + encode(view) + suffix);
     }
 
     private static String encode(String segment)

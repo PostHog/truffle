@@ -21,6 +21,8 @@ import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.rest.HoglakeDtos;
 import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.AggregateFunction;
+import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
@@ -36,6 +38,7 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableLayout;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableVersion;
+import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.MemoryContext;
@@ -48,12 +51,12 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.TableColumnsMetadata;
 import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.connector.ViewNotFoundException;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.PrincipalType;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.statistics.ComputedStatistics;
-import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
@@ -116,6 +119,8 @@ public class HoglakeMetadata
     private final Map<SchemaTableName, Long> remotePins = new ConcurrentHashMap<>();
     // Memoized table definitions per (schema, table, snapshot) so getTableMetadata reuses getTableHandle's fetch
     private final Map<TableDefinitionKey, HoglakeDtos.Table> tableDefinitions = new ConcurrentHashMap<>();
+    // One-shot handoff from getView() to the immediately following getTableHandle() so table reads never pay a /views lookup
+    private final Map<SchemaTableName, ConnectorTableHandle> viewLookupTables = new ConcurrentHashMap<>();
     private volatile Optional<String> creationOperation = Optional.empty();
     // The user and principal this transaction belongs to, set by its first query
     private final AtomicReference<String> owner = new AtomicReference<>();
@@ -472,6 +477,10 @@ public class HoglakeMetadata
                     NOT_SUPPORTED,
                     "Table versioning (time travel) not yet supported by the hoglake connector");
         }
+        ConnectorTableHandle handoff = viewLookupTables.remove(tableName);
+        if (handoff != null) {
+            return handoff;
+        }
         if (isRemoteSchema(tableName.getSchemaName())) {
             return remoteTableHandle(tableName);
         }
@@ -497,7 +506,7 @@ public class HoglakeMetadata
                         snapshot,
                         table.tableUuid(),
                         table.columns().stream().map(HoglakeMetadata::toColumnHandle).toList())
-                        .withRecordCount(table.exactRecordCount(snapshot))
+                        .withTotals(table.exactRecordCount(snapshot), table.exactDeleteCount(snapshot))
                         .withStoredNames(storedNamespace(tableName, table), storedTableName(tableName, table)))
                 .map(handle -> (ConnectorTableHandle) (transaction == null ? handle : transaction.overlay(handle)))
                 .orElse(null);
@@ -547,7 +556,7 @@ public class HoglakeMetadata
                 pin,
                 table.tableUuid(),
                 table.columns().stream().map(HoglakeMetadata::toColumnHandle).toList())
-                .withRecordCount(table.exactRecordCount(pin))
+                .withTotals(table.exactRecordCount(pin), table.exactDeleteCount(pin))
                 .withRemote()
                 .withStoredNames(storedNamespace, storedTableName);
     }
@@ -587,16 +596,7 @@ public class HoglakeMetadata
     @Override
     public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
-        if (!HoglakeSessionProperties.isStatisticsEnabled(session) || handle.recordCount().isEmpty()) {
-            return TableStatistics.empty();
-        }
-        long staged = handle.stagedFiles().stream()
-                .mapToLong(file -> file.dataFile().recordCount())
-                .sum();
-        return TableStatistics.builder()
-                .setRowCount(Estimate.of(handle.recordCount().orElseThrow() + staged))
-                .build();
+        return HoglakeStatistics.build(session, (HoglakeTableHandle) tableHandle, false);
     }
 
     @Override
@@ -611,6 +611,13 @@ public class HoglakeMetadata
             for (HoglakeDtos.TableSummary summary : client.listTables(schemaName.get())) {
                 tables.add(new SchemaTableName(schemaName.get(), summary.name()));
             }
+            if (!isRemoteSchema(schemaName.get())) {
+                for (HoglakeDtos.View view : client.listViews(schemaName.get())) {
+                    if (view != null && HoglakeViews.DIALECT.equalsIgnoreCase(view.dialect())) {
+                        tables.add(new SchemaTableName(schemaName.get(), view.name()));
+                    }
+                }
+            }
             return tables;
         }
         for (String schema : listSchemaNames(session)) {
@@ -618,12 +625,169 @@ public class HoglakeMetadata
                 for (HoglakeDtos.TableSummary summary : client.listTables(schema)) {
                     tables.add(new SchemaTableName(schema, summary.name()));
                 }
+                if (!isRemoteSchema(schema)) {
+                    for (HoglakeDtos.View view : client.listViews(schema)) {
+                        if (view != null && HoglakeViews.DIALECT.equalsIgnoreCase(view.dialect())) {
+                            tables.add(new SchemaTableName(schema, view.name()));
+                        }
+                    }
+                }
             }
             catch (SchemaNotFoundException e) {
                 // Namespace dropped between the listing and this fetch; skip.
             }
         }
         return tables;
+    }
+
+    @Override
+    public void createView(
+            ConnectorSession session,
+            SchemaTableName viewName,
+            ConnectorViewDefinition definition,
+            Map<String, Object> viewProperties,
+            SaveMode saveMode)
+    {
+        checkCallerExchangeWrite();
+        checkWritable(viewName.getSchemaName());
+        checkAutocommitDdl();
+        HoglakeViews.validateCreate(definition, viewProperties);
+        String encoded = HoglakeViews.encode(definition);
+        try {
+            client.createView(
+                    viewName.getSchemaName(),
+                    viewName.getTableName(),
+                    HoglakeViews.DIALECT,
+                    encoded,
+                    saveMode == SaveMode.REPLACE,
+                    null,
+                    saveMode == SaveMode.REPLACE ? HoglakeViews.DIALECT : null,
+                    operationMetadata(session, saveMode == SaveMode.REPLACE ? "CREATE OR REPLACE VIEW" : "CREATE VIEW"));
+        }
+        catch (TrinoException e) {
+            if (saveMode == SaveMode.IGNORE
+                    && (StandardErrorCode.ALREADY_EXISTS.toErrorCode().equals(e.getErrorCode())
+                    || StandardErrorCode.TABLE_ALREADY_EXISTS.toErrorCode().equals(e.getErrorCode()))) {
+                return;
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public void dropView(ConnectorSession session, SchemaTableName viewName)
+    {
+        checkCallerExchangeWrite();
+        checkWritable(viewName.getSchemaName());
+        checkAutocommitDdl();
+        try {
+            client.dropView(viewName.getSchemaName(), viewName.getTableName(), operationMetadata(session, "DROP VIEW"));
+        }
+        catch (TableNotFoundException e) {
+            throw new ViewNotFoundException(viewName, e);
+        }
+    }
+
+    @Override
+    public void renameView(ConnectorSession session, SchemaTableName source, SchemaTableName target)
+    {
+        checkCallerExchangeWrite();
+        checkWritable(source.getSchemaName());
+        checkWritable(target.getSchemaName());
+        checkAutocommitDdl();
+        if (!source.getSchemaName().equals(target.getSchemaName())) {
+            throw new TrinoException(NOT_SUPPORTED, "Moving Hoglake views between schemas is not supported");
+        }
+        try {
+            client.renameView(
+                    source.getSchemaName(),
+                    source.getTableName(),
+                    target.getTableName(),
+                    operationMetadata(session, "ALTER VIEW RENAME"));
+        }
+        catch (TableNotFoundException e) {
+            throw new ViewNotFoundException(source, e);
+        }
+    }
+
+    @Override
+    public void setViewComment(ConnectorSession session, SchemaTableName viewName, Optional<String> comment)
+    {
+        checkCallerExchangeWrite();
+        checkWritable(viewName.getSchemaName());
+        checkAutocommitDdl();
+        HoglakeDtos.View raw = client.getView(viewName.getSchemaName(), viewName.getTableName())
+                .orElseThrow(() -> new ViewNotFoundException(viewName));
+        ConnectorViewDefinition existing = HoglakeViews.decode(raw)
+                .orElseThrow(() -> new ViewNotFoundException(viewName));
+        String encoded = HoglakeViews.encode(HoglakeViews.withComment(existing, comment));
+        client.createView(
+                viewName.getSchemaName(),
+                viewName.getTableName(),
+                HoglakeViews.DIALECT,
+                encoded,
+                true,
+                raw.viewUuid(),
+                HoglakeViews.DIALECT,
+                operationMetadata(session, "COMMENT ON VIEW"));
+    }
+
+    @Override
+    public List<SchemaTableName> listViews(ConnectorSession session, Optional<String> schemaName)
+    {
+        if (listsNothing(session)) {
+            return List.of();
+        }
+        List<SchemaTableName> views = new ArrayList<>();
+        List<String> schemas = schemaName.map(List::of).orElseGet(() -> listSchemaNames(session));
+        for (String schema : schemas) {
+            if (isRemoteSchema(schema)) {
+                continue;
+            }
+            for (HoglakeDtos.View view : client.listViews(schema)) {
+                if (view != null && HoglakeViews.DIALECT.equalsIgnoreCase(view.dialect())) {
+                    views.add(new SchemaTableName(schema, view.name()));
+                }
+            }
+        }
+        return views;
+    }
+
+    @Override
+    public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
+    {
+        if (listsNothing(session) || isRemoteSchema(viewName.getSchemaName())) {
+            return Optional.empty();
+        }
+        ConnectorTableHandle existingTable = getTableHandle(session, viewName, Optional.empty(), Optional.empty());
+        if (existingTable != null) {
+            viewLookupTables.put(viewName, existingTable);
+            return Optional.empty();
+        }
+        return client.getView(viewName.getSchemaName(), viewName.getTableName())
+                .flatMap(HoglakeViews::decode);
+    }
+
+    @Override
+    public Map<SchemaTableName, ConnectorViewDefinition> getViews(ConnectorSession session, Optional<String> schemaName)
+    {
+        if (listsNothing(session)) {
+            return Map.of();
+        }
+        Map<SchemaTableName, ConnectorViewDefinition> views = new LinkedHashMap<>();
+        List<String> schemas = schemaName.map(List::of).orElseGet(() -> listSchemaNames(session));
+        for (String schema : schemas) {
+            if (isRemoteSchema(schema)) {
+                continue;
+            }
+            for (HoglakeDtos.View view : client.listViews(schema)) {
+                if (view != null) {
+                    HoglakeViews.decode(view).ifPresent(definition ->
+                            views.put(new SchemaTableName(schema, view.name()), definition));
+                }
+            }
+        }
+        return views;
     }
 
     @Override
@@ -697,6 +861,9 @@ public class HoglakeMetadata
             Map<String, ColumnHandle> assignments)
     {
         HoglakeTableHandle handle = (HoglakeTableHandle) table;
+        if (handle.pushedAggregates().isPresent()) {
+            return Optional.empty();
+        }
         if (!projections.isEmpty()) {
             return HoglakeVariantProjections.applyProjection(handle, projections, assignments);
         }
@@ -704,6 +871,26 @@ public class HoglakeMetadata
             return Optional.empty();
         }
         return Optional.of(new ProjectionApplicationResult<>(handle.withCountOnly(), List.of(), List.of(), false));
+    }
+
+    @Override
+    public Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
+            ConnectorSession session,
+            ConnectorTableHandle tableHandle,
+            List<AggregateFunction> aggregates,
+            Map<String, ColumnHandle> assignments,
+            List<List<ColumnHandle>> groupingSets)
+    {
+        HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
+        return HoglakeAggregationPushdown.applyAggregation(
+                session,
+                handle,
+                aggregates,
+                assignments,
+                groupingSets,
+                statsFields -> statsFields.isEmpty()
+                        ? client.scan(handle.schemaName(), handle.tableName(), handle.snapshotId())
+                        : client.planningScan(handle.schemaName(), handle.tableName(), handle.snapshotId(), statsFields));
     }
 
     @Override
@@ -1283,6 +1470,7 @@ public class HoglakeMetadata
     private void invalidateTableDefinitions(String schemaName, String tableName)
     {
         tableDefinitions.keySet().removeIf(key -> key.schemaName().equals(schemaName) && key.tableName().equals(tableName));
+        viewLookupTables.remove(new SchemaTableName(schemaName, tableName));
     }
 
     private record TableDefinitionKey(String schemaName, String tableName, long snapshotId) {}
