@@ -40,8 +40,11 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.function.ObjLongConsumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.plugin.hoglake.HoglakeStorageRedaction.sanitizeLocation;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.block.RowBlock.getRowFieldsFromBlock;
@@ -388,16 +391,16 @@ public class HoglakePageSource
                 return null;
             }
             if (!hasShreddedColumns) {
-                Page adapted;
+                SourcePage selected;
                 try {
-                    adapted = adapt(page);
+                    selected = selectRows(page);
                 }
                 catch (RuntimeException e) {
                     close();
                     throw handleException(parquetReader.getDataSource().getId(), e);
                 }
-                completedPositions += adapted.getPositionCount();
-                return SourcePage.create(adapted);
+                completedPositions += selected.getPositionCount();
+                return new AdaptedSourcePage(selected);
             }
             try {
                 // The shredded VARIANT channels stay unread until the assembler reads them
@@ -411,7 +414,7 @@ public class HoglakePageSource
             pendingBlocks = new Block[columns.size()];
             pendingVariantColumns = new PageColumns[columns.size()];
         }
-        Page next;
+        SourcePage next;
         try {
             next = nextPendingRows();
         }
@@ -420,38 +423,39 @@ public class HoglakePageSource
             throw handleException(parquetReader.getDataSource().getId(), e);
         }
         completedPositions += next.getPositionCount();
-        return SourcePage.create(next);
+        return next;
     }
 
     /**
      * The next rows of the pending page, with assembled VARIANT values for
-     * its shredded channels.
+     * its shredded channels and lazy non-shredded channels.
      */
-    private Page nextPendingRows()
+    private SourcePage nextPendingRows()
             throws ParquetCorruptionException
     {
-        int positions = pendingPage.getPositionCount() - pendingPosition;
-        Block[] blocks = new Block[columns.size()];
+        SourcePage currentPage = pendingPage;
+        Block[] currentBlocks = pendingBlocks;
+        int sliceOffset = pendingPosition;
+        int positions = currentPage.getPositionCount() - sliceOffset;
+        Block[] shreddedBlocks = new Block[columns.size()];
         for (int channel = 0; channel < columns.size(); channel++) {
             if (columns.get(channel) instanceof ShreddedVariantColumn column) {
                 if (pendingVariantColumns[channel] == null) {
-                    pendingVariantColumns[channel] = column.columns(pendingPage);
+                    pendingVariantColumns[channel] = column.columns(currentPage);
                 }
-                blocks[channel] = column.read(pendingVariantColumns[channel], pendingPosition, positions, maxShreddedPageSizeInBytes);
-                positions = min(positions, blocks[channel].getPositionCount());
+                shreddedBlocks[channel] = column.read(pendingVariantColumns[channel], sliceOffset, positions, maxShreddedPageSizeInBytes);
+                positions = min(positions, shreddedBlocks[channel].getPositionCount());
             }
         }
         for (int channel = 0; channel < columns.size(); channel++) {
-            if (blocks[channel] == null) {
-                blocks[channel] = pendingBlock(channel).getRegion(pendingPosition, positions);
-            }
-            else if (blocks[channel].getPositionCount() > positions) {
+            if (shreddedBlocks[channel] != null && shreddedBlocks[channel].getPositionCount() > positions) {
                 // Another shredded channel reached the size limit in fewer rows
-                blocks[channel] = blocks[channel].getRegion(0, positions);
+                shreddedBlocks[channel] = shreddedBlocks[channel].getRegion(0, positions);
             }
         }
         pendingPosition += positions;
-        if (pendingPosition == pendingPage.getPositionCount()) {
+        boolean coversWholePage = sliceOffset == 0 && positions == currentPage.getPositionCount();
+        if (pendingPosition == currentPage.getPositionCount()) {
             for (PageColumns variantColumns : pendingVariantColumns) {
                 if (variantColumns != null && variantColumns.lazy()) {
                     if (variantColumns.residualLoaded()) {
@@ -466,26 +470,415 @@ public class HoglakePageSource
             pendingBlocks = null;
             pendingVariantColumns = null;
         }
-        return new Page(positions, blocks);
+        return new PendingSliceSourcePage(currentPage, currentBlocks, shreddedBlocks, sliceOffset, positions, coversWholePage);
     }
 
     /**
      * The block of a channel that is not a shredded VARIANT, for the rows of
-     * the pending page.
+     * the given reader page.
      */
-    private Block pendingBlock(int channel)
+    private Block adaptColumn(int channel, SourcePage sourcePage)
     {
-        if (pendingBlocks[channel] == null) {
-            pendingBlocks[channel] = switch (columns.get(channel)) {
-                case SourceColumn(int sourceChannel) -> pendingPage.getBlock(sourceChannel);
-                case UnsignedColumn(int sourceChannel, HoglakeColumnHandle column) -> HoglakeUnsigned.convert(column, pendingPage.getBlock(sourceChannel), false);
-                case NullColumn _ -> RunLengthEncodedBlock.create(nullBlocks.get(channel), pendingPage.getPositionCount());
-                case RowIdColumn(long fileId) -> rowIds(fileId, pendingPage);
-                case VariantNullAsSqlNullColumn(int sourceChannel) -> variantNullsToSqlNulls(pendingPage.getBlock(sourceChannel));
-                case ShreddedVariantColumn _ -> throw new IllegalStateException("A shredded VARIANT channel is assembled");
-            };
+        return switch (columns.get(channel)) {
+            case SourceColumn(int sourceChannel) -> sourcePage.getBlock(sourceChannel);
+            case UnsignedColumn(int sourceChannel, HoglakeColumnHandle column) -> HoglakeUnsigned.convert(column, sourcePage.getBlock(sourceChannel), false);
+            case NullColumn _ -> RunLengthEncodedBlock.create(nullBlocks.get(channel), sourcePage.getPositionCount());
+            case RowIdColumn(long fileId) -> rowIds(fileId, sourcePage);
+            case VariantNullAsSqlNullColumn(int sourceChannel) -> variantNullsToSqlNulls(sourcePage.getBlock(sourceChannel));
+            case ShreddedVariantColumn _ -> throw new IllegalStateException("A shredded VARIANT channel is assembled");
+        };
+    }
+
+    private Block pendingBlock(SourcePage page, Block[] cache, int channel)
+    {
+        if (cache[channel] == null) {
+            cache[channel] = adaptColumn(channel, page);
         }
-        return pendingBlocks[channel];
+        return cache[channel];
+    }
+
+    /**
+     * Lazy adapter over a {@link ParquetReader} page. Columns are read from the
+     * underlying reader only when requested, and position selections propagate
+     * straight through so unloaded columns benefit from selective Parquet decoding.
+     */
+    private final class AdaptedSourcePage
+            implements SourcePage
+    {
+        private static final long INSTANCE_SIZE = instanceSize(AdaptedSourcePage.class);
+
+        private final SourcePage sourcePage;
+        private final Block[] blocks = new Block[columns.size()];
+        private final boolean[] ownsBlock = new boolean[columns.size()];
+        private long sizeInBytes;
+        private long ownedRetainedSizeInBytes;
+
+        private AdaptedSourcePage(SourcePage sourcePage)
+        {
+            this.sourcePage = requireNonNull(sourcePage, "sourcePage is null");
+        }
+
+        @Override
+        public int getPositionCount()
+        {
+            return sourcePage.getPositionCount();
+        }
+
+        @Override
+        public long getSizeInBytes()
+        {
+            return sizeInBytes;
+        }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            return INSTANCE_SIZE
+                    + sizeOf(blocks)
+                    + sizeOf(ownsBlock)
+                    + sourcePage.getRetainedSizeInBytes()
+                    + ownedRetainedSizeInBytes;
+        }
+
+        @Override
+        public void retainedBytesForEachPart(ObjLongConsumer<Object> consumer)
+        {
+            consumer.accept(this, INSTANCE_SIZE);
+            consumer.accept(blocks, sizeOf(blocks));
+            consumer.accept(ownsBlock, sizeOf(ownsBlock));
+            sourcePage.retainedBytesForEachPart(consumer);
+            for (int i = 0; i < blocks.length; i++) {
+                if (blocks[i] != null && ownsBlock[i]) {
+                    blocks[i].retainedBytesForEachPart(consumer);
+                }
+            }
+        }
+
+        @Override
+        public int getChannelCount()
+        {
+            return blocks.length;
+        }
+
+        @Override
+        public Block getBlock(int channel)
+        {
+            Block block = blocks[channel];
+            if (block != null) {
+                return block;
+            }
+            boolean owned;
+            try {
+                switch (columns.get(channel)) {
+                    case SourceColumn(int sourceChannel) -> {
+                        block = sourcePage.getBlock(sourceChannel);
+                        owned = false;
+                    }
+                    case UnsignedColumn(int sourceChannel, HoglakeColumnHandle column) -> {
+                        Block raw = sourcePage.getBlock(sourceChannel);
+                        block = HoglakeUnsigned.convert(column, raw, false);
+                        owned = block != raw;
+                    }
+                    case NullColumn _ -> {
+                        block = RunLengthEncodedBlock.create(nullBlocks.get(channel), sourcePage.getPositionCount());
+                        owned = true;
+                    }
+                    case RowIdColumn(long fileId) -> {
+                        block = rowIds(fileId, sourcePage);
+                        owned = true;
+                    }
+                    case VariantNullAsSqlNullColumn(int sourceChannel) -> {
+                        Block raw = sourcePage.getBlock(sourceChannel);
+                        block = variantNullsToSqlNulls(raw);
+                        owned = block != raw;
+                    }
+                    case ShreddedVariantColumn _ -> throw new IllegalStateException("A page with a shredded VARIANT is not adapted");
+                }
+            }
+            catch (RuntimeException e) {
+                close();
+                throw handleException(parquetReader.getDataSource().getId(), e);
+            }
+            blocks[channel] = block;
+            ownsBlock[channel] = owned;
+            sizeInBytes += block.getSizeInBytes();
+            if (owned) {
+                ownedRetainedSizeInBytes += block.getRetainedSizeInBytes();
+            }
+            return block;
+        }
+
+        @Override
+        public Page getPage()
+        {
+            for (int i = 0; i < blocks.length; i++) {
+                getBlock(i);
+            }
+            return new Page(getPositionCount(), blocks);
+        }
+
+        @Override
+        public boolean trySelectPositions(int[] positions, int offset, int size)
+        {
+            try {
+                if (!sourcePage.trySelectPositions(positions, offset, size)) {
+                    return false;
+                }
+                selectLoadedBlocks(positions, offset, size);
+                return true;
+            }
+            catch (RuntimeException e) {
+                close();
+                throw handleException(parquetReader.getDataSource().getId(), e);
+            }
+        }
+
+        @Override
+        public void selectPositions(int[] positions, int offset, int size)
+        {
+            try {
+                sourcePage.selectPositions(positions, offset, size);
+                selectLoadedBlocks(positions, offset, size);
+            }
+            catch (RuntimeException e) {
+                close();
+                throw handleException(parquetReader.getDataSource().getId(), e);
+            }
+        }
+
+        private void selectLoadedBlocks(int[] positions, int offset, int size)
+        {
+            int[] retainedPositions = null;
+            long newSizeInBytes = 0;
+            long newOwnedRetained = 0;
+            for (int i = 0; i < blocks.length; i++) {
+                Block block = blocks[i];
+                if (block == null) {
+                    continue;
+                }
+                if (columns.get(i) instanceof NullColumn) {
+                    block = RunLengthEncodedBlock.create(nullBlocks.get(i), size);
+                }
+                else {
+                    if (retainedPositions == null) {
+                        retainedPositions = Arrays.copyOfRange(positions, offset, offset + size);
+                    }
+                    block = block.getPositions(retainedPositions, 0, size);
+                }
+                blocks[i] = block;
+                ownsBlock[i] = true;
+                newSizeInBytes += block.getSizeInBytes();
+                newOwnedRetained += block.getRetainedSizeInBytes();
+            }
+            sizeInBytes = newSizeInBytes;
+            ownedRetainedSizeInBytes = newOwnedRetained;
+        }
+    }
+
+    /**
+     * A size-bounded slice of a reader page with shredded VARIANT columns. The
+     * shredded channels are pre-assembled to bound page size, while all other
+     * channels stay lazy until requested.
+     */
+    private final class PendingSliceSourcePage
+            implements SourcePage
+    {
+        private static final long INSTANCE_SIZE = instanceSize(PendingSliceSourcePage.class);
+
+        private final SourcePage backingPage;
+        private final Block[] backingBlocks;
+        private final Block[] blocks;
+        private final int sliceOffset;
+        private final boolean coversWholePage;
+        private int positionCount;
+        private int[] selectedPositions;
+        private long sizeInBytes;
+        private long retainedSizeInBytes;
+
+        private PendingSliceSourcePage(
+                SourcePage backingPage,
+                Block[] backingBlocks,
+                Block[] shreddedBlocks,
+                int sliceOffset,
+                int positionCount,
+                boolean coversWholePage)
+        {
+            this.backingPage = requireNonNull(backingPage, "backingPage is null");
+            this.backingBlocks = requireNonNull(backingBlocks, "backingBlocks is null");
+            this.blocks = requireNonNull(shreddedBlocks, "shreddedBlocks is null");
+            this.sliceOffset = sliceOffset;
+            this.positionCount = positionCount;
+            this.coversWholePage = coversWholePage;
+            long size = 0;
+            long retained = INSTANCE_SIZE + sizeOf(blocks);
+            for (Block block : blocks) {
+                if (block != null) {
+                    size += block.getSizeInBytes();
+                    retained += block.getRetainedSizeInBytes();
+                }
+            }
+            this.sizeInBytes = size;
+            this.retainedSizeInBytes = retained;
+        }
+
+        @Override
+        public int getPositionCount()
+        {
+            return positionCount;
+        }
+
+        @Override
+        public long getSizeInBytes()
+        {
+            return sizeInBytes;
+        }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            return retainedSizeInBytes + backingPage.getRetainedSizeInBytes() + sizeOf(selectedPositions);
+        }
+
+        @Override
+        public void retainedBytesForEachPart(ObjLongConsumer<Object> consumer)
+        {
+            consumer.accept(this, INSTANCE_SIZE);
+            consumer.accept(blocks, sizeOf(blocks));
+            if (selectedPositions != null) {
+                consumer.accept(selectedPositions, sizeOf(selectedPositions));
+            }
+            backingPage.retainedBytesForEachPart(consumer);
+            for (Block block : blocks) {
+                if (block != null) {
+                    block.retainedBytesForEachPart(consumer);
+                }
+            }
+        }
+
+        @Override
+        public int getChannelCount()
+        {
+            return blocks.length;
+        }
+
+        @Override
+        public Block getBlock(int channel)
+        {
+            Block block = blocks[channel];
+            if (block != null) {
+                return block;
+            }
+            try {
+                if (columns.get(channel) instanceof NullColumn) {
+                    block = RunLengthEncodedBlock.create(nullBlocks.get(channel), positionCount);
+                }
+                else if (coversWholePage) {
+                    block = adaptColumn(channel, backingPage);
+                }
+                else {
+                    Block full = pendingBlock(backingPage, backingBlocks, channel);
+                    if (selectedPositions != null) {
+                        int[] mapped = new int[positionCount];
+                        for (int i = 0; i < positionCount; i++) {
+                            mapped[i] = sliceOffset + selectedPositions[i];
+                        }
+                        block = full.getPositions(mapped, 0, positionCount);
+                    }
+                    else {
+                        block = full.getRegion(sliceOffset, positionCount);
+                    }
+                }
+            }
+            catch (RuntimeException e) {
+                close();
+                throw handleException(parquetReader.getDataSource().getId(), e);
+            }
+            blocks[channel] = block;
+            sizeInBytes += block.getSizeInBytes();
+            retainedSizeInBytes += block.getRetainedSizeInBytes();
+            return block;
+        }
+
+        @Override
+        public Page getPage()
+        {
+            for (int i = 0; i < blocks.length; i++) {
+                getBlock(i);
+            }
+            return new Page(positionCount, blocks);
+        }
+
+        @Override
+        public boolean trySelectPositions(int[] positions, int offset, int size)
+        {
+            if (!coversWholePage) {
+                return false;
+            }
+            try {
+                if (!backingPage.trySelectPositions(positions, offset, size)) {
+                    return false;
+                }
+                applySelectionToLoadedBlocks(positions, offset, size);
+                return true;
+            }
+            catch (RuntimeException e) {
+                close();
+                throw handleException(parquetReader.getDataSource().getId(), e);
+            }
+        }
+
+        @Override
+        public void selectPositions(int[] positions, int offset, int size)
+        {
+            try {
+                if (coversWholePage) {
+                    backingPage.selectPositions(positions, offset, size);
+                }
+                else if (selectedPositions == null) {
+                    selectedPositions = Arrays.copyOfRange(positions, offset, offset + size);
+                }
+                else {
+                    int[] composed = new int[size];
+                    for (int i = 0; i < size; i++) {
+                        composed[i] = selectedPositions[positions[offset + i]];
+                    }
+                    selectedPositions = composed;
+                }
+                applySelectionToLoadedBlocks(positions, offset, size);
+            }
+            catch (RuntimeException e) {
+                close();
+                throw handleException(parquetReader.getDataSource().getId(), e);
+            }
+        }
+
+        private void applySelectionToLoadedBlocks(int[] positions, int offset, int size)
+        {
+            int[] retainedPositions = null;
+            long newSize = 0;
+            long newRetained = INSTANCE_SIZE + sizeOf(blocks);
+            for (int i = 0; i < blocks.length; i++) {
+                Block block = blocks[i];
+                if (block == null) {
+                    continue;
+                }
+                if (columns.get(i) instanceof NullColumn) {
+                    block = RunLengthEncodedBlock.create(nullBlocks.get(i), size);
+                }
+                else {
+                    if (retainedPositions == null) {
+                        retainedPositions = Arrays.copyOfRange(positions, offset, offset + size);
+                    }
+                    block = block.getPositions(retainedPositions, 0, size);
+                }
+                blocks[i] = block;
+                newSize += block.getSizeInBytes();
+                newRetained += block.getRetainedSizeInBytes();
+            }
+            positionCount = size;
+            sizeInBytes = newSize;
+            retainedSizeInBytes = newRetained;
+        }
     }
 
     /**
@@ -518,46 +911,6 @@ public class HoglakePageSource
             }
         }
         return Arrays.copyOf(retained, survivors);
-    }
-
-    private Page adapt(SourcePage page)
-    {
-        if (deletionVector == null) {
-            return passThrough(page);
-        }
-        int[] retained = retainedPositions(page);
-        int survivors = retained.length;
-        if (survivors == page.getPositionCount()) {
-            return passThrough(page);
-        }
-        Block[] blocks = new Block[columns.size()];
-        for (int channel = 0; channel < columns.size(); channel++) {
-            blocks[channel] = switch (columns.get(channel)) {
-                case SourceColumn(int sourceChannel) -> page.getBlock(sourceChannel).getPositions(retained, 0, survivors);
-                case UnsignedColumn(int sourceChannel, HoglakeColumnHandle column) -> HoglakeUnsigned.convert(column, page.getBlock(sourceChannel).getPositions(retained, 0, survivors), false);
-                case NullColumn _ -> RunLengthEncodedBlock.create(nullBlocks.get(channel), survivors);
-                case RowIdColumn(long fileId) -> rowIds(fileId, page).getPositions(retained, 0, survivors);
-                case ShreddedVariantColumn _ -> throw new IllegalStateException("A page with a shredded VARIANT is not adapted");
-                case VariantNullAsSqlNullColumn(int sourceChannel) -> variantNullsToSqlNulls(page.getBlock(sourceChannel).getPositions(retained, 0, survivors));
-            };
-        }
-        return new Page(survivors, blocks);
-    }
-
-    private Page passThrough(SourcePage page)
-    {
-        Block[] blocks = new Block[columns.size()];
-        for (int channel = 0; channel < columns.size(); channel++) {
-            blocks[channel] = switch (columns.get(channel)) {
-                case SourceColumn(int sourceChannel) -> page.getBlock(sourceChannel);
-                case UnsignedColumn(int sourceChannel, HoglakeColumnHandle column) -> HoglakeUnsigned.convert(column, page.getBlock(sourceChannel), false);
-                case NullColumn _ -> RunLengthEncodedBlock.create(nullBlocks.get(channel), page.getPositionCount());
-                case RowIdColumn(long fileId) -> rowIds(fileId, page);
-                case ShreddedVariantColumn _ -> throw new IllegalStateException("A page with a shredded VARIANT is not adapted");
-                case VariantNullAsSqlNullColumn(int sourceChannel) -> variantNullsToSqlNulls(page.getBlock(sourceChannel));
-            };
-        }
-        return new Page(page.getPositionCount(), blocks);
     }
 
     private static Block rowIds(long fileId, SourcePage page)

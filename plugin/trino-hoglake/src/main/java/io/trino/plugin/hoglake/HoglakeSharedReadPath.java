@@ -20,17 +20,25 @@ import io.trino.plugin.hoglake.HoglakeSharedSessionContext.StorageSession;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.rest.HoglakeTokenSource;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.ConnectorSplitManager;
+import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.security.ConnectorIdentity;
 
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -60,7 +68,8 @@ final class HoglakeSharedReadPath
     private final String basePath;
     private final Duration requestTimeout;
     private final HttpClient httpClient;
-    private final TrinoFileSystemFactory sessionFileSystems;
+    private final SessionFileSystemFactory sessionFileSystems;
+    private final HoglakeParquetFooterCache footerCache;
     private final ConnectorPageSourceProvider pageSources;
     private final Map<ConnectorTransactionHandle, Reader> readers = new ConcurrentHashMap<>();
 
@@ -76,9 +85,12 @@ final class HoglakeSharedReadPath
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
         sessionFileSystems = new SessionFileSystemFactory(verifier, requireNonNull(fileSystemFactory, "fileSystemFactory is null"));
-        // No footer cache and no data cache: nothing read for one caller is kept for another
+        footerCache = new HoglakeParquetFooterCache(
+                HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_MAX_SIZE,
+                HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_TTL);
+        // No shared data cache; parsed footers are isolated by the caller's verified storage session.
         pageSources = HoglakeStorageRedaction.redactPageSourceProvider(
-                new HoglakePageSourceProvider(sessionFileSystems),
+                new SharedPageSourceProvider(verifier, new HoglakePageSourceProvider(sessionFileSystems, footerCache), sessionFileSystems),
                 HoglakeSharedReadPath::storageDenial);
     }
 
@@ -149,6 +161,7 @@ final class HoglakeSharedReadPath
     public void close()
     {
         readers.clear();
+        footerCache.invalidateAll();
         httpClient.shutdownNow();
     }
 
@@ -188,6 +201,57 @@ final class HoglakeSharedReadPath
         }
     }
 
+    private static final class SharedPageSourceProvider
+            implements ConnectorPageSourceProvider
+    {
+        private final HoglakeSharedSessionVerifier verifier;
+        private final HoglakePageSourceProvider delegate;
+        private final SessionFileSystemFactory sessionFileSystems;
+
+        private SharedPageSourceProvider(
+                HoglakeSharedSessionVerifier verifier,
+                HoglakePageSourceProvider delegate,
+                SessionFileSystemFactory sessionFileSystems)
+        {
+            this.verifier = requireNonNull(verifier, "verifier is null");
+            this.delegate = requireNonNull(delegate, "delegate is null");
+            this.sessionFileSystems = requireNonNull(sessionFileSystems, "sessionFileSystems is null");
+        }
+
+        @Override
+        public ConnectorPageSource createPageSource(
+                ConnectorTransactionHandle transaction,
+                ConnectorSession session,
+                ConnectorSplit split,
+                ConnectorTableHandle table,
+                Optional<ConnectorTableCredentials> tableCredentials,
+                List<ColumnHandle> columns,
+                DynamicFilter dynamicFilter,
+                MemoryContext memoryContext)
+        {
+            HoglakeSharedSessionContext context = verifier.verify(session);
+            StorageSession storage = context.storage().orElseThrow(HoglakeSharedReadPath::denied);
+            String footerCacheScope = HoglakeParquetFooterCache.storageSessionScope(
+                    "shared",
+                    context.catalog(),
+                    true,
+                    storage.accessKeyId(),
+                    storage.secretAccessKey(),
+                    storage.sessionToken());
+            return delegate.createPageSource(
+                    transaction,
+                    session,
+                    split,
+                    table,
+                    tableCredentials,
+                    columns,
+                    dynamicFilter,
+                    memoryContext,
+                    () -> sessionFileSystems.create(storage),
+                    footerCacheScope);
+        }
+    }
+
     /**
      * File systems whose only credential is the storage session of the caller's
      * verified token. The token is verified again on the process that reads, and an
@@ -210,6 +274,11 @@ final class HoglakeSharedReadPath
         public TrinoFileSystem create(ConnectorIdentity identity)
         {
             StorageSession storage = verifier.verify(identity).storage().orElseThrow(HoglakeSharedReadPath::denied);
+            return create(storage);
+        }
+
+        private TrinoFileSystem create(StorageSession storage)
+        {
             // The storage identity carries the session and nothing of the caller
             return delegate.create(ConnectorIdentity.forUser("hoglake-session")
                     .withExtraCredentials(ImmutableMap.of(

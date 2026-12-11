@@ -30,6 +30,7 @@ import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.memory.MemoryInputFile;
 import io.trino.parquet.writer.ParquetWriterOptions;
+import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.plugin.hoglake.rest.HoglakeTokenSource;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
@@ -2130,6 +2131,111 @@ final class TestHoglakeDedicatedLocalRead
                 assertThat(request.authorization()).contains("Credential=ACCESSLIVE/");
                 assertThat(request.securityToken()).isEqualTo("TOKENLIVE");
             });
+        }
+    }
+
+    @Test
+    void testDedicatedWorkerFooterCacheHitsSameSessionAndIsolatesOtherSessions()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("dedicated-footer-cache-jwks.json");
+        writeJwks(jwksFile, key, KID);
+
+        CallerFixture aliceSession1 = callerAt(key, Instant.now(), "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA1", "SECRETA1", "TOKENA1");
+        CallerFixture aliceSession2 = callerAt(key, Instant.now(), "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA2", "SECRETA2", "TOKENA2");
+        byte[] parquetBytes = writeMetricsParquet(List.of(101L, 202L, 303L), List.of("alpha", "beta", "gamma"));
+        String dataPath = aliceSession1.tableFile("metrics/part-0.parquet");
+        String dataRequestPath = "/example-customer/catalog-a/tables/metrics/part-0.parquet";
+        List<RecordedRequest> s3Requests = new CopyOnWriteArrayList<>();
+
+        try (DedicatedTestServer s3Server = DedicatedTestServer.start(s3Requests, request -> {
+            if (!request.rawPath().equals(dataRequestPath)) {
+                return Response.bodyless(404);
+            }
+            if ("TOKENA2".equals(request.securityToken())) {
+                return Response.bodyless(403);
+            }
+            return serveS3Object(request, parquetBytes);
+        });
+                DedicatedTestServer metadataServer = DedicatedTestServer.start(new CopyOnWriteArrayList<>(), _ -> new Response(404, "{}"))) {
+            Map<String, String> properties = ImmutableMap.<String, String>builder()
+                    .put("hoglake.uri", metadataServer.baseUri().toASCIIString())
+                    .put("hoglake.multi-tenant", "true")
+                    .put("hoglake.shared.remote-read", "true")
+                    .put("hoglake.shared.read-session-local-read", "true")
+                    .put("hoglake.shared.read-session-profile", HoglakeReadSessionVerifier.DEFAULT_PROFILE)
+                    .put("hoglake.shared.jwks-file", jwksFile.toString())
+                    .put("hoglake.shared.issuer", ISSUER)
+                    .put("hoglake.shared.read-session-remote-targets", EVENTS_TARGET + "," + IMPORTS_TARGET)
+                    .put("hoglake.shared.backend-bindings", "{\"%s\":\"hoglite\"}".formatted(BACKEND_ID))
+                    .put("s3.region", REGION)
+                    .put("s3.endpoint", s3Server.baseUri().toASCIIString())
+                    .put("s3.path-style-access", "true")
+                    .buildOrThrow();
+
+            Connector connector = new HoglakeConnectorFactory().create("hoglake", properties, new TestingConnectorContext());
+            ConnectorSession session1 = TestingConnectorSession.builder()
+                    .setIdentity(querySession(aliceSession1.mappedUser(), aliceSession1.principal(), aliceSession1.jwt(), "reports")
+                            .toConnectorSession(CATALOG_HANDLE).getIdentity())
+                    .setPropertyMetadata(connector.getSessionProperties())
+                    .build();
+            ConnectorSession session2 = TestingConnectorSession.builder()
+                    .setIdentity(querySession(aliceSession2.mappedUser(), aliceSession2.principal(), aliceSession2.jwt(), "reports")
+                            .toConnectorSession(CATALOG_HANDLE).getIdentity())
+                    .setPropertyMetadata(connector.getSessionProperties())
+                    .build();
+            try {
+                ConnectorTransactionHandle tx1 = connector.beginTransaction(READ_COMMITTED, true, true);
+                HoglakeTableHandle handle = localHandle("reports", "metrics", 5L, ALICE_TABLE_UUID);
+                // Use a byte-range split so small-file whole-object buffering stays off and a footer
+                // cache hit issues zero S3 requests during createPageSource.
+                HoglakeSplit split = new HoglakeSplit(
+                        77L,
+                        dataPath,
+                        parquetBytes.length,
+                        3,
+                        Optional.empty(),
+                        0,
+                        Optional.empty(),
+                        0,
+                        parquetBytes.length - 1,
+                        SplitWeight.standard(),
+                        OptionalLong.empty(),
+                        Optional.empty());
+                try (ConnectorPageSource first = connector.getPageSourceProvider().createPageSource(
+                        tx1, session1, split, handle, Optional.empty(), List.of(new HoglakeColumnHandle("id", 1, BIGINT, false)), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT)) {
+                    assertThat(first.getMetrics().getMetrics().get(HoglakePageSource.FOOTER_CACHE_MISSES)).isEqualTo(new LongCount(1));
+                    assertThat(first.getMetrics().getMetrics().get(HoglakePageSource.FOOTER_CACHE_HITS)).isEqualTo(new LongCount(0));
+                }
+                int requestsAfterFirst = s3Requests.size();
+                assertThat(requestsAfterFirst).isGreaterThanOrEqualTo(1);
+
+                ConnectorTransactionHandle tx2 = connector.beginTransaction(READ_COMMITTED, true, true);
+                try (ConnectorPageSource second = connector.getPageSourceProvider().createPageSource(
+                        tx2, session1, split, handle, Optional.empty(), List.of(new HoglakeColumnHandle("id", 1, BIGINT, false)), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT)) {
+                    assertThat(second.getMetrics().getMetrics().get(HoglakePageSource.FOOTER_CACHE_HITS)).isEqualTo(new LongCount(1));
+                    assertThat(second.getMetrics().getMetrics().get(HoglakePageSource.FOOTER_CACHE_MISSES)).isEqualTo(new LongCount(0));
+                }
+                assertThat(s3Requests).hasSize(requestsAfterFirst);
+
+                ConnectorTransactionHandle tx3 = connector.beginTransaction(READ_COMMITTED, true, true);
+                assertRedactedDenial(
+                        () -> connector.getPageSourceProvider().createPageSource(
+                                tx3, session2, split, handle, Optional.empty(), List.of(new HoglakeColumnHandle("id", 1, BIGINT, false)), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT),
+                        TARGET_DENIED,
+                        "example-customer",
+                        dataPath,
+                        aliceSession2.jwt(),
+                        aliceSession2.accessKey(),
+                        aliceSession2.secretKey(),
+                        aliceSession2.sessionToken());
+            }
+            finally {
+                connector.shutdown();
+            }
+
+            assertThat(s3Requests).anySatisfy(request -> assertThat(request.securityToken()).isEqualTo("TOKENA2"));
         }
     }
 

@@ -16,6 +16,7 @@ package io.trino.plugin.hoglake;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheStats;
+import com.google.common.hash.Hasher;
 import com.google.common.util.concurrent.ExecutionError;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.airlift.units.DataSize;
@@ -27,13 +28,18 @@ import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.hash.Hashing.sha256;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -53,9 +59,22 @@ import static java.util.Objects.requireNonNull;
  */
 public final class HoglakeParquetFooterCache
 {
+    static final DataSize DEFAULT_CALLER_SCOPED_MAX_SIZE = DataSize.of(64, MEGABYTE);
+    static final Duration DEFAULT_CALLER_SCOPED_TTL = Duration.ofMinutes(15);
+
     private final Cache<Key, ParsedFooter> cache;
 
     public HoglakeParquetFooterCache(DataSize maxSize)
+    {
+        this(maxSize, Optional.empty());
+    }
+
+    public HoglakeParquetFooterCache(DataSize maxSize, Duration expireAfterWrite)
+    {
+        this(maxSize, Optional.of(requireNonNull(expireAfterWrite, "expireAfterWrite is null")));
+    }
+
+    private HoglakeParquetFooterCache(DataSize maxSize, Optional<Duration> expireAfterWrite)
     {
         long maxSizeBytes = maxSize.toBytes();
         if (maxSizeBytes == 0) {
@@ -66,16 +85,52 @@ public final class HoglakeParquetFooterCache
                     .build();
         }
         else {
-            this.cache = EvictableCacheBuilder.newBuilder()
+            EvictableCacheBuilder<Key, ParsedFooter> builder = EvictableCacheBuilder.newBuilder()
                     .maximumWeight(maxSizeBytes)
                     // Guava divides the weight bound among segments; a single segment makes the
                     // bound apply to the cache as a whole, so any footer up to it can be kept.
                     // Contention is low: a worker loads each file's footer once.
                     .concurrencyLevel(1)
                     .weigher((Key _, ParsedFooter footer) -> footer.weight())
-                    .recordStats()
-                    .build();
+                    .recordStats();
+            expireAfterWrite.ifPresent(builder::expireAfterWrite);
+            this.cache = builder.build();
         }
+    }
+
+    void invalidateAll()
+    {
+        cache.invalidateAll();
+    }
+
+    /**
+     * Derives an opaque, collision-free cache scope bound to one verified
+     * caller storage session so two callers never share cached footers and
+     * no credential material is stored in the cache key.
+     */
+    static String storageSessionScope(
+            String mode,
+            String catalog,
+            boolean remote,
+            String accessKeyId,
+            String secretAccessKey,
+            String sessionToken)
+    {
+        Hasher hasher = sha256().newHasher();
+        putLengthPrefixed(hasher, mode);
+        putLengthPrefixed(hasher, catalog);
+        hasher.putBoolean(remote);
+        putLengthPrefixed(hasher, accessKeyId);
+        putLengthPrefixed(hasher, secretAccessKey);
+        putLengthPrefixed(hasher, sessionToken);
+        return hasher.hash().toString();
+    }
+
+    private static void putLengthPrefixed(Hasher hasher, String value)
+    {
+        byte[] bytes = requireNonNull(value, "value is null").getBytes(UTF_8);
+        hasher.putInt(bytes.length);
+        hasher.putBytes(bytes);
     }
 
     /**
@@ -158,17 +213,24 @@ public final class HoglakeParquetFooterCache
     /**
      * A registered data file is immutable. Its ID distinguishes a later
      * registration at the same path; size also separates files of different lengths.
-     * The enclosing cache is scoped to one catalog.
+     * In multi-tenant catalogs {@code scope} isolates entries to a single verified
+     * caller storage session; single-tenant catalogs leave it empty.
      */
-    public record Key(String path, long fileSizeBytes, long dataFileId)
+    public record Key(String scope, String path, long fileSizeBytes, long dataFileId)
     {
         public Key(String path, long fileSizeBytes)
         {
-            this(path, fileSizeBytes, 0);
+            this("", path, fileSizeBytes, 0);
+        }
+
+        public Key(String path, long fileSizeBytes, long dataFileId)
+        {
+            this("", path, fileSizeBytes, dataFileId);
         }
 
         public Key
         {
+            requireNonNull(scope, "scope is null");
             requireNonNull(path, "path is null");
             checkArgument(fileSizeBytes >= 0, "fileSizeBytes is negative: %s", fileSizeBytes);
         }

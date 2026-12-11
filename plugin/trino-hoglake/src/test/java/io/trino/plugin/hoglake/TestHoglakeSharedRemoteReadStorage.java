@@ -16,6 +16,7 @@ package io.trino.plugin.hoglake;
 import com.google.common.collect.ImmutableMap;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures;
 import io.trino.plugin.hoglake.testing.ConnectorTestFixtures.FileColumn;
 import io.trino.spi.SplitWeight;
@@ -27,6 +28,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.BasicPrincipal;
@@ -275,13 +277,107 @@ final class TestHoglakeSharedRemoteReadStorage
                 assertRedactedStorageDenial(
                         () -> {
                             while (!source.isFinished()) {
-                                source.getNextSourcePage();
+                                SourcePage page = source.getNextSourcePage();
+                                if (page != null) {
+                                    page.getPage();
+                                }
                             }
                         },
                         jwt,
                         "synthetic-bucket",
                         "lazy.parquet");
             }
+        }
+        finally {
+            worker.shutdown();
+            s3.stop(0);
+        }
+    }
+
+    @Test
+    void testWorkerFooterCacheHitsForSameCallerSessionAndIsolatesOtherCallers()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwks = directory.resolve("worker-footer-cache.jwks");
+        writeJwks(jwks, key, KEY_ID);
+        byte[] parquetBytes = sampleParquet();
+        int footerLength = ByteBuffer.wrap(parquetBytes, parquetBytes.length - 8, Integer.BYTES)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .getInt();
+        String dataPath = "s3://synthetic-bucket/stream/team_id=7/cached.parquet";
+        AtomicInteger callerATailReads = new AtomicInteger();
+        AtomicInteger callerBRequests = new AtomicInteger();
+        HttpServer s3 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        s3.createContext("/", exchange -> {
+            String securityToken = exchange.getRequestHeaders().getFirst("x-amz-security-token");
+            if ("other-session-token".equals(securityToken)) {
+                callerBRequests.incrementAndGet();
+                try (exchange) {
+                    exchange.sendResponseHeaders(403, -1);
+                }
+                return;
+            }
+            if (exchange.getRequestMethod().equals("GET") && ("bytes=-" + (footerLength + 8)).equals(exchange.getRequestHeaders().getFirst("Range"))) {
+                callerATailReads.incrementAndGet();
+            }
+            serveBytes(exchange, parquetBytes);
+        });
+        s3.start();
+        Connector worker = new HoglakeConnectorFactory().create("synthetic-worker", properties(jwks, s3), new TestingConnectorContext());
+        try {
+            String jwtA = token(key, KEY_ID, profileClaims(Instant.now(), "7"));
+            Map<String, Object> callerBClaims = profileClaims(Instant.now(), "7");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> awsB = (Map<String, Object>) callerBClaims.get("aws");
+            awsB.put("access_key_id", "other-access-key");
+            awsB.put("secret_access_key", "other-secret-key");
+            awsB.put("session_token", "other-session-token");
+            String jwtB = token(key, KEY_ID, callerBClaims);
+
+            ConnectorSession callerA = sessionWithProperties(worker, jwtA);
+            ConnectorSession callerB = sessionWithProperties(worker, jwtB);
+            HoglakeTableHandle team7 = table("team_7", true);
+            HoglakeSplit split = new HoglakeSplit(
+                    77L,
+                    dataPath,
+                    parquetBytes.length,
+                    3,
+                    Optional.empty(),
+                    0,
+                    Optional.empty(),
+                    0,
+                    parquetBytes.length - 1,
+                    SplitWeight.standard(),
+                    OptionalLong.of(footerLength),
+                    Optional.empty());
+
+            ConnectorTransactionHandle tx1 = worker.beginTransaction(READ_COMMITTED, true, true);
+            try (ConnectorPageSource first = worker.getPageSourceProvider().createPageSource(
+                    tx1, callerA, split, team7, Optional.empty(), List.<ColumnHandle>of(COLUMN), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT)) {
+                assertThat(first.getMetrics().getMetrics().get(HoglakePageSource.FOOTER_CACHE_MISSES)).isEqualTo(new LongCount(1));
+                assertThat(first.getMetrics().getMetrics().get(HoglakePageSource.FOOTER_CACHE_HITS)).isEqualTo(new LongCount(0));
+            }
+            assertThat(callerATailReads.get()).isEqualTo(1);
+
+            // Second split for the same caller storage session reuses the parsed footer without a second S3 tail read.
+            ConnectorTransactionHandle tx2 = worker.beginTransaction(READ_COMMITTED, true, true);
+            try (ConnectorPageSource second = worker.getPageSourceProvider().createPageSource(
+                    tx2, callerA, split, team7, Optional.empty(), List.<ColumnHandle>of(COLUMN), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT)) {
+                assertThat(second.getMetrics().getMetrics().get(HoglakePageSource.FOOTER_CACHE_HITS)).isEqualTo(new LongCount(1));
+                assertThat(second.getMetrics().getMetrics().get(HoglakePageSource.FOOTER_CACHE_MISSES)).isEqualTo(new LongCount(0));
+            }
+            assertThat(callerATailReads.get()).isEqualTo(1);
+
+            // A different caller storage session must miss the cache, hit S3, and fail closed when S3 denies access.
+            ConnectorTransactionHandle tx3 = worker.beginTransaction(READ_COMMITTED, true, true);
+            assertRedactedStorageDenial(
+                    () -> worker.getPageSourceProvider().createPageSource(
+                            tx3, callerB, split, team7, Optional.empty(), List.<ColumnHandle>of(COLUMN), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT),
+                    jwtB,
+                    "synthetic-bucket",
+                    "cached.parquet");
+            assertThat(callerBRequests.get()).isGreaterThanOrEqualTo(1);
         }
         finally {
             worker.shutdown();
@@ -373,7 +469,10 @@ final class TestHoglakeSharedRemoteReadStorage
                 : worker.getPageSourceProvider().createPageSource(
                 transaction, session, split, table, Optional.empty(), List.<ColumnHandle>of(COLUMN), DynamicFilter.EMPTY)) {
             while (!source.isFinished()) {
-                source.getNextSourcePage();
+                SourcePage page = source.getNextSourcePage();
+                if (page != null) {
+                    page.getPage();
+                }
             }
         }
         catch (IOException e) {
@@ -388,7 +487,10 @@ final class TestHoglakeSharedRemoteReadStorage
         try (ConnectorPageSource source = worker.getPageSourceProvider().createPageSource(
                 transaction, session, split, table, Optional.empty(), List.<ColumnHandle>of(COLUMN), DynamicFilter.EMPTY, MemoryContext.NO_LIMIT)) {
             while (!source.isFinished()) {
-                source.getNextSourcePage();
+                SourcePage page = source.getNextSourcePage();
+                if (page != null) {
+                    page.getPage();
+                }
             }
         }
         catch (IOException e) {
