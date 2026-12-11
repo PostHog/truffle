@@ -210,6 +210,32 @@ public class HoglakePageSourceProvider
             MemoryContext memoryContext,
             Supplier<TrinoFileSystem> fileSystemSupplier)
     {
+        return createPageSource(
+                transaction,
+                session,
+                split,
+                table,
+                tableCredentials,
+                columns,
+                dynamicFilter,
+                memoryContext,
+                fileSystemSupplier,
+                "");
+    }
+
+    ConnectorPageSource createPageSource(
+            ConnectorTransactionHandle transaction,
+            ConnectorSession session,
+            ConnectorSplit split,
+            ConnectorTableHandle table,
+            Optional<ConnectorTableCredentials> tableCredentials,
+            List<ColumnHandle> columns,
+            DynamicFilter dynamicFilter,
+            MemoryContext memoryContext,
+            Supplier<TrinoFileSystem> fileSystemSupplier,
+            String footerCacheScope)
+    {
+        requireNonNull(footerCacheScope, "footerCacheScope is null");
         HoglakeSplit hoglakeSplit = (HoglakeSplit) split;
 
         TupleDomain<HoglakeColumnHandle> predicate = ((HoglakeTableHandle) table).constraint();
@@ -274,7 +300,7 @@ public class HoglakePageSourceProvider
                 inputFile.lastModified();
             }
             dataSource = createDataSource(inputFile, hoglakeSplit.fileSizeBytes(), options, resources.allocation());
-            Lookup footerLookup = readFooter(dataSource, hoglakeSplit, options);
+            Lookup footerLookup = readFooter(dataSource, hoglakeSplit, options, footerCacheScope);
             ParsedFooter footer = footerLookup.footer();
             // Every range of a file with a deletion vector loads the whole vector:
             // its positions are file row ordinals, and the reader numbers a range's
@@ -374,14 +400,14 @@ public class HoglakePageSourceProvider
      * also says whether this split found the footer already decoded, which
      * the split reports in its metrics.
      */
-    private Lookup readFooter(ParquetDataSource dataSource, HoglakeSplit split, ParquetReaderOptions options)
+    private Lookup readFooter(ParquetDataSource dataSource, HoglakeSplit split, ParquetReaderOptions options, String footerCacheScope)
             throws IOException
     {
         // The decoded footer is shared read-only between splits, which is safe
         // only because no decryption properties are passed: the metadata then
         // holds no per-reader decryption state. If file decryption is ever
         // added, encrypted files must bypass this cache.
-        return footerCache.get(new HoglakeParquetFooterCache.Key(split.path(), split.fileSizeBytes(), split.dataFileId()), () -> {
+        return footerCache.get(new HoglakeParquetFooterCache.Key(footerCacheScope, split.path(), split.fileSizeBytes(), split.dataFileId()), () -> {
             Slice footerBytes = MetadataReader.readFooterBytes(dataSource, options);
             ParquetMetadata metadata = MetadataReader.parseFooter(dataSource.getId(), dataSource.getEstimatedSize(), footerBytes, Optional.empty(), Optional.empty());
             return ParsedFooter.of(metadata, footerBytes.length());

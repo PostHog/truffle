@@ -195,6 +195,7 @@ final class HoglakeDedicatedReadPath
     private final Duration requestTimeout;
     private final HttpClient httpClient;
     private final DedicatedSessionFileSystemFactory sessionFileSystems;
+    private final HoglakeParquetFooterCache footerCache;
     private final ConnectorSplitManager splitManager;
     private final ConnectorPageSourceProvider pageSourceProvider;
     private final ConnectorPageSinkProvider pageSinkProvider;
@@ -292,8 +293,11 @@ final class HoglakeDedicatedReadPath
                 requireNonNull(fileSystemFactory, "fileSystemFactory is null"),
                 scope);
         this.splitManager = new DedicatedSplitManager();
-        // Disable footer and data caches so workers never share state across callers.
-        this.pageSourceProvider = new DedicatedPageSourceProvider(verifier, new HoglakePageSourceProvider(sessionFileSystems), sessionFileSystems, scope);
+        this.footerCache = new HoglakeParquetFooterCache(
+                HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_MAX_SIZE,
+                HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_TTL);
+        // No shared data cache; parsed footers are isolated by the caller's verified storage session.
+        this.pageSourceProvider = new DedicatedPageSourceProvider(verifier, new HoglakePageSourceProvider(sessionFileSystems, footerCache), sessionFileSystems, scope);
         this.pageSinkProvider = new DedicatedPageSinkProvider(
                 verifier,
                 new HoglakePageSinkProvider(sessionFileSystems, trinoVersion, pageSorter),
@@ -367,6 +371,7 @@ final class HoglakeDedicatedReadPath
     public void close()
     {
         readers.clear();
+        footerCache.invalidateAll();
         httpClient.shutdownNow();
     }
 
@@ -2362,6 +2367,14 @@ final class HoglakeDedicatedReadPath
 
             HoglakeSplit localSplit = stripMetadataCount(hoglakeSplit);
             HoglakeTableHandle localTable = stripMetadataCount(handle);
+            StorageSession storage = context.storage();
+            String footerCacheScope = HoglakeParquetFooterCache.storageSessionScope(
+                    "dedicated",
+                    context.catalog(),
+                    handle.remote(),
+                    storage.accessKeyId(),
+                    storage.secretAccessKey(),
+                    storage.sessionToken());
             try {
                 ConnectorPageSource pageSource = delegate.createPageSource(
                         transaction,
@@ -2372,7 +2385,8 @@ final class HoglakeDedicatedReadPath
                         columns,
                         dynamicFilter,
                         memoryContext,
-                        () -> sessionFileSystems.create(context));
+                        () -> sessionFileSystems.create(context),
+                        footerCacheScope);
                 return HoglakeStorageRedaction.redactPageSource(pageSource, HoglakeDedicatedReadPath::storageDenial);
             }
             catch (RuntimeException failure) {

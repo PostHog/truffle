@@ -284,6 +284,41 @@ class TestHoglakeParquetFooterCache
         assertThat(secondResult.get().hit()).isTrue();
     }
 
+    @Test
+    void scopedKeysIsolateEntriesAcrossCallersAndRedactCredentials()
+            throws IOException
+    {
+        HoglakeParquetFooterCache cache = new HoglakeParquetFooterCache(DataSize.ofBytes(1000));
+        AtomicInteger loads = new AtomicInteger();
+        String scopeA = HoglakeParquetFooterCache.storageSessionScope("shared", "cat-1", true, "AKIA_A", "SECRET_A", "TOKEN_A");
+        String scopeB = HoglakeParquetFooterCache.storageSessionScope("shared", "cat-1", true, "AKIA_B", "SECRET_B", "TOKEN_B");
+        String scopeLocal = HoglakeParquetFooterCache.storageSessionScope("shared", "cat-1", false, "AKIA_A", "SECRET_A", "TOKEN_A");
+        // Length-prefixing avoids boundary collisions across adjacent fields.
+        String split1 = HoglakeParquetFooterCache.storageSessionScope("a", "bc", true, "k", "s", "t");
+        String split2 = HoglakeParquetFooterCache.storageSessionScope("ab", "c", true, "k", "s", "t");
+
+        assertThat(scopeA).isNotEqualTo(scopeB);
+        assertThat(scopeA).isNotEqualTo(scopeLocal);
+        assertThat(split1).isNotEqualTo(split2);
+        assertThat(scopeA).doesNotContain("AKIA_A", "SECRET_A", "TOKEN_A");
+
+        Key keyA = new Key(scopeA, "s3://bucket/same.parquet", FILE.length, 42L);
+        Key keyB = new Key(scopeB, "s3://bucket/same.parquet", FILE.length, 42L);
+
+        Lookup firstA = cache.get(keyA, () -> footer(loads, 100));
+        Lookup secondA = cache.get(keyA, () -> footer(loads, 100));
+        Lookup firstB = cache.get(keyB, () -> footer(loads, 100));
+
+        assertThat(firstA.hit()).isFalse();
+        assertThat(secondA.hit()).isTrue();
+        assertThat(firstB.hit()).isFalse();
+        assertThat(loads).hasValue(2);
+
+        cache.invalidateAll();
+        assertThat(cache.contains(keyA)).isFalse();
+        assertThat(cache.contains(keyB)).isFalse();
+    }
+
     private static ParsedFooter footer(AtomicInteger loads, int weight)
     {
         loads.incrementAndGet();

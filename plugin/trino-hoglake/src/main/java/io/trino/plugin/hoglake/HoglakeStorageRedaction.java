@@ -13,7 +13,9 @@
  */
 package io.trino.plugin.hoglake;
 
+import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.Block;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
@@ -33,6 +35,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.ObjLongConsumer;
 import java.util.function.UnaryOperator;
 
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
@@ -240,11 +243,18 @@ final class HoglakeStorageRedaction
         public SourcePage getNextSourcePage()
         {
             try {
-                return delegate.getNextSourcePage();
+                SourcePage page = delegate.getNextSourcePage();
+                return page == null ? null : new RedactingSourcePage(page, redactor);
             }
             catch (RuntimeException failure) {
                 throw redactor.apply(failure);
             }
+        }
+
+        @Override
+        public long getMemoryUsage()
+        {
+            return delegate.getMemoryUsage();
         }
 
         @Override
@@ -264,6 +274,104 @@ final class HoglakeStorageRedaction
         public Metrics getMetrics()
         {
             return delegate.getMetrics();
+        }
+    }
+
+    private static final class RedactingSourcePage
+            implements SourcePage
+    {
+        private final SourcePage delegate;
+        private final UnaryOperator<RuntimeException> redactor;
+
+        private RedactingSourcePage(SourcePage delegate, UnaryOperator<RuntimeException> redactor)
+        {
+            this.delegate = requireNonNull(delegate, "delegate is null");
+            this.redactor = requireNonNull(redactor, "redactor is null");
+        }
+
+        @Override
+        public int getPositionCount()
+        {
+            return delegate.getPositionCount();
+        }
+
+        @Override
+        public long getSizeInBytes()
+        {
+            return delegate.getSizeInBytes();
+        }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            return delegate.getRetainedSizeInBytes();
+        }
+
+        @Override
+        public void retainedBytesForEachPart(ObjLongConsumer<Object> consumer)
+        {
+            delegate.retainedBytesForEachPart(consumer);
+        }
+
+        @Override
+        public int getChannelCount()
+        {
+            return delegate.getChannelCount();
+        }
+
+        @Override
+        public Block getBlock(int channel)
+        {
+            try {
+                return delegate.getBlock(channel);
+            }
+            catch (RuntimeException failure) {
+                throw redactor.apply(failure);
+            }
+        }
+
+        @Override
+        public Page getPage()
+        {
+            try {
+                return delegate.getPage();
+            }
+            catch (RuntimeException failure) {
+                throw redactor.apply(failure);
+            }
+        }
+
+        @Override
+        public Page getColumns(int[] channels)
+        {
+            try {
+                return delegate.getColumns(channels);
+            }
+            catch (RuntimeException failure) {
+                throw redactor.apply(failure);
+            }
+        }
+
+        @Override
+        public boolean trySelectPositions(int[] positions, int offset, int size)
+        {
+            try {
+                return delegate.trySelectPositions(positions, offset, size);
+            }
+            catch (RuntimeException failure) {
+                throw redactor.apply(failure);
+            }
+        }
+
+        @Override
+        public void selectPositions(int[] positions, int offset, int size)
+        {
+            try {
+                delegate.selectPositions(positions, offset, size);
+            }
+            catch (RuntimeException failure) {
+                throw redactor.apply(failure);
+            }
         }
     }
 }
