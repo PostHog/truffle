@@ -58,6 +58,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -359,6 +360,119 @@ public class TestScanFilterAndProjectOperator
         page.getBlock(0);
         monitor.update();
         assertThat(sizeInBytes.get()).isEqualTo(block.getSizeInBytes() * 3);
+    }
+
+    @Test
+    public void testRecordMaterializedBytesAcrossPositionSelection()
+    {
+        Block filterBlock = BlockAssertions.createLongSequenceBlock(0, 100);
+        Block projectedBlock = BlockAssertions.createLongSequenceBlock(100, 200);
+        TestingSourcePage page = new TestingSourcePage(100, filterBlock, projectedBlock);
+
+        AtomicLong sizeInBytes = new AtomicLong();
+        ScanFilterAndProjectOperator.ProcessedBytesMonitor monitor = new ScanFilterAndProjectOperator.ProcessedBytesMonitor(page, sizeInBytes::getAndAdd);
+        assertThat(sizeInBytes.get()).isZero();
+
+        page.getBlock(0);
+        monitor.beforeSelectPositions();
+        assertThat(sizeInBytes.get()).isEqualTo(filterBlock.getSizeInBytes());
+
+        int[] selectedPositions = {10};
+        page.selectPositions(selectedPositions, 0, selectedPositions.length);
+        monitor.afterSelectPositions();
+        monitor.update();
+        assertThat(sizeInBytes.get()).isEqualTo(filterBlock.getSizeInBytes());
+
+        Block selectedProjected = page.getBlock(1);
+        monitor.update();
+        assertThat(sizeInBytes.get()).isEqualTo(filterBlock.getSizeInBytes() + selectedProjected.getSizeInBytes());
+    }
+
+    @Test
+    public void testProcessedInputBytesPreservedWhenTrySelectPositionsShrinksPage()
+            throws Exception
+    {
+        Block filterBlock = BlockAssertions.createLongSequenceBlock(0, 100);
+        Block projectedBlock = BlockAssertions.createLongSequenceBlock(100, 200);
+        Block selectedProjectedBlock = projectedBlock.getPositions(new int[] {10}, 0, 1);
+
+        long acceptedSelectionBytes = runFilterProjectProcessedInputBytes(filterBlock, projectedBlock, 10L, true);
+        assertThat(acceptedSelectionBytes).isEqualTo(filterBlock.getSizeInBytes() + selectedProjectedBlock.getSizeInBytes());
+
+        long rejectedSelectionBytes = runFilterProjectProcessedInputBytes(filterBlock, projectedBlock, 10L, false);
+        assertThat(rejectedSelectionBytes).isEqualTo(filterBlock.getSizeInBytes() + projectedBlock.getSizeInBytes());
+
+        long emptySelectionBytes = runFilterProjectProcessedInputBytes(filterBlock, projectedBlock, -1L, true);
+        assertThat(emptySelectionBytes).isEqualTo(filterBlock.getSizeInBytes());
+        assertThat(acceptedSelectionBytes).isGreaterThanOrEqualTo(emptySelectionBytes);
+    }
+
+    private long runFilterProjectProcessedInputBytes(Block filterBlock, Block projectedBlock, long matchValue, boolean acceptSelectPositions)
+            throws Exception
+    {
+        Reference col0 = new Reference(BIGINT, "$col_0");
+        Reference col1 = new Reference(BIGINT, "$col_1");
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(BIGINT, "$col_0"), 0,
+                new Symbol(BIGINT, "$col_1"), 1);
+        Expression filter = call(
+                new TestingFunctionResolution(runner).resolveOperator(EQUAL, ImmutableList.of(BIGINT, BIGINT)),
+                col0,
+                new Constant(BIGINT, matchValue));
+        Supplier<PageProcessor> pageProcessor = expressionCompiler.compilePageProcessor(TEST_SESSION, Optional.of(filter), ImmutableList.of(col1), layout);
+
+        TestingSourcePage inputPage = new TestingSourcePage(filterBlock.getPositionCount(), filterBlock, projectedBlock)
+        {
+            @Override
+            public boolean trySelectPositions(int[] positions, int offset, int size)
+            {
+                if (!acceptSelectPositions) {
+                    return false;
+                }
+                int[] retained = Arrays.copyOfRange(positions, offset, offset + size);
+                selectPositions(retained, 0, size);
+                return true;
+            }
+        };
+
+        DriverContext driverContext = newDriverContext();
+        ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory factory = new ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                new PlanNodeId("0"),
+                (_, _) -> (_, _, _, _, _, _, _) -> new SinglePagePageSource(inputPage),
+                _ -> pageProcessor.get(),
+                TEST_TABLE_HANDLE,
+                Optional.empty(),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                ImmutableList.of(BIGINT),
+                DataSize.ofBytes(0),
+                0,
+                newSimpleAggregatedMemoryContext());
+
+        try (SourceOperator operator = factory.createOperator(driverContext)) {
+            operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
+            operator.noMoreSplits();
+
+            List<Page> actual = toPages(operator);
+            if (matchValue >= 0) {
+                assertThat(actual).hasSize(1);
+                assertPageEquals(ImmutableList.of(BIGINT), actual.getFirst(), new Page(selectedBlockForValue(projectedBlock, (int) matchValue)));
+            }
+            else {
+                assertThat(actual).isEmpty();
+            }
+        }
+
+        OperatorStats stats = driverContext.getDriverStats().getOperatorStats().getFirst();
+        assertThat(stats.getInputPositions()).isEqualTo(filterBlock.getPositionCount());
+        return stats.getInputDataSize().toBytes();
+    }
+
+    private static Block selectedBlockForValue(Block block, int position)
+    {
+        return block.getPositions(new int[] {position}, 0, 1);
     }
 
     private static List<Page> toPages(Operator operator)
