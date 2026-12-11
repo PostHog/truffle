@@ -16,13 +16,20 @@ package io.trino.plugin.password.duckgres;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
+import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.hash.HashCode;
+import com.google.common.hash.HashFunction;
 import com.google.inject.Inject;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.Response;
 import io.airlift.http.client.ResponseHandler;
 import io.airlift.json.JsonCodec;
+import io.airlift.units.Duration;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.AuthenticatedPasswordPrincipal;
 import io.trino.spi.security.AuthenticatedPasswordPrincipal.Backend;
@@ -36,14 +43,21 @@ import java.io.InputStream;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.Principal;
+import java.security.SecureRandom;
+import java.time.Clock;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.hash.Hashing.hmacSha256;
 import static com.google.common.hash.Hashing.sha256;
 import static io.airlift.http.client.HeaderNames.ACCEPT;
 import static io.airlift.http.client.HeaderNames.AUTHORIZATION;
@@ -53,7 +67,10 @@ import static io.airlift.http.client.Request.Builder.preparePost;
 import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerator;
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.airlift.units.DataSize.ofBytes;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 public class DuckgresServiceCredentialAuthenticator
         implements PasswordAuthenticator, LoadedConfiguration
@@ -75,9 +92,22 @@ public class DuckgresServiceCredentialAuthenticator
     private final Path tokenFile;
     private final HttpClient httpClient;
     private final boolean authMetadataEnabled;
+    private final Clock clock;
+    private final long cacheTtlNanos;
+    private final HashFunction evidenceHasher;
+    private final Optional<Cache<Evidence, CachedIdentity>> identityCache;
+    private final Object tokenLock = new Object();
+    private volatile CachedToken cachedToken;
+    private final AtomicInteger tokenFileReads = new AtomicInteger();
 
     @Inject
     public DuckgresServiceCredentialAuthenticator(DuckgresServiceCredentialConfig config, @ForDuckgresServiceCredential HttpClient httpClient)
+    {
+        this(config, httpClient, Clock.systemUTC(), Ticker.systemTicker());
+    }
+
+    @VisibleForTesting
+    DuckgresServiceCredentialAuthenticator(DuckgresServiceCredentialConfig config, HttpClient httpClient, Clock clock, Ticker ticker)
     {
         endpoint = config.getEndpoint();
         checkArgument(endpoint != null && endpoint.getHost() != null && endpoint.getUserInfo() == null && endpoint.getFragment() == null && endpoint.getQuery() == null,
@@ -85,8 +115,26 @@ public class DuckgresServiceCredentialAuthenticator
         checkArgument("https".equals(endpoint.getScheme()) || (config.isAllowInsecureHttp() && "http".equals(endpoint.getScheme())),
                 "Service credential endpoint requires HTTPS unless insecure HTTP is explicitly enabled");
         tokenFile = config.getTokenFile().toPath();
-        this.httpClient = httpClient;
+        this.httpClient = requireNonNull(httpClient, "httpClient is null");
         authMetadataEnabled = config.isAuthMetadataEnabled();
+        this.clock = requireNonNull(clock, "clock is null");
+        requireNonNull(ticker, "ticker is null");
+        Duration cacheTtl = requireNonNull(config.getCacheTtl(), "cacheTtl is null");
+        long cacheMaxSize = config.getCacheMaxSize();
+        checkArgument(cacheTtl.toMillis() >= 0, "cacheTtl must be non-negative");
+        checkArgument(cacheMaxSize >= 0, "cacheMaxSize must be non-negative");
+        this.cacheTtlNanos = cacheTtl.roundTo(NANOSECONDS);
+        this.evidenceHasher = createEvidenceHasher();
+        if (cacheTtlNanos == 0 || cacheMaxSize == 0) {
+            this.identityCache = Optional.empty();
+        }
+        else {
+            this.identityCache = Optional.of(EvictableCacheBuilder.newBuilder()
+                    .maximumSize(cacheMaxSize)
+                    .expireAfterWrite(cacheTtlNanos, NANOSECONDS)
+                    .ticker(ticker)
+                    .build());
+        }
     }
 
     @Override
@@ -102,6 +150,30 @@ public class DuckgresServiceCredentialAuthenticator
             throw denied();
         }
         try {
+            if (identityCache.isEmpty()) {
+                return Optional.of(authenticateUpstream(user, password).identity());
+            }
+            Cache<Evidence, CachedIdentity> cache = identityCache.get();
+            Evidence key = evidence(user, password);
+            CachedIdentity cached = cache.getIfPresent(key);
+            if (cached != null) {
+                if (clock.instant().isBefore(cached.validUntil())) {
+                    return Optional.of(cached.identity());
+                }
+                cache.asMap().remove(key, cached);
+            }
+            return Optional.of(uncheckedCacheGet(cache, key, () -> authenticateUpstream(user, password)).identity());
+        }
+        catch (RuntimeException _) {
+            // Upstream errors can contain credentials or response bodies.
+            throw denied();
+        }
+    }
+
+    private CachedIdentity authenticateUpstream(String user, String password)
+    {
+        try {
+            Instant requestedAt = clock.instant();
             Request.Builder request = preparePost()
                     .setUri(endpoint)
                     .setFollowRedirects(false)
@@ -114,8 +186,12 @@ public class DuckgresServiceCredentialAuthenticator
             }
             CredentialCallbackResponse callback = httpClient.execute(request.build(), new CredentialResponseHandler(authMetadataEnabled));
             CredentialResponse response = callback.credential();
-            if (!user.equals(response.user()) || response.expiresAt() == null || !Instant.parse(response.expiresAt()).isAfter(Instant.now()) ||
-                    !isAuthorizedGroupSet(user, response.groups())) {
+            if (!user.equals(response.user()) || response.expiresAt() == null) {
+                throw denied();
+            }
+            Instant expiresAt = Instant.parse(response.expiresAt());
+            Instant now = clock.instant();
+            if (!expiresAt.isAfter(now) || !isAuthorizedGroupSet(user, response.groups())) {
                 throw denied();
             }
             Principal principal = new BasicPrincipal(user);
@@ -125,14 +201,55 @@ public class DuckgresServiceCredentialAuthenticator
                     principal = AuthenticatedPasswordPrincipal.tenant(user, backend.orElseThrow());
                 }
             }
-            return Optional.of(Identity.forUser(user)
+            Identity identity = Identity.forUser(user)
                     .withPrincipal(principal)
                     .withGroups(ImmutableSet.copyOf(response.groups()))
-                    .build());
+                    .build();
+            Instant ttlDeadline = requestedAt.plusNanos(cacheTtlNanos);
+            Instant validUntil = expiresAt.isBefore(ttlDeadline) ? expiresAt : ttlDeadline;
+            return new CachedIdentity(identity, validUntil);
         }
         catch (IOException | RuntimeException _) {
             // Upstream errors can contain credentials or response bodies.
             throw denied();
+        }
+    }
+
+    @VisibleForTesting
+    int tokenFileReads()
+    {
+        return tokenFileReads.get();
+    }
+
+    @VisibleForTesting
+    Set<Object> cachedEntries()
+    {
+        return identityCache.map(cache -> ImmutableSet.<Object>builder()
+                        .addAll(cache.asMap().keySet())
+                        .addAll(cache.asMap().values())
+                        .build())
+                .orElse(ImmutableSet.of());
+    }
+
+    private Evidence evidence(String user, String password)
+    {
+        return new Evidence(user, evidenceHasher.newHasher()
+                .putInt(user.length())
+                .putUnencodedChars(user)
+                .putInt(password.length())
+                .putUnencodedChars(password)
+                .hash());
+    }
+
+    private static HashFunction createEvidenceHasher()
+    {
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        try {
+            return hmacSha256(key);
+        }
+        finally {
+            Arrays.fill(key, (byte) 0);
         }
     }
 
@@ -206,14 +323,51 @@ public class DuckgresServiceCredentialAuthenticator
     private String readToken()
             throws IOException
     {
-        try (InputStream input = Files.newInputStream(tokenFile)) {
-            byte[] bytes = input.readNBytes(MAX_TOKEN_BYTES + 1);
-            String token = new String(bytes, UTF_8).lines().filter(line -> !line.isBlank()).findFirst().orElse("").strip();
-            if (bytes.length > MAX_TOKEN_BYTES || token.isEmpty() || token.chars().anyMatch(character -> character <= 32 || character >= 127)) {
-                throw denied();
-            }
-            return token;
+        BasicFileAttributes attributes = validTokenAttributes();
+        long size = attributes.size();
+        FileTime lastModifiedTime = attributes.lastModifiedTime();
+        CachedToken cached = cachedToken;
+        if (cached != null && cached.size() == size && cached.lastModifiedTime().equals(lastModifiedTime)) {
+            return cached.token();
         }
+        synchronized (tokenLock) {
+            attributes = validTokenAttributes();
+            size = attributes.size();
+            lastModifiedTime = attributes.lastModifiedTime();
+            cached = cachedToken;
+            if (cached != null && cached.size() == size && cached.lastModifiedTime().equals(lastModifiedTime)) {
+                return cached.token();
+            }
+            tokenFileReads.incrementAndGet();
+            try (InputStream input = Files.newInputStream(tokenFile)) {
+                byte[] bytes = input.readNBytes(MAX_TOKEN_BYTES + 1);
+                String token = new String(bytes, UTF_8).lines().filter(line -> !line.isBlank()).findFirst().orElse("").strip();
+                if (bytes.length > MAX_TOKEN_BYTES || token.isEmpty() || token.chars().anyMatch(character -> character <= 32 || character >= 127)) {
+                    cachedToken = null;
+                    throw denied();
+                }
+                cachedToken = new CachedToken(lastModifiedTime, size, token);
+                return token;
+            }
+        }
+    }
+
+    private BasicFileAttributes validTokenAttributes()
+            throws IOException
+    {
+        BasicFileAttributes attributes;
+        try {
+            attributes = Files.readAttributes(tokenFile, BasicFileAttributes.class);
+        }
+        catch (IOException e) {
+            cachedToken = null;
+            throw e;
+        }
+        if (!attributes.isRegularFile() || !Files.isReadable(tokenFile) || attributes.size() > MAX_TOKEN_BYTES) {
+            cachedToken = null;
+            throw denied();
+        }
+        return attributes;
     }
 
     private static AccessDeniedException denied()
@@ -353,6 +507,33 @@ public class DuckgresServiceCredentialAuthenticator
         public String toString()
         {
             return "CredentialRequest{redacted}";
+        }
+    }
+
+    private record Evidence(String user, HashCode identifier)
+    {
+        @Override
+        public String toString()
+        {
+            return "Evidence{redacted}";
+        }
+    }
+
+    private record CachedIdentity(Identity identity, Instant validUntil)
+    {
+        @Override
+        public String toString()
+        {
+            return "CachedIdentity{redacted}";
+        }
+    }
+
+    private record CachedToken(FileTime lastModifiedTime, long size, String token)
+    {
+        @Override
+        public String toString()
+        {
+            return "CachedToken{redacted}";
         }
     }
 

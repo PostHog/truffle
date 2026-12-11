@@ -40,11 +40,14 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 import static com.fasterxml.jackson.core.JsonFactory.Feature.CANONICALIZE_FIELD_NAMES;
@@ -94,6 +97,9 @@ public final class TrinoCallerTokenClient
     // Present only with a soft failure hold period. A key holds no password, see evidence().
     private final Optional<Cache<Evidence, Boolean>> softFailures;
     private final HashFunction evidenceHasher;
+    private final Object cellTokenLock = new Object();
+    private volatile CachedCellToken cachedCellToken;
+    private final AtomicInteger cellTokenReads = new AtomicInteger();
 
     @Inject
     public TrinoCallerTokenClient(@ForTrinoCallerTokens HttpClient httpClient, TrinoCallerTokenConfig config)
@@ -239,6 +245,12 @@ public final class TrinoCallerTokenClient
                 .orElse(ImmutableSet.of());
     }
 
+    @VisibleForTesting
+    int cellTokenReads()
+    {
+        return cellTokenReads.get();
+    }
+
     private Evidence evidence(String login, String password)
     {
         // Preserve exact UTF-16 code units, including unpaired surrogates.
@@ -306,20 +318,59 @@ public final class TrinoCallerTokenClient
     private String readCellToken()
             throws IOException
     {
+        BasicFileAttributes attributes = validCellTokenAttributes();
+        long size = attributes.size();
+        FileTime lastModifiedTime = attributes.lastModifiedTime();
+        CachedCellToken cached = cachedCellToken;
+        if (cached != null && cached.size() == size && cached.lastModifiedTime().equals(lastModifiedTime)) {
+            return cached.token();
+        }
+        synchronized (cellTokenLock) {
+            attributes = validCellTokenAttributes();
+            size = attributes.size();
+            lastModifiedTime = attributes.lastModifiedTime();
+            cached = cachedCellToken;
+            if (cached != null && cached.size() == size && cached.lastModifiedTime().equals(lastModifiedTime)) {
+                return cached.token();
+            }
+            cellTokenReads.incrementAndGet();
+            try (var input = Files.newInputStream(cellTokenFile)) {
+                byte[] bytes = input.readNBytes(MAX_CELL_TOKEN_FILE_SIZE + 1);
+                if (bytes.length > MAX_CELL_TOKEN_FILE_SIZE) {
+                    cachedCellToken = null;
+                    throw new AcquisitionException();
+                }
+                String token = new String(bytes, UTF_8).strip();
+                if (!BEARER_CREDENTIAL.matcher(token).matches()) {
+                    cachedCellToken = null;
+                    throw new AcquisitionException();
+                }
+                cachedCellToken = new CachedCellToken(lastModifiedTime, size, token);
+                return token;
+            }
+        }
+    }
+
+    private BasicFileAttributes validCellTokenAttributes()
+            throws IOException
+    {
         if (!Files.isRegularFile(cellTokenFile) || !Files.isReadable(cellTokenFile)) {
+            cachedCellToken = null;
             throw new AcquisitionException();
         }
-        try (var input = Files.newInputStream(cellTokenFile)) {
-            byte[] bytes = input.readNBytes(MAX_CELL_TOKEN_FILE_SIZE + 1);
-            if (bytes.length > MAX_CELL_TOKEN_FILE_SIZE) {
-                throw new AcquisitionException();
-            }
-            String token = new String(bytes, UTF_8).strip();
-            if (!BEARER_CREDENTIAL.matcher(token).matches()) {
-                throw new AcquisitionException();
-            }
-            return token;
+        BasicFileAttributes attributes;
+        try {
+            attributes = Files.readAttributes(cellTokenFile, BasicFileAttributes.class);
         }
+        catch (IOException e) {
+            cachedCellToken = null;
+            throw e;
+        }
+        if (!attributes.isRegularFile() || attributes.size() > MAX_CELL_TOKEN_FILE_SIZE) {
+            cachedCellToken = null;
+            throw new AcquisitionException();
+        }
+        return attributes;
     }
 
     private static String encode(String value)
@@ -447,6 +498,15 @@ public final class TrinoCallerTokenClient
         public String toString()
         {
             return "ReusableToken{redacted}";
+        }
+    }
+
+    private record CachedCellToken(FileTime lastModifiedTime, long size, String token)
+    {
+        @Override
+        public String toString()
+        {
+            return "CachedCellToken{redacted}";
         }
     }
 

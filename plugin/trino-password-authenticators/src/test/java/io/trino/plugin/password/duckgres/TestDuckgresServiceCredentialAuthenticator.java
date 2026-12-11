@@ -20,6 +20,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.airlift.http.client.HttpClientConfig;
 import io.airlift.http.client.jetty.JettyHttpClient;
 import io.airlift.http.client.testing.TestingHttpClient;
+import io.airlift.testing.TestingTicker;
 import io.airlift.units.Duration;
 import io.trino.plugin.password.PasswordAuthenticatorPlugin;
 import io.trino.spi.security.AccessDeniedException;
@@ -33,11 +34,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.lang.reflect.RecordComponent;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -157,7 +163,8 @@ class TestDuckgresServiceCredentialAuthenticator
     @Test
     void testNegotiatesTenantClassificationWithoutChangingGroups()
     {
-        config.setAuthMetadataEnabled(true);
+        config.setAuthMetadataEnabled(true)
+                .setCacheTtl(new Duration(0, MILLISECONDS));
         contentType = AUTH_METADATA_MEDIA_TYPE;
         String credential = response;
         var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient);
@@ -180,7 +187,8 @@ class TestDuckgresServiceCredentialAuthenticator
     @Test
     void testInvalidClassificationPreservesSuccessfulAuthenticationAsUnknown()
     {
-        config.setAuthMetadataEnabled(true);
+        config.setAuthMetadataEnabled(true)
+                .setCacheTtl(new Duration(0, MILLISECONDS));
         contentType = AUTH_METADATA_MEDIA_TYPE;
         String credential = response;
         var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient);
@@ -208,7 +216,8 @@ class TestDuckgresServiceCredentialAuthenticator
     @Test
     void testClassificationRequiresNegotiatedContentType()
     {
-        config.setAuthMetadataEnabled(true);
+        config.setAuthMetadataEnabled(true)
+                .setCacheTtl(new Duration(0, MILLISECONDS));
         response = withMetadata(response, "\"backend\":\"ducklake\"");
         var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient);
         for (String type : List.of("", "application/json", "text/plain", AUTH_METADATA_MEDIA_TYPE + ".invalid")) {
@@ -239,7 +248,8 @@ class TestDuckgresServiceCredentialAuthenticator
     void testNegotiatedAuthenticationDoesNotCacheClassificationOrRevocation()
             throws IOException
     {
-        config.setAuthMetadataEnabled(true);
+        config.setAuthMetadataEnabled(true)
+                .setCacheTtl(new Duration(0, MILLISECONDS));
         contentType = AUTH_METADATA_MEDIA_TYPE;
         String credential = response;
         var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient);
@@ -374,6 +384,7 @@ class TestDuckgresServiceCredentialAuthenticator
     void testAuthenticatesIdentityAndGroupsAndReloadsToken()
             throws IOException
     {
+        config.setCacheTtl(new Duration(0, MILLISECONDS));
         var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient);
         var identity = authenticator.createAuthenticatedIdentity(USER, SECRET).orElseThrow();
         assertThat(identity.getUser()).isEqualTo(USER);
@@ -402,6 +413,7 @@ class TestDuckgresServiceCredentialAuthenticator
     @Test
     void testDoesNotCacheRevocation()
     {
+        config.setCacheTtl(new Duration(0, MILLISECONDS));
         var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient);
         authenticator.createAuthenticatedIdentity(USER, SECRET);
         status = 401;
@@ -504,6 +516,172 @@ class TestDuckgresServiceCredentialAuthenticator
                 "duckgres-service-credential.allow-insecure-http", "true"));
         assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET).orElseThrow().getGroups())
                 .containsExactlyInAnyOrder("org_example_team", "tier_scale");
+    }
+
+    @Test
+    void testCachesVerifiedIdentityAcrossPolls()
+            throws Exception
+    {
+        MutableClock clock = new MutableClock(Instant.parse("2026-06-01T00:00:00Z"));
+        TestingTicker ticker = new TestingTicker();
+        response = response(USER, clock.instant().plusSeconds(900).toString(), List.of("org_example_team", "tier_scale"));
+        var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient, clock, ticker);
+
+        var first = authenticator.createAuthenticatedIdentity(USER, SECRET).orElseThrow();
+        var second = authenticator.createAuthenticatedIdentity(USER, SECRET).orElseThrow();
+        assertThat(second).isEqualTo(first);
+        assertThat(requests.get()).isEqualTo(1);
+
+        // No plaintext password or raw hash stays in heap
+        assertThat(authenticator.cachedEntries()).hasSize(2);
+        for (Object entry : authenticator.cachedEntries()) {
+            assertThat(entry.toString()).doesNotContain(SECRET);
+            for (RecordComponent component : entry.getClass().getRecordComponents()) {
+                component.getAccessor().setAccessible(true);
+                assertThat(String.valueOf(component.getAccessor().invoke(entry))).doesNotContain(SECRET);
+            }
+        }
+
+        // Just before 30s TTL: still served from cache
+        clock.advanceMillis(29_999);
+        ticker.increment(29_999, MILLISECONDS);
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).contains(first);
+        assertThat(requests.get()).isEqualTo(1);
+
+        // At 30s TTL: expired entry is evicted/removed and upstream is consulted again
+        clock.advanceMillis(1);
+        ticker.increment(1, MILLISECONDS);
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).contains(first);
+        assertThat(requests.get()).isEqualTo(2);
+    }
+
+    @Test
+    void testCacheValidityBoundedByExpiresAt()
+    {
+        MutableClock clock = new MutableClock(Instant.parse("2026-06-01T00:00:00Z"));
+        TestingTicker ticker = new TestingTicker();
+        response = response(USER, clock.instant().plusSeconds(5).toString(), List.of("org_example_team", "tier_scale"));
+        var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient, clock, ticker);
+
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).isPresent();
+        assertThat(requests.get()).isEqualTo(1);
+
+        clock.advanceSeconds(4);
+        ticker.increment(4, SECONDS);
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).isPresent();
+        assertThat(requests.get()).isEqualTo(1);
+
+        // Upstream expiresAt (5s) is shorter than default cache-ttl (30s)
+        clock.advanceSeconds(1);
+        ticker.increment(1, SECONDS);
+        status = 401;
+        assertDenied(authenticator);
+        assertThat(requests.get()).isEqualTo(2);
+
+        // Failed authentication is never cached
+        status = 200;
+        response = response(USER, clock.instant().plusSeconds(60).toString(), List.of("org_example_team", "tier_scale"));
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).isPresent();
+        assertThat(requests.get()).isEqualTo(3);
+    }
+
+    @Test
+    void testWrongPasswordForCachedUserRejectedImmediately()
+    {
+        MutableClock clock = new MutableClock(Instant.parse("2026-06-01T00:00:00Z"));
+        TestingTicker ticker = new TestingTicker();
+        response = response(USER, clock.instant().plusSeconds(900).toString(), List.of("org_example_team", "tier_scale"));
+        var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient, clock, ticker);
+
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).isPresent();
+        assertThat(requests.get()).isEqualTo(1);
+
+        status = 401;
+        assertThatThrownBy(() -> authenticator.createAuthenticatedIdentity(USER, SECRET + "-wrong"))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThat(requests.get()).isEqualTo(2);
+
+        // Cached valid credential still succeeds without hitting upstream
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).isPresent();
+        assertThat(requests.get()).isEqualTo(2);
+    }
+
+    @Test
+    void testCacheTtlZeroDisablesCaching()
+    {
+        MutableClock clock = new MutableClock(Instant.parse("2026-06-01T00:00:00Z"));
+        TestingTicker ticker = new TestingTicker();
+        config.setCacheTtl(new Duration(0, MILLISECONDS));
+        response = response(USER, clock.instant().plusSeconds(900).toString(), List.of("org_example_team", "tier_scale"));
+        var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient, clock, ticker);
+
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).isPresent();
+        assertThat(authenticator.createAuthenticatedIdentity(USER, SECRET)).isPresent();
+        assertThat(requests.get()).isEqualTo(2);
+        assertThat(authenticator.cachedEntries()).isEmpty();
+    }
+
+    @Test
+    void testTokenFileStatCacheAndRotationDetection()
+            throws IOException
+    {
+        config.setCacheTtl(new Duration(0, MILLISECONDS));
+        response = "{\"cell_id\":\"registered:cell-a\"}";
+        var authenticator = new DuckgresServiceCredentialAuthenticator(config, httpClient);
+
+        authenticator.loadedRevision();
+        authenticator.loadedRevision();
+        assertThat(authenticator.tokenFileReads()).isEqualTo(1);
+        assertThat(authorization.get()).isEqualTo("Bearer synthetic-current-token");
+
+        // Rotate token (with explicit mtime bump to avoid coarse-timestamp flakiness)
+        Files.writeString(tokenFile, "synthetic-rotated-token\n");
+        Files.setLastModifiedTime(tokenFile, FileTime.from(Files.getLastModifiedTime(tokenFile).toInstant().plusSeconds(2)));
+        acceptedToken = "synthetic-rotated-token";
+        authenticator.loadedRevision();
+        authenticator.loadedRevision();
+        assertThat(authenticator.tokenFileReads()).isEqualTo(2);
+        assertThat(authorization.get()).isEqualTo("Bearer synthetic-rotated-token");
+        assertThat(requests.get()).isEqualTo(4);
+    }
+
+    private static final class MutableClock
+            extends Clock
+    {
+        private Instant current;
+
+        private MutableClock(Instant initial)
+        {
+            this.current = initial;
+        }
+
+        @Override
+        public ZoneOffset getZone()
+        {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone)
+        {
+            return this;
+        }
+
+        @Override
+        public Instant instant()
+        {
+            return current;
+        }
+
+        void advanceSeconds(long seconds)
+        {
+            current = current.plusSeconds(seconds);
+        }
+
+        void advanceMillis(long millis)
+        {
+            current = current.plusMillis(millis);
+        }
     }
 
     private static String response(String user, String expiresAt, List<String> groups)

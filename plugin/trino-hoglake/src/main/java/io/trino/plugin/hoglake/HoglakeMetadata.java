@@ -114,6 +114,8 @@ public class HoglakeMetadata
     private final Map<String, Optional<HoglakeDtos.Namespace>> namespaces = new ConcurrentHashMap<>();
     // Each remote table's own snapshot, taken from its first read in this transaction
     private final Map<SchemaTableName, Long> remotePins = new ConcurrentHashMap<>();
+    // Memoized table definitions per (schema, table, snapshot) so getTableMetadata reuses getTableHandle's fetch
+    private final Map<TableDefinitionKey, HoglakeDtos.Table> tableDefinitions = new ConcurrentHashMap<>();
     private volatile Optional<String> creationOperation = Optional.empty();
     // The user and principal this transaction belongs to, set by its first query
     private final AtomicReference<String> owner = new AtomicReference<>();
@@ -329,6 +331,7 @@ public class HoglakeMetadata
         }
         checkSchemaEvolutionSupport();
         client.createNamespace(schemaName);
+        namespaces.remove(schemaName);
     }
 
     @Override
@@ -348,6 +351,8 @@ public class HoglakeMetadata
             throw new TrinoException(HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE, "Hoglake namespace identity is missing");
         }
         client.dropNamespace(schemaName, namespace.namespaceId(), operationMetadata(session, "DROP SCHEMA"));
+        namespaces.remove(schemaName);
+        tableDefinitions.keySet().removeIf(key -> key.schemaName().equals(schemaName));
     }
 
     @Override
@@ -443,6 +448,7 @@ public class HoglakeMetadata
     {
         checkSchemaEvolutionSupport();
         client.alterColumns(handle.schemaName(), handle.tableName(), handle.tableUuid(), handle.snapshotId(), operation);
+        invalidateTableDefinitions(handle.schemaName(), handle.tableName());
     }
 
     private void checkSchemaEvolutionSupport()
@@ -481,6 +487,9 @@ public class HoglakeMetadata
             throw new TrinoException(HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE, "Hoglake table '%s' is remote in a schema that is not".formatted(tableName));
         }
         plannedTargets.putIfAbsent(tableName, new HoglakeDtos.ReplacementTarget(plannedTable.map(HoglakeDtos.Table::tableUuid).orElse(null), snapshot));
+        plannedTable.ifPresent(table -> tableDefinitions.putIfAbsent(
+                new TableDefinitionKey(tableName.getSchemaName(), tableName.getTableName(), snapshot),
+                table));
         return plannedTable
                 .map(table -> new HoglakeTableHandle(
                         tableName.getSchemaName(),
@@ -529,6 +538,9 @@ public class HoglakeMetadata
         if (readSnapshot != pin) {
             throw new TrinoException(HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE, "Hoglake remote table '%s' was read at snapshot %s, not at its pin %s".formatted(tableName, readSnapshot, pin));
         }
+        tableDefinitions.putIfAbsent(
+                new TableDefinitionKey(tableName.getSchemaName(), tableName.getTableName(), pin),
+                table);
         return new HoglakeTableHandle(
                 tableName.getSchemaName(),
                 tableName.getTableName(),
@@ -544,8 +556,16 @@ public class HoglakeMetadata
     public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table)
     {
         HoglakeTableHandle handle = (HoglakeTableHandle) table;
-        HoglakeDtos.Table definition = client.getTable(handle.schemaName(), handle.tableName(), handle.snapshotId())
-                .orElseThrow(() -> new TableNotFoundException(handle.schemaTableName()));
+        TableDefinitionKey key = new TableDefinitionKey(handle.schemaName(), handle.tableName(), handle.snapshotId());
+        HoglakeDtos.Table definition = tableDefinitions.get(key);
+        if (definition == null) {
+            definition = client.getTable(handle.schemaName(), handle.tableName(), handle.snapshotId())
+                    .orElseThrow(() -> new TableNotFoundException(handle.schemaTableName()));
+            HoglakeDtos.Table previous = tableDefinitions.putIfAbsent(key, definition);
+            if (previous != null) {
+                definition = previous;
+            }
+        }
         return new ConnectorTableMetadata(
                 handle.schemaTableName(),
                 handle.columns().stream().map(HoglakeColumnHandle::columnMetadata).toList(),
@@ -833,6 +853,7 @@ public class HoglakeMetadata
         checkLifecycleSupport();
         HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
         client.dropTable(handle.schemaName(), handle.tableName(), handle.tableUuid(), operationMetadata(session, "DROP TABLE"));
+        invalidateTableDefinitions(handle.schemaName(), handle.tableName());
     }
 
     @Override
@@ -847,6 +868,8 @@ public class HoglakeMetadata
         }
         checkLifecycleSupport();
         client.renameTable(handle.schemaName(), handle.tableName(), newTableName.getTableName(), handle.tableUuid());
+        invalidateTableDefinitions(handle.schemaName(), handle.tableName());
+        invalidateTableDefinitions(newTableName.getSchemaName(), newTableName.getTableName());
     }
 
     @Override
@@ -857,6 +880,7 @@ public class HoglakeMetadata
         checkLifecycleSupport();
         HoglakeTableHandle handle = (HoglakeTableHandle) tableHandle;
         client.truncateTable(handle.schemaName(), handle.tableName(), handle.tableUuid(), operationMetadata(session, "TRUNCATE TABLE"));
+        invalidateTableDefinitions(handle.schemaName(), handle.tableName());
     }
 
     /**
@@ -990,6 +1014,7 @@ public class HoglakeMetadata
         }
         if ("committed".equals(result.state()) && result.snapshotId() != null && result.snapshotId() > 0) {
             creationOperation = Optional.empty();
+            invalidateTableDefinitions(writeHandle.namespace(), writeHandle.table());
             return Optional.empty();
         }
         if ("rejected".equals(result.state()) && "target_exists".equals(result.reason())) {
@@ -1254,6 +1279,13 @@ public class HoglakeMetadata
                 List.of(),
                 HoglakeVariantShredding.declaration(column));
     }
+
+    private void invalidateTableDefinitions(String schemaName, String tableName)
+    {
+        tableDefinitions.keySet().removeIf(key -> key.schemaName().equals(schemaName) && key.tableName().equals(tableName));
+    }
+
+    private record TableDefinitionKey(String schemaName, String tableName, long snapshotId) {}
 
     private static List<ColumnMetadata> columnMetadata(HoglakeDtos.Table table)
     {

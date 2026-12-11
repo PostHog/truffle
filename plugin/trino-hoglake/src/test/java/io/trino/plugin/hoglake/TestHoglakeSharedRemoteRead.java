@@ -349,6 +349,35 @@ final class TestHoglakeSharedRemoteRead
     }
 
     @Test
+    void testSharedReadPathSharesRejectedScanIncludeAcrossTransactions()
+            throws Exception
+    {
+        try (Fixture fixture = new Fixture(directory);
+                StandaloneQueryRunner runner = fixture.queryRunner(true)) {
+            fixture.rejectSplitOffsets = true;
+            Session session = querySession(fixture.profileToken());
+
+            assertThat(runner.execute(session, "SELECT * FROM hoglake.team_7.events").getRowCount()).isZero();
+            List<String> firstQueryScans = fixture.requests.stream()
+                    .filter(request -> request.path().endsWith("/scan"))
+                    .map(Request::target)
+                    .toList();
+            assertThat(firstQueryScans).containsExactly(
+                    CATALOG_PATH + "/namespaces/team_7/tables/events/scan?snapshot=9001&include=split_offsets",
+                    CATALOG_PATH + "/namespaces/team_7/tables/events/scan?snapshot=9001");
+
+            fixture.requests.clear();
+            assertThat(runner.execute(session, "SELECT * FROM hoglake.team_7.events").getRowCount()).isZero();
+            List<String> secondQueryScans = fixture.requests.stream()
+                    .filter(request -> request.path().endsWith("/scan"))
+                    .map(Request::target)
+                    .toList();
+            assertThat(secondQueryScans).containsExactly(
+                    CATALOG_PATH + "/namespaces/team_7/tables/events/scan?snapshot=9001");
+        }
+    }
+
+    @Test
     void testEverythingButARemoteTeamReadIsRefused()
             throws Exception
     {
@@ -877,6 +906,7 @@ final class TestHoglakeSharedRemoteRead
         // A server that wrongly lists a team schema no caller here holds, in lowercase
         // and in uppercase, and a schema whose name is not lowercase
         private volatile boolean listsUnheldTeam;
+        private volatile boolean rejectSplitOffsets;
 
         public Fixture(Path directory)
                 throws IOException
@@ -953,13 +983,18 @@ final class TestHoglakeSharedRemoteRead
                 Request request = new Request(exchange.getRequestMethod(), target, exchange.getRequestHeaders().getFirst("Authorization"), exchange.getRequestHeaders().getFirst(HoglakeClient.REQUEST_ID_HEADER));
                 requests.add(request);
                 String body = respond(request);
+                int status = 200;
+                if (rejectSplitOffsets && request.path().endsWith("/scan") && request.target().contains("include=split_offsets")) {
+                    status = 422;
+                    body = "{\"error\":\"validation\",\"detail\":\"include: unknown value(s) 'split_offsets'; supported: \"}";
+                }
                 if (body == null) {
                     exchange.sendResponseHeaders(404, -1);
                     return;
                 }
                 byte[] bytes = body.getBytes(UTF_8);
                 exchange.getResponseHeaders().set("Content-Type", "application/json");
-                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.sendResponseHeaders(status, bytes.length);
                 exchange.getResponseBody().write(bytes);
             }
             catch (IOException _) {

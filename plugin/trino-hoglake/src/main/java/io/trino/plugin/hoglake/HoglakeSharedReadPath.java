@@ -13,7 +13,9 @@
  */
 package io.trino.plugin.hoglake;
 
+import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableMap;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.plugin.hoglake.HoglakeSharedSessionContext.StorageSession;
@@ -35,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_ACCESS_KEY_PROPERTY;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_SECRET_KEY_PROPERTY;
 import static io.trino.filesystem.s3.S3FileSystemConstants.EXTRA_CREDENTIALS_SESSION_TOKEN_PROPERTY;
@@ -63,6 +66,9 @@ final class HoglakeSharedReadPath
     private final TrinoFileSystemFactory sessionFileSystems;
     private final ConnectorPageSourceProvider pageSources;
     private final Map<ConnectorTransactionHandle, Reader> readers = new ConcurrentHashMap<>();
+    private final Cache<String, HoglakeClient.ScanIncludeCapabilities> scanIncludeCapabilities = EvictableCacheBuilder.newBuilder()
+            .maximumSize(4096)
+            .build();
 
     HoglakeSharedReadPath(HoglakeSharedConfig config, HoglakeSharedSessionVerifier verifier, TrinoFileSystemFactory fileSystemFactory)
     {
@@ -155,6 +161,10 @@ final class HoglakeSharedReadPath
     private Reader newReader(HoglakeSharedSessionContext context)
     {
         String catalogPath = basePath + "/v1/catalogs/" + context.catalog();
+        HoglakeClient.ScanIncludeCapabilities capabilities = uncheckedCacheGet(
+                scanIncludeCapabilities,
+                context.catalog(),
+                () -> new HoglakeClient.ScanIncludeCapabilities(context.catalog()));
         HoglakeClient client = new HoglakeClient(
                 baseUri,
                 context.catalog(),
@@ -170,7 +180,8 @@ final class HoglakeSharedReadPath
                     if (!route.matches() || !context.readsTeamSchema(route.group(1))) {
                         throw denied();
                     }
-                });
+                },
+                capabilities);
         return new Reader(context.token(), client, new HoglakeMetadata(client));
     }
 

@@ -27,6 +27,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -38,7 +39,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.GZIPOutputStream;
 
+import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE;
 import static io.trino.plugin.hoglake.rest.HoglakeClient.REJECTED_INCLUDE_RETENTION;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.joining;
@@ -411,6 +415,80 @@ class TestHoglakeClient
         assertThatThrownBy(() -> client.scan("analytics", "nope", 6))
                 .isInstanceOf(TableNotFoundException.class)
                 .hasMessageContaining("analytics.nope");
+    }
+
+    @Test
+    void gzipAndIdentityScanResponsesAreDecoded()
+            throws IOException
+    {
+        String scanBody =
+                """
+                [
+                  {"data_file": {"data_file_id": 41, "path": "s3://lake/events/gz.parquet",
+                    "file_format": "parquet", "record_count": 12, "file_size_bytes": 1024,
+                    "row_id_start": 0, "stats_state": "provided", "begin_snapshot": 3,
+                    "split_offsets": [4, 512]}}
+                ]
+                """;
+        AtomicReference<String> responseEncoding = new AtomicReference<>("gzip");
+        AtomicReference<String> acceptEncoding = new AtomicReference<>();
+        HttpServer gzipServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        gzipServer.createContext("/v1/catalogs/lake/namespaces/analytics/tables/events/scan", exchange -> {
+            acceptEncoding.set(exchange.getRequestHeaders().getFirst("Accept-Encoding"));
+            String query = exchange.getRequestURI().getRawQuery();
+            String encoding = responseEncoding.get();
+            int status = 200;
+            String body = scanBody;
+            if (query != null && query.contains("include=split_offsets") && "gzip-422".equals(encoding)) {
+                status = 422;
+                body = "{\"error\": \"validation\", \"detail\": \"include: unknown value(s) 'split_offsets'; supported: column_stats\"}";
+            }
+            byte[] payload;
+            if ("gzip".equals(encoding) || "gzip-422".equals(encoding)) {
+                ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+                try (GZIPOutputStream gzip = new GZIPOutputStream(compressed)) {
+                    gzip.write(body.getBytes(UTF_8));
+                }
+                payload = compressed.toByteArray();
+                exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+            }
+            else {
+                payload = body.getBytes(UTF_8);
+                if (encoding != null) {
+                    exchange.getResponseHeaders().set("Content-Encoding", encoding);
+                }
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(status, payload.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(payload);
+            }
+        });
+        gzipServer.start();
+        try (HoglakeClient gzipClient = new HoglakeClient("http://127.0.0.1:" + gzipServer.getAddress().getPort(), "lake")) {
+            List<HoglakeDtos.ScanFile> scan = gzipClient.planningScan("analytics", "events", 6, Set.of());
+            assertThat(acceptEncoding.get()).isEqualTo("gzip");
+            assertThat(scan).singleElement().satisfies(file -> {
+                assertThat(file.dataFile().dataFileId()).isEqualTo(41L);
+                assertThat(file.dataFile().splitOffsets()).containsExactly(4L, 512L);
+            });
+
+            responseEncoding.set("identity");
+            assertThat(gzipClient.scan("analytics", "events", 6)).hasSize(1);
+            assertThat(acceptEncoding.get()).isEqualTo("gzip");
+
+            responseEncoding.set("gzip-422");
+            assertThat(gzipClient.planningScan("analytics", "events", 6, Set.of())).hasSize(1);
+
+            responseEncoding.set("br");
+            assertThatThrownBy(() -> gzipClient.scan("analytics", "events", 6))
+                    .isInstanceOfSatisfying(TrinoException.class, e ->
+                            assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_INVALID_RESPONSE.toErrorCode()))
+                    .hasMessageContaining("Unsupported Content-Encoding");
+        }
+        finally {
+            gzipServer.stop(0);
+        }
     }
 
     /**

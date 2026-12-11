@@ -262,6 +262,48 @@ final class TestHoglakeReadSessionCoordinatorAndWorker
         }
     }
 
+    @Test
+    void testSharedConnectorCachesDedicatedAudienceClassification()
+    {
+        KeyPair key = keyPair();
+        Path jwks = directory.resolve("audience-cache-jwks.json");
+        writeJwks(jwks, key, KID);
+
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA", Instant.now());
+        ConnectorSession dedicatedSession = querySession(alice.mappedUser(), alice.principal(), alice.jwt()).toConnectorSession(CATALOG_HANDLE);
+        ConnectorSession plainSession = querySession(alice.mappedUser(), alice.principal(), null).toConnectorSession(CATALOG_HANDLE);
+
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
+                .put("hoglake.multi-tenant", "true")
+                .put("hoglake.uri", "http://127.0.0.1:9")
+                .put("hoglake.shared.remote-read", "true")
+                .put("hoglake.shared.read-session-local-read", "true")
+                .put("hoglake.shared.read-session-profile", DEFAULT_PROFILE)
+                .put("hoglake.shared.jwks-file", jwks.toString())
+                .put("hoglake.shared.issuer", ISSUER)
+                .put("hoglake.shared.read-session-remote-targets", EVENTS_TARGET + "," + IMPORTS_TARGET)
+                .put("hoglake.shared.backend-bindings", "{\"%s\":\"hoglite\"}".formatted(BACKEND_ID))
+                .put("s3.region", REGION)
+                .buildOrThrow();
+
+        HoglakeSharedConnector connector = (HoglakeSharedConnector) new HoglakeConnectorFactory().create("hoglake", properties, new TestingConnectorContext());
+        try {
+            assertThat(connector.dedicatedAudienceCacheSize()).isZero();
+            var transaction = connector.beginTransaction(READ_COMMITTED, true, true);
+            connector.getMetadata(dedicatedSession, transaction);
+            connector.getMetadata(dedicatedSession, transaction);
+            assertThat(connector.dedicatedAudienceCacheSize()).isEqualTo(1);
+
+            // Missing JWT does not populate the audience cache
+            assertThatThrownBy(() -> connector.getMetadata(plainSession, transaction))
+                    .isInstanceOf(TrinoException.class);
+            assertThat(connector.dedicatedAudienceCacheSize()).isEqualTo(1);
+        }
+        finally {
+            connector.shutdown();
+        }
+    }
+
     private static void assertCallerIsolated(
             HoglakeReadSessionVerifier coordinatorVerifier,
             HoglakeReadSessionVerifier workerVerifier,
@@ -341,7 +383,23 @@ final class TestHoglakeReadSessionCoordinatorAndWorker
             String secretKey,
             String sessionTokenValue)
     {
-        long iat = NOW.getEpochSecond() - 1;
+        return caller(key, catalog, tenant, shard, principal, mappedUser, teamId, accessKey, secretKey, sessionTokenValue, NOW);
+    }
+
+    private static CallerFixture caller(
+            KeyPair key,
+            String catalog,
+            String tenant,
+            String shard,
+            String principal,
+            String mappedUser,
+            long teamId,
+            String accessKey,
+            String secretKey,
+            String sessionTokenValue,
+            Instant now)
+    {
+        long iat = now.getEpochSecond() - 1;
         Map<String, Object> claims = new LinkedHashMap<>();
         claims.put("iss", ISSUER);
         claims.put("aud", List.of("trino-session", "hoglake-session", "hoglite-session"));

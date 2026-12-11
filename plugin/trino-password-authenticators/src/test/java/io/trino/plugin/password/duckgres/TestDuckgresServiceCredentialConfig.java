@@ -14,6 +14,7 @@
 package io.trino.plugin.password.duckgres;
 
 import com.google.common.collect.ImmutableMap;
+import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -25,6 +26,7 @@ import java.nio.file.Path;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 class TestDuckgresServiceCredentialConfig
 {
@@ -38,7 +40,9 @@ class TestDuckgresServiceCredentialConfig
                 .setEndpoint(null)
                 .setTokenFile(null)
                 .setAllowInsecureHttp(false)
-                .setAuthMetadataEnabled(false));
+                .setAuthMetadataEnabled(false)
+                .setCacheTtl(new Duration(30, SECONDS))
+                .setCacheMaxSize(4096));
     }
 
     @Test
@@ -46,15 +50,20 @@ class TestDuckgresServiceCredentialConfig
             throws IOException
     {
         Path tokenFile = Files.createFile(temporaryDirectory.resolve("token"));
-        assertFullMapping(ImmutableMap.of(
-                        "duckgres-service-credential.endpoint", "https://auth.example.com/auth/trino/service-credentials",
-                        "duckgres-service-credential.token-file", tokenFile.toString(),
-                        "duckgres-service-credential.allow-insecure-http", "true",
-                        "duckgres.service-credential.auth-metadata-enabled", "true"),
+        assertFullMapping(ImmutableMap.<String, String>builder()
+                        .put("duckgres-service-credential.endpoint", "https://auth.example.com/auth/trino/service-credentials")
+                        .put("duckgres-service-credential.token-file", tokenFile.toString())
+                        .put("duckgres-service-credential.allow-insecure-http", "true")
+                        .put("duckgres.service-credential.auth-metadata-enabled", "true")
+                        .put("duckgres-service-credential.cache-ttl", "15s")
+                        .put("duckgres-service-credential.cache-max-size", "128")
+                        .buildOrThrow(),
                 new DuckgresServiceCredentialConfig()
                         .setEndpoint(URI.create("https://auth.example.com/auth/trino/service-credentials"))
                         .setTokenFile(tokenFile.toFile())
                         .setAllowInsecureHttp(true)
-                        .setAuthMetadataEnabled(true));
+                        .setAuthMetadataEnabled(true)
+                        .setCacheTtl(new Duration(15, SECONDS))
+                        .setCacheMaxSize(128));
     }
 }
