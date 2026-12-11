@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.session.PropertyMetadata;
 
@@ -36,6 +37,7 @@ public class HoglakeSessionProperties
     private static final String VARIANT_PATH_ASSEMBLY_ENABLED = "variant_path_assembly_enabled";
     private static final String VARIANT_LAZY_RESIDUAL_ENABLED = "variant_lazy_residual_enabled";
     private static final String STATISTICS_ENABLED = "statistics_enabled";
+    private static final String AGGREGATION_PUSHDOWN_ENABLED = "aggregation_pushdown_enabled";
 
     private final List<PropertyMetadata<?>> sessionProperties;
 
@@ -63,6 +65,11 @@ public class HoglakeSessionProperties
                         STATISTICS_ENABLED,
                         "Give the cost-based optimizer the row count Hoglake reports for a table at the snapshot a query reads",
                         config.isTableStatisticsEnabled(),
+                        false),
+                booleanProperty(
+                        AGGREGATION_PUSHDOWN_ENABLED,
+                        "Answer unfiltered global COUNT, MIN, and MAX aggregates from catalog metadata when exact statistics are available",
+                        config.isAggregationPushdownEnabled(),
                         false));
     }
 
@@ -89,6 +96,21 @@ public class HoglakeSessionProperties
 
     public static boolean isStatisticsEnabled(ConnectorSession session)
     {
-        return session.getProperty(STATISTICS_ENABLED, Boolean.class);
+        return getBooleanPropertyOrDefault(session, STATISTICS_ENABLED, true);
+    }
+
+    public static boolean isAggregationPushdownEnabled(ConnectorSession session)
+    {
+        return getBooleanPropertyOrDefault(session, AGGREGATION_PUSHDOWN_ENABLED, true);
+    }
+
+    private static boolean getBooleanPropertyOrDefault(ConnectorSession session, String name, boolean defaultValue)
+    {
+        try {
+            return session.getProperty(name, Boolean.class);
+        }
+        catch (TrinoException e) {
+            return defaultValue;
+        }
     }
 }

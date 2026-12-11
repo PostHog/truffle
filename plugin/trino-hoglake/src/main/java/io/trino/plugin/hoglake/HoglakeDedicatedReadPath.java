@@ -41,6 +41,7 @@ import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.BeginTableExecuteResult;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.ColumnPosition;
 import io.trino.spi.connector.ConnectorAccessControl;
 import io.trino.spi.connector.ConnectorAnalyzeMetadata;
 import io.trino.spi.connector.ConnectorInsertTableHandle;
@@ -67,6 +68,7 @@ import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableProperties;
 import io.trino.spi.connector.ConnectorTableVersion;
 import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.ConnectorWritableTableHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
@@ -94,6 +96,7 @@ import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.connector.TableScanRedirectApplicationResult;
 import io.trino.spi.connector.TopNApplicationResult;
+import io.trino.spi.connector.ViewNotFoundException;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
@@ -123,6 +126,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -178,6 +182,11 @@ final class HoglakeDedicatedReadPath
     private static final Pattern TABLE_ROUTE = Pattern.compile("/namespaces/([^/]+)/tables/([^/]+)");
     private static final Pattern SCAN_ROUTE = Pattern.compile("/namespaces/([^/]+)/tables/([^/]+)/scan");
     private static final Pattern COMMIT_ROUTE = Pattern.compile("/namespaces/([^/]+)/tables/([^/]+)/commit");
+    private static final Pattern ALTER_ROUTE = Pattern.compile("/namespaces/([^/]+)/tables/([^/]+)/alter");
+    private static final Pattern TRUNCATE_ROUTE = Pattern.compile("/namespaces/([^/]+)/tables/([^/]+)/truncate");
+    private static final Pattern VIEWS_ROUTE = Pattern.compile("/namespaces/([^/]+)/views");
+    private static final Pattern VIEW_ROUTE = Pattern.compile("/namespaces/([^/]+)/views/([^/]+)");
+    private static final Pattern VIEW_RENAME_ROUTE = Pattern.compile("/namespaces/([^/]+)/views/([^/]+)/rename");
     private static final Pattern NON_NEGATIVE_INTEGER = Pattern.compile("0|[1-9][0-9]*");
     private static final Pattern POSITIVE_INTEGER = Pattern.compile("[1-9][0-9]*");
     private static final int MAX_STATS_FIELDS = HoglakeClient.MAX_PINNED_STATS_FIELDS;
@@ -463,7 +472,7 @@ final class HoglakeDedicatedReadPath
                 return;
             }
             if (tableMatch.matches()) {
-                if (!allowedTeamSchemas.contains(tableMatch.group(1)) || !isValidSegment(tableMatch.group(2)) || rawQuery != null) {
+                if (!allowedTeamSchemas.contains(tableMatch.group(1)) || !isValidSegment(tableMatch.group(2)) || !isValidOptionalTotalsQuery(rawQuery)) {
                     throw requestDenied();
                 }
                 return;
@@ -537,7 +546,7 @@ final class HoglakeDedicatedReadPath
 
                 Matcher tableMatch = TABLE_ROUTE.matcher(suffix);
                 if (tableMatch.matches()) {
-                    if (!isAllowedLocalNamespaceSegment(tableMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(tableMatch.group(2)) || rawQuery != null) {
+                    if (!isAllowedLocalNamespaceSegment(tableMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(tableMatch.group(2)) || !isValidOptionalTotalsQuery(rawQuery)) {
                         throw requestDenied();
                     }
                     return;
@@ -546,6 +555,22 @@ final class HoglakeDedicatedReadPath
                 Matcher scanMatch = SCAN_ROUTE.matcher(suffix);
                 if (scanMatch.matches()) {
                     if (!isAllowedLocalNamespaceSegment(scanMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(scanMatch.group(2)) || !isValidPinnedScanQuery(rawQuery, false)) {
+                        throw requestDenied();
+                    }
+                    return;
+                }
+
+                Matcher viewsMatch = VIEWS_ROUTE.matcher(suffix);
+                if (viewsMatch.matches()) {
+                    if (!isAllowedLocalNamespaceSegment(viewsMatch.group(1), allowedLocalTeamSchema) || !isValidOptionalAfterQuery(rawQuery)) {
+                        throw requestDenied();
+                    }
+                    return;
+                }
+
+                Matcher viewMatch = VIEW_ROUTE.matcher(suffix);
+                if (viewMatch.matches()) {
+                    if (!isAllowedLocalNamespaceSegment(viewMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(viewMatch.group(2)) || rawQuery != null) {
                         throw requestDenied();
                     }
                     return;
@@ -579,6 +604,34 @@ final class HoglakeDedicatedReadPath
                     }
                     return;
                 }
+                Matcher alterMatch = ALTER_ROUTE.matcher(suffix);
+                if (alterMatch.matches()) {
+                    if (!isAllowedLocalNamespaceSegment(alterMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(alterMatch.group(2)) || rawQuery != null) {
+                        throw requestDenied();
+                    }
+                    return;
+                }
+                Matcher truncateMatch = TRUNCATE_ROUTE.matcher(suffix);
+                if (truncateMatch.matches()) {
+                    if (!isAllowedLocalNamespaceSegment(truncateMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(truncateMatch.group(2)) || rawQuery != null) {
+                        throw requestDenied();
+                    }
+                    return;
+                }
+                Matcher viewsMatch = VIEWS_ROUTE.matcher(suffix);
+                if (viewsMatch.matches()) {
+                    if (!isAllowedLocalNamespaceSegment(viewsMatch.group(1), allowedLocalTeamSchema) || rawQuery != null) {
+                        throw requestDenied();
+                    }
+                    return;
+                }
+                Matcher viewRenameMatch = VIEW_RENAME_ROUTE.matcher(suffix);
+                if (viewRenameMatch.matches()) {
+                    if (!isAllowedLocalNamespaceSegment(viewRenameMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(viewRenameMatch.group(2)) || rawQuery != null) {
+                        throw requestDenied();
+                    }
+                    return;
+                }
                 throw requestDenied();
             }
 
@@ -595,6 +648,15 @@ final class HoglakeDedicatedReadPath
                 Matcher tableMatch = TABLE_ROUTE.matcher(suffix);
                 if (tableMatch.matches()) {
                     if (!isAllowedLocalNamespaceSegment(tableMatch.group(1), allowedLocalTeamSchema) || !isValidSegment(tableMatch.group(2)) || !isValidSingleUuidQuery(rawQuery, "table_uuid")) {
+                        throw requestDenied();
+                    }
+                    return;
+                }
+                Matcher viewMatch = VIEW_ROUTE.matcher(suffix);
+                if (viewMatch.matches()) {
+                    if (!isAllowedLocalNamespaceSegment(viewMatch.group(1), allowedLocalTeamSchema)
+                            || !isValidSegment(viewMatch.group(2))
+                            || (rawQuery != null && !isValidSingleUuidQuery(rawQuery, "view_uuid"))) {
                         throw requestDenied();
                     }
                     return;
@@ -658,6 +720,11 @@ final class HoglakeDedicatedReadPath
             return true;
         }
         return rawQuery.startsWith("after=") && rawQuery.length() > "after=".length() && !rawQuery.contains("&");
+    }
+
+    private static boolean isValidOptionalTotalsQuery(String rawQuery)
+    {
+        return rawQuery == null || "totals=true".equals(rawQuery);
     }
 
     private static boolean isValidSinglePositiveIntQuery(String rawQuery, String paramName)
@@ -1249,6 +1316,9 @@ final class HoglakeDedicatedReadPath
         {
             Reader reader = reader(session, transaction);
             HoglakeTableHandle handle = validateLocalTableHandle(table, reader);
+            if (handle.pushedAggregates().isPresent()) {
+                return new FixedSplitSource(ImmutableList.of(HoglakeSplit.pushedAggregationSplit()));
+            }
             if (handle.constraint().isNone() || constraint.getSummary().isNone()) {
                 return new FixedSplitSource(ImmutableList.of());
             }
@@ -1453,10 +1523,16 @@ final class HoglakeDedicatedReadPath
                         || (Scope.isProtectedSchema(requested) && !schemaExists(session, requested))) {
                     return ImmutableList.of();
                 }
-                return discover(() -> reader.clientFor(session, false).listLocalTables(requested)).stream()
+                ImmutableList.Builder<SchemaTableName> localRelations = ImmutableList.builder();
+                discover(() -> reader.clientFor(session, false).listLocalTables(requested)).stream()
                         .filter(table -> table != null && table.name() != null && !table.name().isBlank())
                         .map(table -> new SchemaTableName(requested, table.name()))
-                        .collect(toImmutableList());
+                        .forEach(localRelations::add);
+                discover(() -> reader.clientFor(session, false).listLocalViews(requested)).stream()
+                        .filter(view -> view != null && view.name() != null && !view.name().isBlank() && HoglakeViews.DIALECT.equalsIgnoreCase(view.dialect()))
+                        .map(view -> new SchemaTableName(requested, view.name()))
+                        .forEach(localRelations::add);
+                return localRelations.build();
             }
             ImmutableList.Builder<SchemaTableName> tables = ImmutableList.builder();
             for (String teamSchema : teamSchemas) {
@@ -1478,6 +1554,10 @@ final class HoglakeDedicatedReadPath
                     discover(() -> reader.clientFor(session, false).listLocalTables(localSchema)).stream()
                             .filter(table -> table != null && table.name() != null && !table.name().isBlank())
                             .map(table -> new SchemaTableName(localSchema, table.name()))
+                            .forEach(tables::add);
+                    discover(() -> reader.clientFor(session, false).listLocalViews(localSchema)).stream()
+                            .filter(view -> view != null && view.name() != null && !view.name().isBlank() && HoglakeViews.DIALECT.equalsIgnoreCase(view.dialect()))
+                            .map(view -> new SchemaTableName(localSchema, view.name()))
                             .forEach(tables::add);
                 }
             }
@@ -1512,8 +1592,10 @@ final class HoglakeDedicatedReadPath
             if ((isRemote || scope.mode() == Scope.Mode.COMBINED) && !schemaExists(session, tableName.getSchemaName())) {
                 return null;
             }
-            Optional<HoglakeDtos.Table> found = discover(() -> reader.clientFor(session, isRemote)
-                    .getTable(tableName.getSchemaName(), tableName.getTableName()));
+            boolean requestTotals = HoglakeSessionProperties.isStatisticsEnabled(session);
+            Optional<HoglakeDtos.Table> found = discover(() -> requestTotals
+                    ? reader.clientFor(session, isRemote).getTableWithTotals(tableName.getSchemaName(), tableName.getTableName())
+                    : reader.clientFor(session, isRemote).getTable(tableName.getSchemaName(), tableName.getTableName()));
             if (found.isEmpty()) {
                 return null;
             }
@@ -1548,10 +1630,11 @@ final class HoglakeDedicatedReadPath
                     || columns.stream().map(HoglakeColumnHandle::name).distinct().count() != columns.size()) {
                 throw scope.tableDenied(isRemote);
             }
+            long readSnapshotId = table.readSnapshotId();
             HoglakeTableHandle handle = new HoglakeTableHandle(
                     tableName.getSchemaName(),
                     tableName.getTableName(),
-                    table.readSnapshotId(),
+                    readSnapshotId,
                     table.tableUuid(),
                     columns,
                     TupleDomain.all(),
@@ -1561,7 +1644,11 @@ final class HoglakeDedicatedReadPath
                     OptionalLong.empty(),
                     isRemote,
                     table.namespace(),
-                    table.name());
+                    table.name())
+                    .withTotals(
+                            table.exactRecordCount(readSnapshotId),
+                            table.exactFileSizeBytes(readSnapshotId),
+                            table.exactDeleteCount(readSnapshotId));
             HoglakeTableHandle existing = reader.pinnedTables().putIfAbsent(tableName, handle);
             return existing != null ? existing : handle;
         }
@@ -1602,8 +1689,8 @@ final class HoglakeDedicatedReadPath
         public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
         {
             Reader reader = reader(session, transaction);
-            validateLocalTableHandle(tableHandle, reader);
-            return TableStatistics.empty();
+            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
+            return HoglakeStatistics.build(session, handle);
         }
 
         @Override
@@ -1666,14 +1753,59 @@ final class HoglakeDedicatedReadPath
         @Override
         public Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
                 ConnectorSession session,
-                ConnectorTableHandle handle,
+                ConnectorTableHandle tableHandle,
                 List<AggregateFunction> aggregates,
                 Map<String, ColumnHandle> assignments,
                 List<List<ColumnHandle>> groupingSets)
         {
             Reader reader = reader(session, transaction);
-            validateLocalTableHandle(handle, reader);
-            return Optional.empty();
+            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
+            return HoglakeAggregationPushdown.applyAggregation(
+                    session,
+                    handle,
+                    aggregates,
+                    assignments,
+                    groupingSets,
+                    statsFields -> {
+                        if (!statsFields.isEmpty() && !handle.remote()) {
+                            return null;
+                        }
+                        List<HoglakeDtos.ScanFile> scanFiles = discover(() -> {
+                            HoglakeClient client = reader.clientFor(session, handle.remote());
+                            if (handle.remote() && !statsFields.isEmpty()) {
+                                return client.planningScanPinned(
+                                        handle.schemaName(),
+                                        handle.tableName(),
+                                        handle.snapshotId(),
+                                        handle.tableUuid(),
+                                        statsFields);
+                            }
+                            return client.scanPinned(
+                                    handle.schemaName(),
+                                    handle.tableName(),
+                                    handle.snapshotId(),
+                                    handle.tableUuid());
+                        });
+                        HoglakeReadSessionContext context = reader.context();
+                        for (HoglakeDtos.ScanFile file : scanFiles) {
+                            if (file == null || file.dataFile() == null) {
+                                throw scope.tableDenied(handle.remote());
+                            }
+                            HoglakeDtos.DataFile dataFile = file.dataFile();
+                            scope.requireLocation(context, dataFile.path(), handle.remote());
+                            if (dataFile.fileSizeBytes() < 0) {
+                                throw scope.tableDenied(handle.remote());
+                            }
+                            HoglakeDtos.DeleteFile deleteFile = file.deleteFile();
+                            if (deleteFile != null) {
+                                scope.requireLocation(context, deleteFile.path(), handle.remote());
+                                if (deleteFile.dataFileId() != dataFile.dataFileId() || deleteFile.fileSizeBytes() < 0) {
+                                    throw scope.tableDenied(handle.remote());
+                                }
+                            }
+                        }
+                        return scanFiles;
+                    });
         }
 
         @Override
@@ -1936,9 +2068,6 @@ final class HoglakeDedicatedReadPath
             SchemaTableName tableName = tableMetadata.getTable();
             scope.requireLocalWrite(reader.context(), tableName.getSchemaName(), false);
             requireAutocommit();
-            if (saveMode == SaveMode.REPLACE) {
-                throw new TrinoException(NOT_SUPPORTED, "CREATE OR REPLACE TABLE is not supported by Hoglake local writes");
-            }
             if (!tableMetadata.getProperties().isEmpty()) {
                 throw new TrinoException(NOT_SUPPORTED, "Hoglake local table properties are not supported");
             }
@@ -1950,8 +2079,20 @@ final class HoglakeDedicatedReadPath
                 // The server would create the table in a local team namespace spelled otherwise
                 throw new SchemaNotFoundException(tableName.getSchemaName());
             }
+            boolean replace = saveMode == SaveMode.REPLACE;
+            String expectedTableUuid = replace
+                    ? discover(() -> reader.clientFor(session, false).getTable(tableName.getSchemaName(), tableName.getTableName()))
+                      .map(HoglakeDtos.Table::tableUuid)
+                      .orElse(null)
+                    : null;
             try {
-                discover(() -> reader.clientFor(session, false).createLocalTable(tableName.getSchemaName(), tableName.getTableName(), columns));
+                discover(() -> reader.clientFor(session, false).createLocalTable(
+                        tableName.getSchemaName(),
+                        tableName.getTableName(),
+                        columns,
+                        replace,
+                        expectedTableUuid,
+                        List.of()));
             }
             catch (TrinoException e) {
                 if (ALREADY_EXISTS.toErrorCode().equals(e.getErrorCode()) || TABLE_ALREADY_EXISTS.toErrorCode().equals(e.getErrorCode())) {
@@ -1962,6 +2103,7 @@ final class HoglakeDedicatedReadPath
                 }
                 throw e;
             }
+            reader.pinnedTables().remove(tableName);
         }
 
         @Override
@@ -1979,6 +2121,338 @@ final class HoglakeDedicatedReadPath
                 return null;
             });
             reader.pinnedTables().remove(handle.schemaTableName());
+        }
+
+        @Override
+        public void renameTable(ConnectorSession session, ConnectorTableHandle tableHandle, SchemaTableName newTableName)
+        {
+            Reader reader = reader(session, transaction);
+            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
+            if (handle.remote()) {
+                throw new TrinoException(PERMISSION_DENIED, "Hoglake remote table is read-only");
+            }
+            scope.requireLocalWrite(reader.context(), handle.schemaName(), false);
+            scope.requireLocalWrite(reader.context(), newTableName.getSchemaName(), false);
+            requireAutocommit();
+            if (!handle.schemaName().equals(newTableName.getSchemaName())) {
+                throw new TrinoException(NOT_SUPPORTED, "Moving Hoglake tables between schemas is not supported");
+            }
+            discover(() -> reader.clientFor(session, false).alterLocalTable(
+                    handle.storedNamespace(),
+                    handle.storedTableName(),
+                    Map.of(
+                            "table_uuid", handle.tableUuid(),
+                            "base_snapshot_id", handle.snapshotId(),
+                            "op", "rename_table",
+                            "new_name", newTableName.getTableName())));
+            reader.pinnedTables().remove(handle.schemaTableName());
+            reader.pinnedTables().remove(newTableName);
+        }
+
+        @Override
+        public void truncateTable(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            Reader reader = reader(session, transaction);
+            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
+            if (handle.remote()) {
+                throw new TrinoException(PERMISSION_DENIED, "Hoglake remote table is read-only");
+            }
+            scope.requireLocalWrite(reader.context(), handle.schemaName(), false);
+            requireAutocommit();
+            discover(() -> reader.clientFor(session, false).truncateLocalTable(
+                    handle.storedNamespace(),
+                    handle.storedTableName(),
+                    handle.tableUuid()));
+            reader.pinnedTables().remove(handle.schemaTableName());
+        }
+
+        @Override
+        public void addColumn(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnMetadata column, ColumnPosition position)
+        {
+            Reader reader = reader(session, transaction);
+            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
+            if (handle.remote()) {
+                throw new TrinoException(PERMISSION_DENIED, "Hoglake remote table is read-only");
+            }
+            scope.requireLocalWrite(reader.context(), handle.schemaName(), false);
+            requireAutocommit();
+            if (!(position instanceof ColumnPosition.Last) || !column.isNullable()) {
+                throw new TrinoException(NOT_SUPPORTED, "Hoglake ADD COLUMN supports nullable columns at the end");
+            }
+            HoglakeDtos.ColumnDefinition definition = toLocalColumnDefinitions(List.of(column)).getFirst();
+            discover(() -> reader.clientFor(session, false).alterLocalTable(
+                    handle.storedNamespace(),
+                    handle.storedTableName(),
+                    Map.of(
+                            "table_uuid", handle.tableUuid(),
+                            "base_snapshot_id", handle.snapshotId(),
+                            "op", "add_column",
+                            "column", definition)));
+            reader.pinnedTables().remove(handle.schemaTableName());
+        }
+
+        @Override
+        public void renameColumn(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle source, String target)
+        {
+            Reader reader = reader(session, transaction);
+            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
+            if (handle.remote()) {
+                throw new TrinoException(PERMISSION_DENIED, "Hoglake remote table is read-only");
+            }
+            scope.requireLocalWrite(reader.context(), handle.schemaName(), false);
+            requireAutocommit();
+            if (target == null || target.isBlank() || target.toLowerCase(ENGLISH).startsWith("_hog")) {
+                throw new TrinoException(INVALID_COLUMN_REFERENCE, "Invalid column name: " + target);
+            }
+            discover(() -> reader.clientFor(session, false).alterLocalTable(
+                    handle.storedNamespace(),
+                    handle.storedTableName(),
+                    Map.of(
+                            "table_uuid", handle.tableUuid(),
+                            "base_snapshot_id", handle.snapshotId(),
+                            "op", "rename_column",
+                            "from", ((HoglakeColumnHandle) source).name(),
+                            "to", target)));
+            reader.pinnedTables().remove(handle.schemaTableName());
+        }
+
+        @Override
+        public void dropColumn(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle column)
+        {
+            Reader reader = reader(session, transaction);
+            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
+            if (handle.remote()) {
+                throw new TrinoException(PERMISSION_DENIED, "Hoglake remote table is read-only");
+            }
+            scope.requireLocalWrite(reader.context(), handle.schemaName(), false);
+            requireAutocommit();
+            discover(() -> reader.clientFor(session, false).alterLocalTable(
+                    handle.storedNamespace(),
+                    handle.storedTableName(),
+                    Map.of(
+                            "table_uuid", handle.tableUuid(),
+                            "base_snapshot_id", handle.snapshotId(),
+                            "op", "drop_column",
+                            "name", ((HoglakeColumnHandle) column).name())));
+            reader.pinnedTables().remove(handle.schemaTableName());
+        }
+
+        @Override
+        public void setColumnType(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle column, Type type)
+        {
+            Reader reader = reader(session, transaction);
+            HoglakeTableHandle handle = validateLocalTableHandle(tableHandle, reader);
+            if (handle.remote()) {
+                throw new TrinoException(PERMISSION_DENIED, "Hoglake remote table is read-only");
+            }
+            scope.requireLocalWrite(reader.context(), handle.schemaName(), false);
+            requireAutocommit();
+            HoglakeColumnHandle source = (HoglakeColumnHandle) column;
+            if (!source.hoglakeType().equals(HoglakeTypes.toHoglakeType(source.type())) || !HoglakeTypes.canPromote(source.type(), type)) {
+                throw new TrinoException(NOT_SUPPORTED, "Unsupported Hoglake column type change: %s to %s".formatted(source.type(), type));
+            }
+            discover(() -> reader.clientFor(session, false).alterLocalTable(
+                    handle.storedNamespace(),
+                    handle.storedTableName(),
+                    Map.of(
+                            "table_uuid", handle.tableUuid(),
+                            "base_snapshot_id", handle.snapshotId(),
+                            "op", "set_column_type",
+                            "name", source.name(),
+                            "type", HoglakeTypes.toHoglakeType(type))));
+            reader.pinnedTables().remove(handle.schemaTableName());
+        }
+
+        @Override
+        public void createView(
+                ConnectorSession session,
+                SchemaTableName viewName,
+                ConnectorViewDefinition definition,
+                Map<String, Object> viewProperties,
+                SaveMode saveMode)
+        {
+            Reader reader = reader(session, transaction);
+            scope.requireLocalWrite(reader.context(), viewName.getSchemaName(), false);
+            requireAutocommit();
+            HoglakeViews.validateCreate(definition, viewProperties);
+            if (Scope.isProtectedSchema(viewName.getSchemaName()) && !schemaExists(session, viewName.getSchemaName())) {
+                throw new SchemaNotFoundException(viewName.getSchemaName());
+            }
+            String encoded = HoglakeViews.encode(definition);
+            try {
+                discover(() -> reader.clientFor(session, false).createLocalView(
+                        viewName.getSchemaName(),
+                        viewName.getTableName(),
+                        HoglakeViews.DIALECT,
+                        encoded,
+                        saveMode == SaveMode.REPLACE));
+            }
+            catch (TrinoException e) {
+                if (saveMode == SaveMode.IGNORE
+                        && (ALREADY_EXISTS.toErrorCode().equals(e.getErrorCode())
+                        || TABLE_ALREADY_EXISTS.toErrorCode().equals(e.getErrorCode()))) {
+                    return;
+                }
+                throw e;
+            }
+        }
+
+        @Override
+        public void dropView(ConnectorSession session, SchemaTableName viewName)
+        {
+            Reader reader = reader(session, transaction);
+            scope.requireLocalWrite(reader.context(), viewName.getSchemaName(), false);
+            requireAutocommit();
+            try {
+                discover(() -> {
+                    reader.clientFor(session, false).dropLocalView(viewName.getSchemaName(), viewName.getTableName(), null);
+                    return null;
+                });
+            }
+            catch (TableNotFoundException e) {
+                throw new ViewNotFoundException(viewName, e);
+            }
+        }
+
+        @Override
+        public void renameView(ConnectorSession session, SchemaTableName source, SchemaTableName target)
+        {
+            Reader reader = reader(session, transaction);
+            scope.requireLocalWrite(reader.context(), source.getSchemaName(), false);
+            scope.requireLocalWrite(reader.context(), target.getSchemaName(), false);
+            requireAutocommit();
+            if (!source.getSchemaName().equals(target.getSchemaName())) {
+                throw new TrinoException(NOT_SUPPORTED, "Moving Hoglake views between schemas is not supported");
+            }
+            try {
+                discover(() -> reader.clientFor(session, false).renameLocalView(
+                        source.getSchemaName(),
+                        source.getTableName(),
+                        target.getTableName()));
+            }
+            catch (TableNotFoundException e) {
+                throw new ViewNotFoundException(source, e);
+            }
+        }
+
+        @Override
+        public void setViewComment(ConnectorSession session, SchemaTableName viewName, Optional<String> comment)
+        {
+            Reader reader = reader(session, transaction);
+            scope.requireLocalWrite(reader.context(), viewName.getSchemaName(), false);
+            requireAutocommit();
+            ConnectorViewDefinition existing = getView(session, viewName)
+                    .orElseThrow(() -> new ViewNotFoundException(viewName));
+            String encoded = HoglakeViews.encode(HoglakeViews.withComment(existing, comment));
+            discover(() -> reader.clientFor(session, false).createLocalView(
+                    viewName.getSchemaName(),
+                    viewName.getTableName(),
+                    HoglakeViews.DIALECT,
+                    encoded,
+                    true));
+        }
+
+        @Override
+        public List<SchemaTableName> listViews(ConnectorSession session, Optional<String> schemaName)
+        {
+            Reader reader = reader(session, transaction);
+            if (!scope.supportsRemote()) {
+                throw scope.listingDenied();
+            }
+            if (!scope.localWrite() || !scope.supportsLocal()) {
+                return ImmutableList.of();
+            }
+            if (schemaName.isPresent()) {
+                String requested = schemaName.get();
+                if (!scope.isAllowedLocalSchema(requested, reader.context())
+                        || (Scope.isProtectedSchema(requested) && !schemaExists(session, requested))) {
+                    return ImmutableList.of();
+                }
+                return discover(() -> reader.clientFor(session, false).listLocalViews(requested)).stream()
+                        .filter(view -> view != null && view.name() != null && !view.name().isBlank() && HoglakeViews.DIALECT.equalsIgnoreCase(view.dialect()))
+                        .map(view -> new SchemaTableName(requested, view.name()))
+                        .collect(toImmutableList());
+            }
+            ImmutableList.Builder<SchemaTableName> views = ImmutableList.builder();
+            for (HoglakeDtos.Namespace namespace : discover(() -> reader.clientFor(session, false).listLocalNamespaces())) {
+                if (namespace == null
+                        || namespace.isRemote()
+                        || !scope.isAllowedLocalSchema(namespace.name(), reader.context())) {
+                    continue;
+                }
+                String localSchema = namespace.name();
+                discover(() -> reader.clientFor(session, false).listLocalViews(localSchema)).stream()
+                        .filter(view -> view != null && view.name() != null && !view.name().isBlank() && HoglakeViews.DIALECT.equalsIgnoreCase(view.dialect()))
+                        .map(view -> new SchemaTableName(localSchema, view.name()))
+                        .forEach(views::add);
+            }
+            return views.build();
+        }
+
+        @Override
+        public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
+        {
+            Reader reader = reader(session, transaction);
+            if (scope.mode() == Scope.Mode.LOCAL_ONLY) {
+                return Optional.empty();
+            }
+            Optional<Boolean> remote = scope.resolveRemote(viewName.getSchemaName(), reader.context());
+            if (remote.isEmpty() || remote.orElseThrow()) {
+                return Optional.empty();
+            }
+            if (!schemaExists(session, viewName.getSchemaName())) {
+                return Optional.empty();
+            }
+            if (reader.pinnedTables().containsKey(viewName)) {
+                return Optional.empty();
+            }
+            if (getTableHandle(session, viewName, Optional.empty(), Optional.empty()) != null) {
+                return Optional.empty();
+            }
+            return discover(() -> reader.clientFor(session, false).getLocalView(viewName.getSchemaName(), viewName.getTableName()))
+                    .flatMap(HoglakeViews::decode);
+        }
+
+        @Override
+        public Map<SchemaTableName, ConnectorViewDefinition> getViews(ConnectorSession session, Optional<String> schemaName)
+        {
+            Reader reader = reader(session, transaction);
+            if (!scope.supportsRemote()) {
+                throw scope.listingDenied();
+            }
+            if (!scope.localWrite() || !scope.supportsLocal()) {
+                return ImmutableMap.of();
+            }
+            Map<SchemaTableName, ConnectorViewDefinition> result = new LinkedHashMap<>();
+            if (schemaName.isPresent()) {
+                String requested = schemaName.get();
+                if (!scope.isAllowedLocalSchema(requested, reader.context())
+                        || (Scope.isProtectedSchema(requested) && !schemaExists(session, requested))) {
+                    return ImmutableMap.of();
+                }
+                for (HoglakeDtos.View view : discover(() -> reader.clientFor(session, false).listLocalViews(requested))) {
+                    if (view != null && view.name() != null && !view.name().isBlank()) {
+                        HoglakeViews.decode(view).ifPresent(definition ->
+                                result.put(new SchemaTableName(requested, view.name()), definition));
+                    }
+                }
+                return result;
+            }
+            for (HoglakeDtos.Namespace namespace : discover(() -> reader.clientFor(session, false).listLocalNamespaces())) {
+                if (namespace == null
+                        || namespace.isRemote()
+                        || !scope.isAllowedLocalSchema(namespace.name(), reader.context())) {
+                    continue;
+                }
+                String localSchema = namespace.name();
+                for (HoglakeDtos.View view : discover(() -> reader.clientFor(session, false).listLocalViews(localSchema))) {
+                    if (view != null && view.name() != null && !view.name().isBlank()) {
+                        HoglakeViews.decode(view).ifPresent(definition ->
+                                result.put(new SchemaTableName(localSchema, view.name()), definition));
+                    }
+                }
+            }
+            return result;
         }
 
         @Override
@@ -2014,8 +2488,51 @@ final class HoglakeDedicatedReadPath
         public ConnectorOutputTableHandle beginCreateTable(ConnectorSession session, ConnectorTableMetadata tableMetadata, Optional<ConnectorTableLayout> layout, RetryMode retryMode, boolean replace)
         {
             Reader reader = reader(session, transaction);
-            scope.requireLocalWrite(reader.context(), tableMetadata.getTable().getSchemaName(), false);
-            throw new TrinoException(NOT_SUPPORTED, "CREATE TABLE AS SELECT is not supported by Hoglake local writes");
+            SchemaTableName tableName = tableMetadata.getTable();
+            StorageGrant grant = scope.requireLocalWrite(reader.context(), tableName.getSchemaName(), false);
+            requireAutocommit();
+            if (layout.isPresent()) {
+                throw new TrinoException(NOT_SUPPORTED, "Custom layouts are not supported by Hoglake local writes");
+            }
+            if (retryMode != RetryMode.NO_RETRIES) {
+                throw new TrinoException(NOT_SUPPORTED, "Task retries are not supported by Hoglake local writes");
+            }
+            if (!tableMetadata.getProperties().isEmpty()) {
+                throw new TrinoException(NOT_SUPPORTED, "Hoglake local table properties are not supported");
+            }
+            if (tableMetadata.getComment().isPresent()) {
+                throw new TrinoException(NOT_SUPPORTED, "Hoglake local table comments are not supported");
+            }
+            if (Scope.isProtectedSchema(tableName.getSchemaName()) && !schemaExists(session, tableName.getSchemaName())) {
+                throw new SchemaNotFoundException(tableName.getSchemaName());
+            }
+            List<HoglakeDtos.ColumnDefinition> definitions = toLocalColumnDefinitions(tableMetadata.getColumns());
+            List<HoglakeColumnHandle> writeColumns = HoglakePartitioning.initialColumns(definitions);
+            HoglakeVariantShredding.checkWritable(writeColumns);
+            Optional<HoglakeDtos.Table> existing = discover(() -> reader.clientFor(session, false)
+                    .getTable(tableName.getSchemaName(), tableName.getTableName()));
+            if (!replace && existing.isPresent()) {
+                throw new TrinoException(TABLE_ALREADY_EXISTS, "Table already exists: " + tableName);
+            }
+            String dataPath = tableWritePath(grant, tableName.getSchemaName(), tableName.getTableName());
+            reader.context().requirePrimaryWriteLocation(dataPath + "/probe.parquet", reader.context().storage().region());
+            return new HoglakeWriteHandle(
+                    tableName.getSchemaName(),
+                    tableName.getTableName(),
+                    UUID.randomUUID().toString(),
+                    0L,
+                    dataPath,
+                    writeColumns,
+                    writeColumns,
+                    Optional.empty(),
+                    Optional.empty(),
+                    List.of(),
+                    List.of(),
+                    false,
+                    tableName.getSchemaName(),
+                    tableName.getTableName(),
+                    replace,
+                    replace ? existing.map(HoglakeDtos.Table::tableUuid) : Optional.empty());
         }
 
         @Override
@@ -2025,8 +2542,36 @@ final class HoglakeDedicatedReadPath
                 Collection<Slice> fragments,
                 Collection<ComputedStatistics> computedStatistics)
         {
-            reader(session, transaction);
-            throw new TrinoException(NOT_SUPPORTED, "CREATE TABLE AS SELECT is not supported by Hoglake local writes");
+            Reader reader = reader(session, transaction);
+            HoglakeWriteHandle handle = (HoglakeWriteHandle) tableHandle;
+            scope.requireLocalWrite(reader.context(), handle.namespace(), false);
+            List<HoglakeDtos.LocalAddFile> addFiles = decodeFragments(fragments).stream()
+                    .sorted(comparing(HoglakeDtos.FileRegistration::path)
+                            .thenComparingLong(HoglakeDtos.FileRegistration::recordCount)
+                            .thenComparingLong(HoglakeDtos.FileRegistration::fileSizeBytes)
+                            .thenComparingLong(HoglakeDtos.FileRegistration::footerSize))
+                    .map(file -> toLocalAddFile(reader.context(), file))
+                    .toList();
+            List<HoglakeDtos.ColumnDefinition> columns = handle.columns().stream()
+                    .map(column -> HoglakeTypes.columnDefinition(column.name(), column.type(), column.nullable()))
+                    .toList();
+            try {
+                discover(() -> reader.clientFor(session, false).createLocalTable(
+                        handle.storedNamespace(),
+                        handle.storedTableName(),
+                        columns,
+                        handle.replace(),
+                        handle.expectedTableUuid().orElse(null),
+                        addFiles));
+            }
+            catch (TrinoException e) {
+                if (ALREADY_EXISTS.toErrorCode().equals(e.getErrorCode())) {
+                    throw new TrinoException(TABLE_ALREADY_EXISTS, "Table already exists: " + handle.namespace() + "." + handle.table());
+                }
+                throw e;
+            }
+            reader.pinnedTables().remove(new SchemaTableName(handle.namespace(), handle.table()));
+            return Optional.empty();
         }
 
         @Override
@@ -2358,6 +2903,12 @@ final class HoglakeDedicatedReadPath
             HoglakeTableHandle handle = scope.validate(table, context);
             if (!(split instanceof HoglakeSplit hoglakeSplit)) {
                 throw scope.tableDenied(handle.remote());
+            }
+            if (handle.pushedAggregates().isPresent()) {
+                if (!hoglakeSplit.isPushedAggregation()) {
+                    throw scope.tableDenied(handle.remote());
+                }
+                return new HoglakeConstantPageSource(handle.pushedAggregates().orElseThrow(), columns);
             }
 
             scope.requireLocation(context, hoglakeSplit.path(), handle.remote());

@@ -237,8 +237,12 @@ public class HoglakePageSourceProvider
     {
         requireNonNull(footerCacheScope, "footerCacheScope is null");
         HoglakeSplit hoglakeSplit = (HoglakeSplit) split;
+        HoglakeTableHandle hoglakeTable = (HoglakeTableHandle) table;
+        if (hoglakeTable.pushedAggregates().isPresent()) {
+            return new HoglakeConstantPageSource(hoglakeTable.pushedAggregates().orElseThrow(), columns);
+        }
 
-        TupleDomain<HoglakeColumnHandle> predicate = ((HoglakeTableHandle) table).constraint();
+        TupleDomain<HoglakeColumnHandle> predicate = hoglakeTable.constraint();
         if (predicate.isNone()) {
             return new EmptyPageSource();
         }

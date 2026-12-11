@@ -21,6 +21,7 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -38,27 +39,6 @@ import static java.util.Objects.requireNonNullElse;
  * DROP + CREATE, which changes {@code tableUuid}) cannot rebind the
  * query to a different table state between analysis and execution. One
  * query, one consistent snapshot.
- *
- * <p>The constraint is used only for scan pruning; the engine retains residual filters.
- *
- * <p>{@code countOnly} marks a scan that projects no column at all, such as
- * {@code SELECT count(*) FROM t}: its rows are counted from the catalog and
- * no file is read, so planning needs one split per file rather than byte
- * ranges.
- *
- * <p>{@code storedNamespace} and {@code storedTableName} spell the table as Hoglake stores
- * it, from the table response. Trino lowercases {@code schemaName} and {@code tableName},
- * while Hoglake keeps the case a name was created with, so write paths and commits use the
- * stored spelling and access checks keep Trino's names.
- *
- * <p>{@code recordCount} is the table's row count exactly at {@code snapshotId}, as
- * the catalog reported it when the handle was resolved, for the optimizer's
- * statistics. It is empty when the catalog reported none for that snapshot.
- *
- * <p>{@code remote} marks a table of a remote schema, which another Hoglake serves
- * through this catalog's server. Its {@code snapshotId} is a snapshot of the
- * catalog that holds the table, never of this catalog. Such a table is read-only:
- * it has no staged changes.
  */
 public record HoglakeTableHandle(
         @JsonProperty("schemaName") String schemaName,
@@ -73,7 +53,10 @@ public record HoglakeTableHandle(
         @JsonProperty("recordCount") OptionalLong recordCount,
         @JsonProperty("remote") boolean remote,
         @JsonProperty("storedNamespace") String storedNamespace,
-        @JsonProperty("storedTableName") String storedTableName)
+        @JsonProperty("storedTableName") String storedTableName,
+        @JsonProperty("fileSizeBytes") OptionalLong fileSizeBytes,
+        @JsonProperty("deleteCount") OptionalLong deleteCount,
+        @JsonProperty("pushedAggregates") Optional<HoglakePushedAggregates> pushedAggregates)
         implements ConnectorTableHandle
 {
     @JsonCreator
@@ -92,9 +75,30 @@ public record HoglakeTableHandle(
         stagedFiles = stagedFiles == null ? List.of() : List.copyOf(stagedFiles);
         stagedDeletes = stagedDeletes == null ? List.of() : List.copyOf(stagedDeletes);
         recordCount = requireNonNullElse(recordCount, OptionalLong.empty());
+        fileSizeBytes = requireNonNullElse(fileSizeBytes, OptionalLong.empty());
+        deleteCount = requireNonNullElse(deleteCount, OptionalLong.empty());
+        pushedAggregates = requireNonNullElse(pushedAggregates, Optional.empty());
         if (remote && (!stagedFiles.isEmpty() || !stagedDeletes.isEmpty())) {
             throw new IllegalArgumentException("A remote table cannot have staged changes");
         }
+    }
+
+    public HoglakeTableHandle(
+            String schemaName,
+            String tableName,
+            long snapshotId,
+            String tableUuid,
+            List<HoglakeColumnHandle> columns,
+            TupleDomain<HoglakeColumnHandle> constraint,
+            List<HoglakeDtos.ScanFile> stagedFiles,
+            List<HoglakeDtos.DeleteFile> stagedDeletes,
+            boolean countOnly,
+            OptionalLong recordCount,
+            boolean remote,
+            String storedNamespace,
+            String storedTableName)
+    {
+        this(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName, OptionalLong.empty(), OptionalLong.empty(), Optional.empty());
     }
 
     public HoglakeTableHandle(
@@ -152,32 +156,54 @@ public record HoglakeTableHandle(
 
     public HoglakeTableHandle withConstraint(TupleDomain<HoglakeColumnHandle> constraint)
     {
-        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName);
+        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName, fileSizeBytes, deleteCount, pushedAggregates);
     }
 
     public HoglakeTableHandle withCountOnly()
     {
-        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, true, recordCount, remote, storedNamespace, storedTableName);
+        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, true, recordCount, remote, storedNamespace, storedTableName, fileSizeBytes, deleteCount, pushedAggregates);
     }
 
     public HoglakeTableHandle withStaged(List<HoglakeDtos.ScanFile> stagedFiles, List<HoglakeDtos.DeleteFile> stagedDeletes)
     {
-        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName);
+        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName, fileSizeBytes, deleteCount, pushedAggregates);
     }
 
     public HoglakeTableHandle withRecordCount(OptionalLong recordCount)
     {
-        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName);
+        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName, fileSizeBytes, deleteCount, pushedAggregates);
+    }
+
+    public HoglakeTableHandle withTotals(OptionalLong recordCount, OptionalLong fileSizeBytes, OptionalLong deleteCount)
+    {
+        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName, fileSizeBytes, deleteCount, pushedAggregates);
     }
 
     public HoglakeTableHandle withRemote()
     {
-        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, true, storedNamespace, storedTableName);
+        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, true, storedNamespace, storedTableName, fileSizeBytes, deleteCount, pushedAggregates);
     }
 
     public HoglakeTableHandle withStoredNames(String storedNamespace, String storedTableName)
     {
-        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName);
+        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName, fileSizeBytes, deleteCount, pushedAggregates);
+    }
+
+    public HoglakeTableHandle withPushedAggregates(HoglakePushedAggregates pushedAggregates)
+    {
+        return new HoglakeTableHandle(schemaName, tableName, snapshotId, tableUuid, columns, constraint, stagedFiles, stagedDeletes, countOnly, recordCount, remote, storedNamespace, storedTableName, fileSizeBytes, deleteCount, Optional.of(pushedAggregates));
+    }
+
+    /**
+     * Exact live row count when both gross record count and deletion count are
+     * reported at the pinned snapshot.
+     */
+    public OptionalLong exactLiveRecordCount()
+    {
+        if (recordCount.isPresent() && deleteCount.isPresent()) {
+            return OptionalLong.of(Math.max(0L, recordCount.orElseThrow() - deleteCount.orElseThrow()));
+        }
+        return OptionalLong.empty();
     }
 
     public SchemaTableName schemaTableName()
@@ -191,6 +217,9 @@ public record HoglakeTableHandle(
         String table = schemaName + "." + tableName + "@" + snapshotId;
         if (remote) {
             table += " remote";
+        }
+        if (pushedAggregates.isPresent()) {
+            return table + " pushedAggregates";
         }
         if (countOnly) {
             return table + " countOnly";

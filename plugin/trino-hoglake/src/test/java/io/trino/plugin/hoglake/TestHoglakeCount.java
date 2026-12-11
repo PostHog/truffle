@@ -341,8 +341,10 @@ final class TestHoglakeCount
         finally {
             storageAllowed.set(false);
         }
-        // A read with no prunable predicate requests no statistics, only row-group offsets.
-        assertThatThrownBy(() -> queryRunner.execute("SELECT count(value) FROM bounded"))
+        // COUNT(col) is answered from per-file column_stats without touching object storage.
+        assertThat(queryRunner.execute("SELECT count(value) FROM bounded").getOnlyValue()).isEqualTo(7L);
+        // A non-pushed read with no prunable predicate requests no statistics, only row-group offsets.
+        assertThatThrownBy(() -> queryRunner.execute("SELECT sum(value) FROM bounded"))
                 .hasStackTraceContaining("Object storage must not be accessed for catalog counts");
         assertThat(scanQueries.get("/v1/catalogs/lake/namespaces/test/tables/bounded/scan")).isEqualTo("snapshot=7&include=split_offsets");
     }
@@ -396,10 +398,15 @@ final class TestHoglakeCount
     void testUnfilteredCountPlansOneWholeFileSplitPerFile()
             throws Exception
     {
-        assertThat(explain("SELECT count(*) FROM hoglake_ranges.test.counts")).contains("counts@7 countOnly");
+        assertThat(explain("SELECT count(*) FROM hoglake_ranges.test.counts")).contains("counts@7 pushedAggregates");
+        Session noAggPushdown = Session.builder(queryRunner.getDefaultSession())
+                .setCatalogSessionProperty("hoglake_ranges", "aggregation_pushdown_enabled", "false")
+                .build();
+        assertThat((String) queryRunner.execute(noAggPushdown, "EXPLAIN SELECT count(*) FROM hoglake_ranges.test.counts").getOnlyValue()).contains("counts@7 countOnly");
         assertThat(explain("SELECT count(value) FROM hoglake_ranges.test.counts")).doesNotContain("countOnly");
         assertThat(explain("SELECT count(*) FROM hoglake_ranges.test.counts WHERE value = 1")).doesNotContain("countOnly");
         assertThat(queryRunner.execute("SELECT count(*) FROM hoglake_ranges.test.counts").getOnlyValue()).isEqualTo(8L);
+        assertThat(queryRunner.execute(noAggPushdown, "SELECT count(*) FROM hoglake_ranges.test.counts").getOnlyValue()).isEqualTo(8L);
 
         HoglakeColumnHandle value = new HoglakeColumnHandle("value", 1, BIGINT, true);
         HoglakeTableHandle table = new HoglakeTableHandle("test", "counts", 7, "synthetic-table", List.of(value));

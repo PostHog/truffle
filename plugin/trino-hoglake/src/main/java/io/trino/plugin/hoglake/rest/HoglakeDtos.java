@@ -332,6 +332,7 @@ public final class HoglakeDtos
             @JsonProperty("record_count") Long recordCount,
             @JsonProperty("file_count") Long fileCount,
             @JsonProperty("file_size_bytes") Long fileSizeBytes,
+            @JsonProperty("delete_count") Long deleteCount,
             @JsonProperty("partition_spec") Map<String, Object> partitionSpec,
             @JsonProperty("sort_spec") Map<String, Object> sortSpec,
             @JsonProperty("comment") String comment,
@@ -345,24 +346,29 @@ public final class HoglakeDtos
             properties = properties == null ? Map.of() : Map.copyOf(properties);
         }
 
+        public Table(String name, String namespace, String tableUuid, List<Column> columns, Long recordCount, Long fileCount, Long fileSizeBytes, Map<String, Object> partitionSpec, Map<String, Object> sortSpec, String comment, Map<String, String> properties, Long totalsSnapshotId, Long readSnapshotId, Boolean remote)
+        {
+            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, null, partitionSpec, sortSpec, comment, properties, totalsSnapshotId, readSnapshotId, remote);
+        }
+
         public Table(String name, String namespace, String tableUuid, List<Column> columns, Long recordCount, Long fileCount, Long fileSizeBytes, Map<String, Object> partitionSpec, Map<String, Object> sortSpec, String comment, Map<String, String> properties)
         {
-            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, partitionSpec, sortSpec, comment, properties, null, null, null);
+            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, null, partitionSpec, sortSpec, comment, properties, null, null, null);
         }
 
         public Table(String name, String namespace, String tableUuid, List<Column> columns, long recordCount, long fileCount, long fileSizeBytes, Map<String, Object> partitionSpec, Map<String, Object> sortSpec)
         {
-            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, partitionSpec, sortSpec, null, Map.of());
+            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, null, partitionSpec, sortSpec, null, Map.of(), null, null, null);
         }
 
         public Table(String name, String namespace, String tableUuid, List<Column> columns, long recordCount, long fileCount, long fileSizeBytes, Map<String, Object> partitionSpec)
         {
-            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, partitionSpec, null);
+            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, null, partitionSpec, null, null, Map.of(), null, null, null);
         }
 
         public Table(String name, String namespace, String tableUuid, List<Column> columns, long recordCount, long fileCount, long fileSizeBytes)
         {
-            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, null, null);
+            this(name, namespace, tableUuid, columns, recordCount, fileCount, fileSizeBytes, null, null, null, null, Map.of(), null, null, null);
         }
 
         public boolean isRemote()
@@ -382,6 +388,22 @@ public final class HoglakeDtos
                 return OptionalLong.empty();
             }
             return OptionalLong.of(recordCount);
+        }
+
+        public OptionalLong exactFileSizeBytes(long snapshot)
+        {
+            if (fileSizeBytes == null || fileSizeBytes < 0 || totalsSnapshotId != null || (readSnapshotId != null && readSnapshotId != snapshot)) {
+                return OptionalLong.empty();
+            }
+            return OptionalLong.of(fileSizeBytes);
+        }
+
+        public OptionalLong exactDeleteCount(long snapshot)
+        {
+            if (deleteCount == null || deleteCount < 0 || totalsSnapshotId != null || (readSnapshotId != null && readSnapshotId != snapshot)) {
+                return OptionalLong.empty();
+            }
+            return OptionalLong.of(deleteCount);
         }
     }
 
@@ -541,4 +563,24 @@ public final class HoglakeDtos
     public record LocalCommitResponse(
             @JsonProperty("snapshot_id") Long snapshotId,
             @JsonProperty("table_uuid") String tableUuid) {}
+
+    public record LocalTruncateResponse(
+            @JsonProperty("snapshot_id") Long snapshotId,
+            @JsonProperty("table_uuid") String tableUuid) {}
+
+    public record View(
+            @JsonProperty("view_id") Long viewId,
+            @JsonProperty("view_uuid") String viewUuid,
+            @JsonProperty("namespace") String namespace,
+            @JsonProperty("name") String name,
+            @JsonProperty("dialect") String dialect,
+            @JsonProperty("sql") String sql) {}
+
+    public record LocalViewList(
+            @JsonProperty("views") List<View> views,
+            @JsonProperty("next_after") String nextAfter) {}
+
+    public record LocalViewDrop(
+            @JsonProperty("view_uuid") String viewUuid,
+            @JsonProperty("dropped_snapshot") Long droppedSnapshot) {}
 }

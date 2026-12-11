@@ -185,11 +185,66 @@ final class TestHoglakeLocalWrites
                         .extracting(row -> row.getField(0) + ":" + row.getField(1))
                         .containsExactly("id:bigint", "name:varchar");
 
-                // CTAS is refused until atomic create-and-publish is implemented
-                assertThatThrownBy(() -> runner.execute(writer, "CREATE TABLE hoglake.scratch.ctas_blocked AS SELECT 1 AS id"))
-                        .hasMessageContaining("CREATE TABLE AS SELECT is not supported");
+                // CTAS & CREATE OR REPLACE TABLE AS SELECT
+                runner.execute(writer, "CREATE TABLE hoglake.scratch.ctas_t AS SELECT CAST(1 AS INTEGER) AS id, 'one' AS label UNION ALL SELECT CAST(2 AS INTEGER), 'two'");
+                assertThat(runner.execute(writer, "SELECT id, label FROM hoglake.scratch.ctas_t ORDER BY id").getMaterializedRows())
+                        .extracting(row -> row.getField(0) + ":" + row.getField(1))
+                        .containsExactly("1:one", "2:two");
+                assertThat(runner.execute(writer, "SELECT count(*) FROM hoglake.scratch.ctas_t").getOnlyValue()).isEqualTo(2L);
+
+                // SHOW STATS returns live row count from ?totals=true
+                assertThat(runner.execute(writer, "SHOW STATS FOR hoglake.scratch.ctas_t").getMaterializedRows().stream()
+                        .filter(row -> row.getField(0) == null)
+                        .findFirst()
+                        .orElseThrow()
+                        .getField(4)).isEqualTo(2.0);
+
+                // CREATE OR REPLACE TABLE AS SELECT atomically replaces the table
+                runner.execute(writer, "CREATE OR REPLACE TABLE hoglake.scratch.ctas_t AS SELECT CAST(10 AS INTEGER) AS id, 'ten' AS label");
+                assertThat(runner.execute(writer, "SELECT id, label FROM hoglake.scratch.ctas_t").getMaterializedRows())
+                        .extracting(row -> row.getField(0) + ":" + row.getField(1))
+                        .containsExactly("10:ten");
+
+                // Schema evolution: ADD COLUMN, RENAME COLUMN, SET DATA TYPE (INTEGER -> BIGINT), DROP COLUMN, RENAME TABLE, TRUNCATE TABLE
+                runner.execute(writer, "ALTER TABLE hoglake.scratch.ctas_t ADD COLUMN extra VARCHAR");
+                runner.execute(writer, "ALTER TABLE hoglake.scratch.ctas_t RENAME COLUMN label TO title");
+                runner.execute(writer, "ALTER TABLE hoglake.scratch.ctas_t ALTER COLUMN id SET DATA TYPE BIGINT");
+                runner.execute(writer, "ALTER TABLE hoglake.scratch.ctas_t DROP COLUMN extra");
+                assertThat(runner.execute(writer, "DESCRIBE hoglake.scratch.ctas_t").getMaterializedRows())
+                        .extracting(row -> row.getField(0) + ":" + row.getField(1))
+                        .containsExactly("id:bigint", "title:varchar");
+                assertThat(runner.execute(writer, "SELECT id, title FROM hoglake.scratch.ctas_t").getMaterializedRows())
+                        .extracting(row -> row.getField(0) + ":" + row.getField(1))
+                        .containsExactly("10:ten");
+
+                runner.execute(writer, "ALTER TABLE hoglake.scratch.ctas_t RENAME TO hoglake.scratch.ctas_renamed");
+                assertThat(runner.execute(writer, "SELECT count(*) FROM hoglake.scratch.ctas_renamed").getOnlyValue()).isEqualTo(1L);
+                runner.execute(writer, "TRUNCATE TABLE hoglake.scratch.ctas_renamed");
+                assertThat(runner.execute(writer, "SELECT count(*) FROM hoglake.scratch.ctas_renamed").getOnlyValue()).isEqualTo(0L);
+
+                // Views (SECURITY INVOKER only): CREATE, SELECT (writable & read-only), REPLACE, COMMENT, RENAME, DROP
+                assertThatThrownBy(() -> runner.execute(writer, "CREATE VIEW hoglake.scratch.v_definer SECURITY DEFINER AS SELECT 1 AS x"))
+                        .hasMessageContaining("SECURITY INVOKER");
+                runner.execute(writer, "CREATE VIEW hoglake.scratch.v_items SECURITY INVOKER AS SELECT id, name FROM hoglake.scratch.items");
+                assertThat(runner.execute(writer, "SHOW TABLES FROM hoglake.scratch").getOnlyColumnAsSet())
+                        .contains("items", "ctas_renamed", "v_items");
+                runner.execute(writer, "CREATE OR REPLACE VIEW hoglake.scratch.v_items SECURITY INVOKER AS SELECT id * 10 AS scaled_id, name FROM hoglake.scratch.items");
+                runner.execute(writer, "COMMENT ON VIEW hoglake.scratch.v_items IS 'scaled items'");
+                runner.execute(writer, "ALTER VIEW hoglake.scratch.v_items RENAME TO hoglake.scratch.v_scaled");
+                assertThat(runner.execute(writer, "SHOW TABLES FROM hoglake.scratch").getOnlyColumnAsSet())
+                        .contains("v_scaled")
+                        .doesNotContain("v_items");
 
                 runner.execute(writer, "INSERT INTO hoglake.scratch.items VALUES (1, 'alpha'), (2, 'beta')");
+                // Query the view from both writable and read-only sessions
+                assertThat(runner.execute(writer, "SELECT scaled_id, name FROM hoglake.scratch.v_scaled ORDER BY scaled_id").getMaterializedRows())
+                        .extracting(row -> row.getField(0) + ":" + row.getField(1))
+                        .containsExactly("10:alpha", "20:beta");
+                assertThat(runner.execute(reader, "SELECT scaled_id, name FROM hoglake.scratch.v_scaled ORDER BY scaled_id").getMaterializedRows())
+                        .extracting(row -> row.getField(0) + ":" + row.getField(1))
+                        .containsExactly("10:alpha", "20:beta");
+                runner.execute(writer, "DROP VIEW hoglake.scratch.v_scaled");
+                runner.execute(writer, "DROP TABLE hoglake.scratch.ctas_renamed");
                 MaterializedResult inserted = runner.execute(writer, "SELECT id, name FROM hoglake.scratch.items ORDER BY id");
                 assertThat(inserted.getMaterializedRows())
                         .extracting(row -> row.getField(0) + ":" + row.getField(1))
@@ -819,12 +874,14 @@ final class TestHoglakeLocalWrites
         private final AtomicLong snapshot = new AtomicLong(1);
         private final Map<String, Long> namespaces = new ConcurrentHashMap<>();
         private final Map<String, Map<String, TableState>> tables = new ConcurrentHashMap<>();
+        private final Map<String, Map<String, ViewState>> views = new ConcurrentHashMap<>();
         private HttpServer httpServer;
 
         private FakeLocalOnlyServer()
         {
             namespaces.put("local_team_4", 1L);
             tables.put("local_team_4", new ConcurrentHashMap<>());
+            views.put("local_team_4", new ConcurrentHashMap<>());
         }
 
         private void seedLocalTable(String namespace, String tableName, String tableUuid)
@@ -905,6 +962,7 @@ final class TestHoglakeLocalWrites
                 long id = nextId.incrementAndGet();
                 namespaces.put(name, id);
                 tables.put(name, new ConcurrentHashMap<>());
+                views.put(name, new ConcurrentHashMap<>());
                 reply(exchange, 201, true, Map.of("namespace_id", id, "name", name, "snapshot_id", snapshot.incrementAndGet()));
                 return;
             }
@@ -927,12 +985,13 @@ final class TestHoglakeLocalWrites
                         reply(exchange, 400, true, Map.of("error", "bad_request"));
                         return;
                     }
-                    if (!tables.get(ns).isEmpty()) {
+                    if (!tables.get(ns).isEmpty() || !views.getOrDefault(ns, Map.of()).isEmpty()) {
                         reply(exchange, 409, true, Map.of("error", "conflict"));
                         return;
                     }
                     namespaces.remove(ns);
                     tables.remove(ns);
+                    views.remove(ns);
                     reply(exchange, 200, true, Map.of("dropped_snapshot", snapshot.incrementAndGet()));
                     return;
                 }
@@ -956,25 +1015,126 @@ final class TestHoglakeLocalWrites
                 if ("POST".equals(method)) {
                     JsonNode req = MAPPER.readTree(body);
                     String name = req.get("name").asText();
-                    if (nsTables.containsKey(name)) {
+                    boolean replace = req.path("replace").asBoolean(false);
+                    String expectedUuid = req.path("expected_table_uuid").asText("");
+                    if (views.getOrDefault(ns, Map.of()).containsKey(name)) {
                         reply(exchange, 409, true, Map.of("error", "already_exists"));
+                        return;
+                    }
+                    TableState existing = nsTables.get(name);
+                    if (!replace && existing != null) {
+                        reply(exchange, 409, true, Map.of("error", "already_exists"));
+                        return;
+                    }
+                    if (replace && !expectedUuid.isEmpty() && (existing == null || !expectedUuid.equals(existing.uuid))) {
+                        reply(exchange, 409, true, Map.of("error", "conflict"));
                         return;
                     }
                     List<Map<String, Object>> cols = new ArrayList<>();
                     int colId = 1;
                     for (JsonNode c : req.get("columns")) {
-                        cols.add(Map.of(
-                                "field_id", colId++,
-                                "name", c.get("name").asText(),
-                                "type", c.get("type").asText(),
-                                "nullable", c.path("nullable").asBoolean(true)));
+                        Map<String, Object> col = new LinkedHashMap<>();
+                        col.put("field_id", colId++);
+                        col.put("name", c.get("name").asText());
+                        col.put("type", c.get("type").asText());
+                        col.put("nullable", c.path("nullable").asBoolean(true));
+                        cols.add(col);
                     }
                     long snap = snapshot.incrementAndGet();
                     TableState state = new TableState(ns, name, UUID.randomUUID().toString(), snap, cols);
+                    for (JsonNode add : req.path("add_files")) {
+                        state.files.add(new FileState(
+                                nextId.incrementAndGet(),
+                                add.get("path").asText(),
+                                add.get("record_count").asLong(),
+                                add.get("file_size_bytes").asLong(),
+                                snap));
+                    }
                     nsTables.put(name, state);
-                    reply(exchange, 201, true, state.toDto());
+                    reply(exchange, 201, true, state.toDto(false));
                     return;
                 }
+            }
+
+            // ["", "namespaces", ns, "views"]
+            if (parts.length == 4 && parts[1].equals("namespaces") && parts[3].equals("views")) {
+                String ns = resolve(namespaces.keySet(), parts[2]);
+                Map<String, ViewState> nsViews = views.computeIfAbsent(ns, _ -> new ConcurrentHashMap<>());
+                if (!namespaces.containsKey(ns)) {
+                    reply(exchange, 404, true, Map.of("error", "not_found"));
+                    return;
+                }
+                if ("GET".equals(method)) {
+                    List<Map<String, Object>> list = nsViews.values().stream()
+                            .map(ViewState::toDto)
+                            .toList();
+                    reply(exchange, 200, true, Map.of("views", list));
+                    return;
+                }
+                if ("POST".equals(method)) {
+                    JsonNode req = MAPPER.readTree(body);
+                    String name = req.get("name").asText();
+                    String dialect = req.get("dialect").asText();
+                    String sql = req.get("sql").asText();
+                    boolean replace = req.path("replace").asBoolean(false);
+                    if (tables.getOrDefault(ns, Map.of()).containsKey(name)) {
+                        reply(exchange, 409, true, Map.of("error", "already_exists"));
+                        return;
+                    }
+                    if (!replace && nsViews.containsKey(name)) {
+                        reply(exchange, 409, true, Map.of("error", "already_exists"));
+                        return;
+                    }
+                    long snap = snapshot.incrementAndGet();
+                    ViewState viewState = new ViewState(ns, name, UUID.randomUUID().toString(), dialect, sql, snap);
+                    nsViews.put(name, viewState);
+                    reply(exchange, 201, true, viewState.toDto());
+                    return;
+                }
+            }
+
+            // ["", "namespaces", ns, "views", view]
+            if (parts.length == 5 && parts[1].equals("namespaces") && parts[3].equals("views")) {
+                String ns = resolve(namespaces.keySet(), parts[2]);
+                Map<String, ViewState> nsViews = views.get(ns);
+                String viewName = nsViews == null ? parts[4] : resolve(nsViews.keySet(), parts[4]);
+                ViewState viewState = nsViews == null ? null : nsViews.get(viewName);
+                if (viewState == null) {
+                    reply(exchange, 404, true, Map.of("error", "not_found"));
+                    return;
+                }
+                if ("GET".equals(method)) {
+                    reply(exchange, 200, true, viewState.toDto());
+                    return;
+                }
+                if ("DELETE".equals(method)) {
+                    nsViews.remove(viewName);
+                    reply(exchange, 200, true, Map.of("view_uuid", viewState.uuid, "dropped_snapshot", snapshot.incrementAndGet()));
+                    return;
+                }
+            }
+
+            // ["", "namespaces", ns, "views", view, "rename"]
+            if (parts.length == 6 && parts[1].equals("namespaces") && parts[3].equals("views") && parts[5].equals("rename") && "POST".equals(method)) {
+                String ns = resolve(namespaces.keySet(), parts[2]);
+                Map<String, ViewState> nsViews = views.get(ns);
+                String viewName = nsViews == null ? parts[4] : resolve(nsViews.keySet(), parts[4]);
+                ViewState viewState = nsViews == null ? null : nsViews.get(viewName);
+                if (viewState == null) {
+                    reply(exchange, 404, true, Map.of("error", "not_found"));
+                    return;
+                }
+                String newName = MAPPER.readTree(body).get("new_name").asText();
+                if (nsViews.containsKey(newName) || tables.getOrDefault(ns, Map.of()).containsKey(newName)) {
+                    reply(exchange, 409, true, Map.of("error", "already_exists"));
+                    return;
+                }
+                long snap = snapshot.incrementAndGet();
+                nsViews.remove(viewName);
+                ViewState renamed = new ViewState(ns, newName, viewState.uuid, viewState.dialect, viewState.sql, snap);
+                nsViews.put(newName, renamed);
+                reply(exchange, 200, true, renamed.toDto());
+                return;
             }
 
             // ["", "namespaces", ns, "tables", table]
@@ -988,7 +1148,7 @@ final class TestHoglakeLocalWrites
                     return;
                 }
                 if ("GET".equals(method)) {
-                    reply(exchange, 200, true, state.toDto());
+                    reply(exchange, 200, true, state.toDto("totals=true".equals(query)));
                     return;
                 }
                 if ("DELETE".equals(method)) {
@@ -1091,6 +1251,84 @@ final class TestHoglakeLocalWrites
                     reply(exchange, 200, true, Map.of("snapshot_id", snap, "table_uuid", state.uuid));
                     return;
                 }
+                if ("alter".equals(op) && "POST".equals(method)) {
+                    JsonNode req = MAPPER.readTree(body);
+                    Set<String> allowedAlterKeys = Set.of("table_uuid", "base_snapshot_id", "op", "new_name", "column", "from", "to", "name", "type", "type_params");
+                    for (String key : (Iterable<String>) () -> req.fieldNames()) {
+                        if (!allowedAlterKeys.contains(key)) {
+                            reply(exchange, 422, true, Map.of("error", "validation"));
+                            return;
+                        }
+                    }
+                    if (!state.uuid.equals(req.get("table_uuid").asText())) {
+                        reply(exchange, 409, true, Map.of("error", "conflict"));
+                        return;
+                    }
+                    String alterOp = req.get("op").asText();
+                    long snap = snapshot.incrementAndGet();
+                    state.readSnapshotId = snap;
+                    switch (alterOp) {
+                        case "rename_table" -> {
+                            String newName = req.get("new_name").asText();
+                            if (nsTables.containsKey(newName) || views.getOrDefault(ns, Map.of()).containsKey(newName)) {
+                                reply(exchange, 409, true, Map.of("error", "already_exists"));
+                                return;
+                            }
+                            nsTables.remove(tbl);
+                            state.name = newName;
+                            nsTables.put(newName, state);
+                        }
+                        case "add_column" -> {
+                            JsonNode col = req.get("column");
+                            Map<String, Object> added = new LinkedHashMap<>();
+                            added.put("field_id", state.nextFieldId.getAndIncrement());
+                            added.put("name", col.get("name").asText());
+                            added.put("type", col.get("type").asText());
+                            added.put("nullable", col.path("nullable").asBoolean(true));
+                            state.columns.add(added);
+                        }
+                        case "rename_column" -> {
+                            String from = req.get("from").asText();
+                            String to = req.get("to").asText();
+                            for (Map<String, Object> col : state.columns) {
+                                if (from.equals(col.get("name"))) {
+                                    col.put("name", to);
+                                }
+                            }
+                        }
+                        case "drop_column" -> {
+                            String colName = req.get("name").asText();
+                            state.columns.removeIf(col -> colName.equals(col.get("name")));
+                        }
+                        case "set_column_type" -> {
+                            String colName = req.get("name").asText();
+                            String newType = req.get("type").asText();
+                            for (Map<String, Object> col : state.columns) {
+                                if (colName.equals(col.get("name"))) {
+                                    col.put("type", newType);
+                                }
+                            }
+                        }
+                        default -> {
+                            reply(exchange, 400, true, Map.of("error", "bad_request"));
+                            return;
+                        }
+                    }
+                    reply(exchange, 200, true, state.toDto(false));
+                    return;
+                }
+                if ("truncate".equals(op) && "POST".equals(method)) {
+                    JsonNode req = MAPPER.readTree(body);
+                    if (!state.uuid.equals(req.get("table_uuid").asText())) {
+                        reply(exchange, 409, true, Map.of("error", "conflict"));
+                        return;
+                    }
+                    long snap = snapshot.incrementAndGet();
+                    state.readSnapshotId = snap;
+                    state.files.clear();
+                    reply(exchange, 200, true, Map.of("snapshot_id", snap, "table_uuid", state.uuid));
+                    return;
+                }
             }
 
             reply(exchange, 404, true, Map.of("error", "not_found"));
@@ -1126,10 +1364,11 @@ final class TestHoglakeLocalWrites
     private static final class TableState
     {
         private final String namespace;
-        private final String name;
+        private volatile String name;
         private final String uuid;
         private volatile long readSnapshotId;
         private final List<Map<String, Object>> columns;
+        private final AtomicInteger nextFieldId;
         private final List<FileState> files = new CopyOnWriteArrayList<>();
 
         private TableState(String namespace, String name, String uuid, long readSnapshotId, List<Map<String, Object>> columns)
@@ -1138,7 +1377,59 @@ final class TestHoglakeLocalWrites
             this.name = name;
             this.uuid = uuid;
             this.readSnapshotId = readSnapshotId;
-            this.columns = ImmutableList.copyOf(columns);
+            this.columns = new CopyOnWriteArrayList<>();
+            for (Map<String, Object> col : columns) {
+                this.columns.add(new LinkedHashMap<>(col));
+            }
+            this.nextFieldId = new AtomicInteger(columns.size() + 1);
+        }
+
+        private Map<String, Object> toDto(boolean includeTotals)
+        {
+            Map<String, Object> dto = new LinkedHashMap<>();
+            dto.put("namespace", namespace);
+            dto.put("name", name);
+            dto.put("table_uuid", uuid);
+            dto.put("read_snapshot_id", readSnapshotId);
+            dto.put("remote", false);
+            dto.put("columns", columns);
+            if (includeTotals) {
+                long records = 0;
+                long bytes = 0;
+                long deletes = 0;
+                for (FileState file : files) {
+                    records += file.recordCount;
+                    bytes += file.fileSizeBytes;
+                    if (file.dv != null) {
+                        deletes += ((Number) file.dv.get("delete_count")).longValue();
+                    }
+                }
+                dto.put("record_count", records);
+                dto.put("file_count", (long) files.size());
+                dto.put("file_size_bytes", bytes);
+                dto.put("delete_count", deletes);
+            }
+            return dto;
+        }
+    }
+
+    private static final class ViewState
+    {
+        private final String namespace;
+        private final String name;
+        private final String uuid;
+        private final String dialect;
+        private final String sql;
+        private final long snapshotId;
+
+        private ViewState(String namespace, String name, String uuid, String dialect, String sql, long snapshotId)
+        {
+            this.namespace = namespace;
+            this.name = name;
+            this.uuid = uuid;
+            this.dialect = dialect;
+            this.sql = sql;
+            this.snapshotId = snapshotId;
         }
 
         private Map<String, Object> toDto()
@@ -1146,10 +1437,10 @@ final class TestHoglakeLocalWrites
             return Map.of(
                     "namespace", namespace,
                     "name", name,
-                    "table_uuid", uuid,
-                    "read_snapshot_id", readSnapshotId,
-                    "remote", false,
-                    "columns", columns);
+                    "view_uuid", uuid,
+                    "dialect", dialect,
+                    "sql", sql,
+                    "created_snapshot", snapshotId);
         }
     }
 

@@ -54,6 +54,7 @@ public class HoglakeConfig
     private boolean variantPathAssemblyEnabled = true;
     private boolean variantLazyResidualEnabled = true;
     private boolean tableStatisticsEnabled = true;
+    private boolean aggregationPushdownEnabled = true;
     private String authTokenUri;
     private String authClientId;
     private String authClientSecret;
@@ -185,6 +186,19 @@ public class HoglakeConfig
     public HoglakeConfig setTableStatisticsEnabled(boolean tableStatisticsEnabled)
     {
         this.tableStatisticsEnabled = tableStatisticsEnabled;
+        return this;
+    }
+
+    public boolean isAggregationPushdownEnabled()
+    {
+        return aggregationPushdownEnabled;
+    }
+
+    @Config("hoglake.aggregation-pushdown-enabled")
+    @ConfigDescription("Answer unfiltered global COUNT, MIN, and MAX aggregates from catalog metadata when exact statistics are available")
+    public HoglakeConfig setAggregationPushdownEnabled(boolean aggregationPushdownEnabled)
+    {
+        this.aggregationPushdownEnabled = aggregationPushdownEnabled;
         return this;
     }
 

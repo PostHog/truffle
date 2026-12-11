@@ -69,6 +69,7 @@ public record HoglakeSplit(
         implements ConnectorSplit
 {
     private static final int INSTANCE_SIZE = instanceSize(HoglakeSplit.class);
+    private static final String PUSHED_AGGREGATION_PATH = "hoglake://pushed-aggregation";
 
     @JsonCreator
     public HoglakeSplit
@@ -170,6 +171,29 @@ public record HoglakeSplit(
     public boolean wholeFile()
     {
         return start == 0 && length == fileSizeBytes;
+    }
+
+    public static HoglakeSplit pushedAggregationSplit()
+    {
+        return new HoglakeSplit(
+                0,
+                PUSHED_AGGREGATION_PATH,
+                0,
+                1,
+                Optional.empty(),
+                0,
+                Optional.empty(),
+                OptionalLong.empty(),
+                0,
+                0,
+                SplitWeight.standard(),
+                OptionalLong.empty(),
+                Optional.empty());
+    }
+
+    public boolean isPushedAggregation()
+    {
+        return PUSHED_AGGREGATION_PATH.equals(path) && fileSizeBytes == 0 && start == 0 && length == 0;
     }
 
     /**

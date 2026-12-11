@@ -127,6 +127,9 @@ public class HoglakeSplitManager
             Constraint constraint)
     {
         HoglakeTableHandle handle = (HoglakeTableHandle) table;
+        if (handle.pushedAggregates().isPresent()) {
+            return new FixedSplitSource(List.of(HoglakeSplit.pushedAggregationSplit()));
+        }
         if (handle.constraint().isNone() || constraint.getSummary().isNone()) {
             return new FixedSplitSource(List.of());
         }
