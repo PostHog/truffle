@@ -129,8 +129,8 @@ public final class VariantShredder
     /// encoding, so each of its values is shredded once, and a large value that many
     /// positions share is not copied for each of them.
     ///
-    /// @throws IllegalArgumentException if an object has two fields with the same name, or
-    ///         a value is truncated
+    /// @throws InvalidVariantException if a value cannot be written, see
+    ///         [VariantRepairs#repair(Variant)]
     public Block shred(Block variants)
     {
         // Compacting drops the entries that no position uses, and can return a run-length encoded block
@@ -151,23 +151,20 @@ public final class VariantShredder
                 builder.appendNull();
                 continue;
             }
-            Variant variant = repair(VARIANT.getObject(variants, position));
+            Variant decoded;
+            try {
+                decoded = VARIANT.getObject(variants, position);
+            }
+            catch (RuntimeException e) {
+                throw VariantRepairs.translate(e);
+            }
+            Variant variant = VariantRepairs.repair(decoded);
             builder.buildEntry(fields -> {
                 VARBINARY.writeSlice(fields.get(0), variant.metadata().toSlice());
                 writeValue(variant, value, fields, 1);
             });
         }
         return builder.build();
-    }
-
-    private static Variant repair(Variant variant)
-    {
-        Variant sorted = VariantRepairs.withSortedObjectFields(variant);
-        Metadata metadata = VariantRepairs.withVerifiedSortedFlag(sorted.metadata());
-        if (metadata == sorted.metadata()) {
-            return sorted;
-        }
-        return Variant.from(metadata, sorted.data());
     }
 
     /// Writes `variant` to the `value` column at `valueField` of a group, and to the

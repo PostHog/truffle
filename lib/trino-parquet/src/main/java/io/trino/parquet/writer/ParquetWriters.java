@@ -344,7 +344,7 @@ final class ParquetWriters
                             .addAll(valueWriters(variant, path, schema.value()))
                             .build(),
                     type.getMaxDefinitionLevel(path));
-            return new ShreddedVariantColumnWriter(new VariantShredder(schema), groupWriter, variant.isRepetition(Repetition.REQUIRED));
+            return new ShreddedVariantColumnWriter(String.join(".", path), new VariantShredder(schema), groupWriter, variant.isRepetition(Repetition.REQUIRED));
         }
 
         /// The writers of the `value` and `typed_value` columns of a group of a shredded VARIANT

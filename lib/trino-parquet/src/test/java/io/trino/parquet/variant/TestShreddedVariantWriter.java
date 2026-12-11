@@ -46,6 +46,7 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariantBlockBuilder;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.ArrayType;
@@ -118,8 +119,10 @@ import static io.trino.spi.variant.Header.PrimitiveType.STRING;
 import static io.trino.spi.variant.Header.arrayHeader;
 import static io.trino.spi.variant.Header.metadataHeader;
 import static io.trino.spi.variant.Header.metadataOffsetSize;
+import static io.trino.spi.variant.Header.objectHeader;
 import static io.trino.spi.variant.Header.primitiveHeader;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
+import static io.trino.spi.variant.VariantDecoder.valueSize;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL16_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL4_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL8_SIZE;
@@ -744,8 +747,639 @@ public class TestShreddedVariantWriter
         Metadata duplicateMetadata = Metadata.from(Slices.wrappedBuffer(new byte[] {0x01, 0x02, 0x00, 0x01, 0x02, 'k', 'k'}));
         Variant duplicateFields = Variant.from(duplicateMetadata, object);
         assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(duplicateFields))))
-                .isInstanceOf(IllegalArgumentException.class)
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("v: VARIANT object has duplicate field k");
+
+        // A value that is shorter than its header says cannot be written
+        Variant truncated = truncatedLong();
+        assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(variantObject("a", 1)), Optional.of(truncated))))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("v: VARIANT value is truncated");
+        // Also in an array, where the shredder repairs each element
+        assertThatThrownBy(() -> write(VariantShreddingSchema.of(array(primitive(ShreddedType.INT64))), ImmutableList.of(Optional.of(Variant.ofArray(ImmutableList.of(Variant.ofLong(1), duplicateFields))))))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("v: VARIANT object has duplicate field k");
+    }
+
+    @Test
+    public void testInvalidValuesInNestedColumns()
+    {
+        // The message names the Parquet path of the VARIANT group, so that a caller can name the column
+        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("a", primitive(ShreddedType.INT32))));
+        RowType structType = RowType.from(ImmutableList.of(RowType.field("v", VARIANT)));
+        ArrayType listType = new ArrayType(VARIANT);
+        MapType mapType = new MapType(VARCHAR, VARIANT, TYPE_OPERATORS);
+        Variant truncated = truncatedLong();
+
+        MessageType structMessage = Types.buildMessage()
+                .addField(Types.optionalGroup().addField(schema.toParquetType("v", OPTIONAL)).named("s"))
+                .named("test");
+        RowBlockBuilder structs = structType.createBlockBuilder(null, 2);
+        appendStruct(structs, Optional.of(ImmutableList.of(Optional.of(variantObject("a", 1)))));
+        appendStruct(structs, Optional.of(ImmutableList.of(Optional.of(truncated))));
+        Block structBlock = structs.build();
+        assertThatThrownBy(() -> writeParquetFile(WRITER_OPTIONS, structMessage, ImmutableMap.of(), ImmutableList.of(new Page(structBlock))))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("s.v: VARIANT value is truncated");
+
+        MessageType listMessage = Types.buildMessage()
+                .addField(Types.optionalGroup().as(listType())
+                        .addField(Types.repeatedGroup().addField(schema.toParquetType("element", OPTIONAL)).named("list"))
+                        .named("l"))
+                .named("test");
+        ArrayBlockBuilder lists = listType.createBlockBuilder(null, 1);
+        appendList(lists, Optional.of(ImmutableList.of(Optional.empty(), Optional.of(truncated))));
+        Block listBlock = lists.build();
+        assertThatThrownBy(() -> writeParquetFile(WRITER_OPTIONS, listMessage, ImmutableMap.of(), ImmutableList.of(new Page(listBlock))))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("l.list.element: VARIANT value is truncated");
+
+        MessageType mapMessage = Types.buildMessage()
+                .addField(Types.optionalGroup().as(mapType())
+                        .addField(Types.repeatedGroup()
+                                .addField(Types.required(BINARY).as(stringType()).named("key"))
+                                .addField(schema.toParquetType("value", OPTIONAL))
+                                .named("key_value"))
+                        .named("m"))
+                .named("test");
+        MapBlockBuilder maps = mapType.createBlockBuilder(null, 1);
+        maps.buildEntry((keys, values) -> {
+            VARCHAR.writeString(keys, "k");
+            VARIANT.writeObject(values, truncated);
+        });
+        Block mapBlock = maps.build();
+        assertThatThrownBy(() -> writeParquetFile(WRITER_OPTIONS, mapMessage, ImmutableMap.of(ImmutableList.of("m", "key_value", "key"), VARCHAR), ImmutableList.of(new Page(mapBlock))))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("m.key_value.value: VARIANT value is truncated");
+    }
+
+    @Test
+    public void testRepairBlock()
+    {
+        Variant sorted = variantObject("a", 1, "b", 2);
+        Variant unsorted = unsortedObject();
+        Variant falselySortedValue = falselySortedObject();
+
+        // A block without defects is returned as it is, also with nulls and variant nulls
+        Block clean = variantBlock(ImmutableList.of(Optional.of(sorted), Optional.empty(), Optional.of(Variant.NULL_VALUE), Optional.of(Variant.ofString("x"))));
+        assertThat(VariantRepairs.repair(clean)).isSameAs(clean);
+        Block allNull = variantBlock(ImmutableList.of(Optional.empty(), Optional.empty()));
+        assertThat(VariantRepairs.repair(allNull)).isSameAs(allNull);
+        Block empty = variantBlock(ImmutableList.of());
+        assertThat(VariantRepairs.repair(empty)).isSameAs(empty);
+
+        // Each defect is repaired in place, and the other positions keep their values and nulls
+        Block defects = variantBlock(ImmutableList.of(Optional.of(unsorted), Optional.empty(), Optional.of(sorted), Optional.of(falselySortedValue), Optional.of(Variant.NULL_VALUE)));
+        Block repaired = VariantRepairs.repair(defects);
+        assertThat(repaired.getPositionCount()).isEqualTo(5);
+        assertRepairedObject(VARIANT.getObject(repaired, 0));
+        assertThat(repaired.isNull(1)).isTrue();
+        assertThat(VARIANT.getObject(repaired, 2)).isEqualTo(sorted);
+        Variant flagCleared = VARIANT.getObject(repaired, 3);
+        assertThat(falselySortedValue.metadata().isSorted()).isTrue();
+        assertThat(flagCleared.metadata().isSorted()).isFalse();
+        assertThat(flagCleared.getObjectField(utf8Slice("a")).orElseThrow().getByte()).isEqualTo((byte) 7);
+        assertThat(repaired.isNull(4)).isFalse();
+        assertThat(VARIANT.getObject(repaired, 4).isNull()).isTrue();
+        // A repaired block is idempotent
+        assertThat(VariantRepairs.repair(repaired)).isSameAs(repaired);
+
+        // A dictionary block stays a dictionary, and each entry is repaired once
+        Block dictionaryValues = variantBlock(ImmutableList.of(Optional.of(unsorted), Optional.of(sorted), Optional.empty()));
+        Block dictionary = DictionaryBlock.create(6, dictionaryValues, new int[] {0, 1, 2, 0, 0, 1});
+        Block repairedDictionary = VariantRepairs.repair(dictionary);
+        assertThat(repairedDictionary).isInstanceOf(DictionaryBlock.class);
+        assertThat(repairedDictionary.getPositionCount()).isEqualTo(6);
+        for (int position : new int[] {0, 3, 4}) {
+            assertRepairedObject(VARIANT.getObject(repairedDictionary, position));
+        }
+        assertThat(VARIANT.getObject(repairedDictionary, 1)).isEqualTo(sorted);
+        assertThat(VARIANT.getObject(repairedDictionary, 5)).isEqualTo(sorted);
+        assertThat(repairedDictionary.isNull(2)).isTrue();
+        // A dictionary without defects is returned as it is
+        Block cleanDictionary = DictionaryBlock.create(3, variantBlock(ImmutableList.of(Optional.of(sorted), Optional.empty())), new int[] {1, 0, 0});
+        assertThat(VariantRepairs.repair(cleanDictionary)).isSameAs(cleanDictionary);
+
+        // An entry that no position uses is not checked, so it cannot fail the write
+        Variant truncated = truncatedLong();
+        Block unusedInvalidEntry = DictionaryBlock.create(2, variantBlock(ImmutableList.of(Optional.of(truncated), Optional.of(sorted), Optional.of(unsorted))), new int[] {1, 2});
+        Block repairedUnused = VariantRepairs.repair(unusedInvalidEntry);
+        assertThat(VARIANT.getObject(repairedUnused, 0)).isEqualTo(sorted);
+        assertRepairedObject(VARIANT.getObject(repairedUnused, 1));
+        // A used one is
+        Block usedInvalidEntry = DictionaryBlock.create(2, variantBlock(ImmutableList.of(Optional.of(truncated), Optional.of(sorted))), new int[] {1, 0});
+        assertThatThrownBy(() -> VariantRepairs.repair(usedInvalidEntry))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("VARIANT value is truncated");
+
+        // A run-length encoded block stays run-length encoded
+        Block runLengthEncoded = RunLengthEncodedBlock.create(variantBlock(ImmutableList.of(Optional.of(unsorted))), 4);
+        Block repairedRunLength = VariantRepairs.repair(runLengthEncoded);
+        assertThat(repairedRunLength).isInstanceOf(RunLengthEncodedBlock.class);
+        assertThat(repairedRunLength.getPositionCount()).isEqualTo(4);
+        assertRepairedObject(VARIANT.getObject(repairedRunLength, 3));
+        Block nullRunLength = RunLengthEncodedBlock.create(variantBlock(ImmutableList.of(Optional.empty())), 3);
+        assertThat(VariantRepairs.repair(nullRunLength)).isSameAs(nullRunLength);
+        Block cleanRunLength = RunLengthEncodedBlock.create(variantBlock(ImmutableList.of(Optional.of(sorted))), 3);
+        assertThat(VariantRepairs.repair(cleanRunLength)).isSameAs(cleanRunLength);
+
+        // A region of a block is repaired with its own positions
+        Block region = defects.getRegion(2, 2);
+        Block repairedRegion = VariantRepairs.repair(region);
+        assertThat(repairedRegion.getPositionCount()).isEqualTo(2);
+        assertThat(VARIANT.getObject(repairedRegion, 0)).isEqualTo(sorted);
+        assertThat(VARIANT.getObject(repairedRegion, 1).metadata().isSorted()).isFalse();
+        // A block with only a false flag is repaired too
+        Block onlyFlag = variantBlock(ImmutableList.of(Optional.of(falselySortedValue)));
+        assertThat(VariantRepairs.repair(onlyFlag)).isNotSameAs(onlyFlag);
+        assertThat(VARIANT.getObject(VariantRepairs.repair(onlyFlag), 0).metadata().isSorted()).isFalse();
+
+        // Invalid values fail with the typed exception
+        Metadata duplicateMetadata = Metadata.from(Slices.wrappedBuffer(new byte[] {0x01, 0x02, 0x00, 0x01, 0x02, 'k', 'k'}));
+        Block duplicate = variantBlock(ImmutableList.of(Optional.of(sorted), Optional.of(Variant.from(duplicateMetadata, unsorted.data()))));
+        assertThatThrownBy(() -> VariantRepairs.repair(duplicate))
+                .isInstanceOf(InvalidVariantException.class)
                 .hasMessage("VARIANT object has duplicate field k");
+        Block truncatedBlock = variantBlock(ImmutableList.of(Optional.of(truncated)));
+        assertThatThrownBy(() -> VariantRepairs.repair(truncatedBlock))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("VARIANT value is truncated");
+
+        // Containers that the decoder rejects with its own exceptions fail with the typed exception too
+        for (Variant corrupt : corruptContainers()) {
+            Block corruptBlock = variantBlock(ImmutableList.of(Optional.of(sorted), Optional.of(corrupt)));
+            assertThatThrownBy(() -> VariantRepairs.repair(corruptBlock))
+                    .isInstanceOf(InvalidVariantException.class)
+                    .hasMessageNotContaining("null");
+            Block corruptDictionary = DictionaryBlock.create(2, corruptBlock, new int[] {0, 1});
+            assertThatThrownBy(() -> VariantRepairs.repair(corruptDictionary))
+                    .isInstanceOf(InvalidVariantException.class);
+            Block corruptRunLength = RunLengthEncodedBlock.create(corruptBlock.getRegion(1, 1), 3);
+            assertThatThrownBy(() -> VariantRepairs.repair(corruptRunLength))
+                    .isInstanceOf(InvalidVariantException.class);
+        }
+    }
+
+    @Test
+    public void testCorruptContainersInShreddedColumns()
+    {
+        for (VariantShreddingSchema schema : ImmutableList.of(
+                VariantShreddingSchema.of(object(field("a", primitive(ShreddedType.INT32)))),
+                VariantShreddingSchema.of(array(primitive(ShreddedType.INT64))),
+                VariantShreddingSchema.of(primitive(ShreddedType.STRING)))) {
+            for (Variant corrupt : corruptContainers()) {
+                assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(variantObject("a", 1)), Optional.of(corrupt))))
+                        .isInstanceOf(InvalidVariantException.class)
+                        .hasMessageStartingWith("v: ")
+                        .hasMessageNotContaining("v: null");
+            }
+        }
+    }
+
+    @Test
+    public void testDecoderExceptionsBecomeTheTypedException()
+    {
+        // A field id outside the dictionary passes the size checks, and the decoder rejects it with its own exception
+        Variant fieldIdOutOfRange = corruptContainers().get(1);
+        assertThatThrownBy(() -> VariantRepairs.repair(variantBlock(ImmutableList.of(Optional.of(fieldIdOutOfRange)))))
+                .isInstanceOf(InvalidVariantException.class)
+                .rootCause().isInstanceOf(IndexOutOfBoundsException.class);
+        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("a", primitive(ShreddedType.INT32))));
+        assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(fieldIdOutOfRange))))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessageStartingWith("v: ")
+                .rootCause().isInstanceOf(IndexOutOfBoundsException.class);
+        // Metadata that cannot be decoded, which the block decodes before a repair
+        BlockBuilder builder = VARIANT.createBlockBuilder(null, 1);
+        Slice data = Variant.ofInt(1).data();
+        ((VariantBlockBuilder) builder).writeEntry(Slices.EMPTY_SLICE, data);
+        Block invalidMetadata = builder.build();
+        assertThatThrownBy(() -> VariantRepairs.repair(invalidMetadata))
+                .isInstanceOf(InvalidVariantException.class);
+        assertThatThrownBy(() -> writeBlock(schema, invalidMetadata))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessageStartingWith("v: ");
+    }
+
+    @Test
+    public void testCorruptDictionaries()
+    {
+        // Metadata.from does not check the offsets of the names, and a repair that compares no names
+        // would accept a dictionary whose names end past the metadata, or end before they start
+        List<Metadata> corrupt = ImmutableList.of(
+                Metadata.from(Slices.wrappedBuffer((byte) 0x01, (byte) 0x01, (byte) 0x00, (byte) 0x09, (byte) 'a')),
+                Metadata.from(Slices.wrappedBuffer((byte) 0x01, (byte) 0x01, (byte) 0x02, (byte) 0x01, (byte) 'a', (byte) 'b')),
+                // ["b", "a", <past the end>]: the first pair already is out of order
+                Metadata.from(Slices.wrappedBuffer((byte) 0x01, (byte) 0x03, (byte) 0x00, (byte) 0x01, (byte) 0x02, (byte) 0x09, (byte) 'b', (byte) 'a')));
+        // Metadata.from replaces an empty dictionary with the canonical one, whatever its offsets
+        assertThat(Metadata.from(Slices.wrappedBuffer((byte) 0x01, (byte) 0x00, (byte) 0x05)).toSlice()).isEqualTo(EMPTY_METADATA.toSlice());
+        // {id 0: 1}, and an empty object
+        List<Slice> objects = ImmutableList.of(
+                Slices.wrappedBuffer(objectHeader(1, 1, false), (byte) 1, (byte) 0, (byte) 0, (byte) 2, primitiveHeader(PrimitiveType.INT8), (byte) 1),
+                Slices.wrappedBuffer(objectHeader(1, 1, false), (byte) 0, (byte) 0));
+        List<VariantShreddingSchema> schemas = ImmutableList.of(
+                VariantShreddingSchema.of(object(field("a", primitive(ShreddedType.INT32)))),
+                VariantShreddingSchema.of(primitive(ShreddedType.INT32)));
+        for (Metadata metadata : corrupt) {
+            for (Slice data : objects) {
+                Variant value = Variant.from(metadata, data);
+                assertThatThrownBy(() -> VariantRepairs.repair(value)).isInstanceOf(InvalidVariantException.class);
+                assertThatThrownBy(() -> VariantRepairs.repair(variantBlock(ImmutableList.of(Optional.of(value))))).isInstanceOf(InvalidVariantException.class);
+                for (VariantShreddingSchema schema : schemas) {
+                    assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(value))))
+                            .isInstanceOf(InvalidVariantException.class)
+                            .hasMessageStartingWith("v: ");
+                }
+            }
+        }
+        // Valid dictionaries with empty names and with wide offsets are accepted
+        Variant emptyName = Variant.ofObject(ImmutableMap.of(utf8Slice(""), Variant.ofInt(1), utf8Slice("a"), Variant.ofInt(2)));
+        assertThat(VariantRepairs.repair(emptyName)).isSameAs(emptyName);
+        Variant emptyObject = Variant.ofObject(ImmutableMap.of());
+        assertThat(VariantRepairs.repair(emptyObject)).isSameAs(emptyObject);
+    }
+
+    @Test
+    public void testEveryPrimitiveTypeAtItsSize()
+    {
+        // The repair reads the size of each primitive type from its own table; a value of each type is
+        // accepted at its size, and refused one byte shorter, alone and as the last field of an object
+        List<Variant> values = ImmutableList.of(
+                Variant.NULL_VALUE,
+                Variant.ofBoolean(true),
+                Variant.ofBoolean(false),
+                Variant.ofByte((byte) 1),
+                Variant.ofShort((short) 1),
+                Variant.ofInt(1),
+                Variant.ofLong(1),
+                Variant.ofDouble(1.5),
+                Variant.ofDecimal(new BigDecimal("1.5")),
+                Variant.ofDecimal(new BigDecimal("12345678901.5")),
+                Variant.ofDecimal(new BigDecimal("1234567890123456789012345.5")),
+                Variant.ofDate(1),
+                Variant.ofTimestampMicrosUtc(1),
+                Variant.ofTimestampMicrosNtz(1),
+                Variant.ofFloat(1.5f),
+                Variant.ofBinary(Slices.wrappedBuffer((byte) 1, (byte) 2)),
+                Variant.ofString("a string that is longer than sixty-three bytes, so not a short string"),
+                Variant.ofTimeMicrosNtz(1),
+                Variant.ofTimestampNanosUtc(1),
+                Variant.ofTimestampNanosNtz(1),
+                Variant.ofUuid(UUID.randomUUID()),
+                Variant.ofString("short"));
+        // Every primitive type of the specification, and a short string
+        assertThat(values.stream().filter(value -> value.basicType() == BasicType.PRIMITIVE).map(Variant::primitiveType).collect(toImmutableSet()))
+                .containsExactlyInAnyOrder(PrimitiveType.values());
+        for (Variant value : values) {
+            assertThat(VariantRepairs.repair(value)).as("%s", value).isSameAs(value);
+            Variant object = Variant.ofObject(ImmutableMap.of(utf8Slice("a"), value));
+            assertThat(VariantRepairs.repair(object)).as("%s in an object", value).isSameAs(object);
+            if (value.data().length() == 1) {
+                continue;
+            }
+            Variant truncated = Variant.from(EMPTY_METADATA, value.data().slice(0, value.data().length() - 1));
+            assertThatThrownBy(() -> VariantRepairs.repair(truncated))
+                    .as("%s, truncated", value)
+                    .isInstanceOf(InvalidVariantException.class);
+            // {"a": <value>} with the last byte of the value cut off, and offsets that agree with the bytes that are present
+            Slice objectData = object.data();
+            Slice cut = objectData.slice(0, objectData.length() - 1).copy();
+            // Header, field count, one field id, and the first offset; the last offset is after them
+            int fieldIdSize = (objectData.getByte(0) >>> 4 & 0b11) + 1;
+            int offsetSize = (objectData.getByte(0) >>> 2 & 0b11) + 1;
+            assertThat(value.data().length()).isLessThan(256);
+            cut.setByte(1 + 1 + fieldIdSize + offsetSize, value.data().length() - 1);
+            Variant truncatedInObject = Variant.from(object.metadata(), cut);
+            assertThatThrownBy(() -> VariantRepairs.repair(truncatedInObject))
+                    .as("%s, truncated in an object", value)
+                    .isInstanceOf(InvalidVariantException.class);
+        }
+    }
+
+    @Test
+    public void testEveryHeaderByte()
+    {
+        // Each primitive and short string header, with a length of 3 for a string or binary: accepted
+        // at the size the decoder gives it and refused one byte shorter, at the top level, in an object
+        // and in an array; a header of a type outside the specification is refused everywhere
+        Metadata oneName = Metadata.of(ImmutableList.of(utf8Slice("a")));
+        for (int header = 0; header < 256; header++) {
+            if ((header & 0b10) != 0) {
+                // An object or array header
+                continue;
+            }
+            Slice data = Slices.allocate(64);
+            data.setByte(0, header);
+            data.setInt(1, 3);
+            int size;
+            try {
+                size = valueSize(data, 0);
+            }
+            catch (IndexOutOfBoundsException e) {
+                size = -1;
+            }
+            String description = "header 0x%02x".formatted(header);
+            if (size < 0) {
+                Slice unknown = data.slice(0, 8);
+                assertInvalid(EMPTY_METADATA, unknown, description);
+                assertInvalid(oneName, inObject(unknown), description + " in an object");
+                assertInvalid(oneName, inArray(unknown), description + " in an array");
+                continue;
+            }
+            Slice exact = data.slice(0, size);
+            Block exactBlock = variantEntries(EMPTY_METADATA, exact);
+            assertThat(VariantRepairs.repair(exactBlock)).as(description).isSameAs(exactBlock);
+            Variant object = Variant.from(oneName, inObject(exact));
+            assertThat(VariantRepairs.repair(object)).as(description + " in an object").isSameAs(object);
+            Variant array = Variant.from(oneName, inArray(exact));
+            assertThat(VariantRepairs.repair(array)).as(description + " in an array").isSameAs(array);
+            if (size > 1) {
+                Slice cut = data.slice(0, size - 1);
+                assertInvalid(EMPTY_METADATA, cut, description + ", truncated");
+                assertInvalid(oneName, inObject(cut), description + ", truncated in an object");
+                assertInvalid(oneName, inArray(cut), description + ", truncated in an array");
+            }
+        }
+    }
+
+    @Test
+    public void testFixturesAreAcceptedByTheRepair()
+            throws IOException
+    {
+        // Values of other writers are repaired, never refused, so that a stricter check does not fail
+        // INSERT ... SELECT from their files
+        int values = 0;
+        for (ShreddedVariantCase testCase : loadParquetTestingCases()) {
+            for (Optional<String> file : testCase.variantFiles()) {
+                if (file.isPresent()) {
+                    Variant value = readVariantFile(PARQUET_TESTING.resolve(file.get()));
+                    assertThat(VariantRepairs.repair(value)).as(file.get()).isNotNull();
+                    values++;
+                }
+            }
+            if (testCase.kind() == MULTIPLE_ROWS || testCase.kind() == SINGLE_ROW) {
+                for (Optional<Variant> row : readVariants(PARQUET_TESTING.resolve(testCase.parquetFile().orElseThrow()), "var")) {
+                    if (row.isPresent()) {
+                        assertThat(VariantRepairs.repair(row.get())).as("case %s", testCase.caseNumber()).isNotNull();
+                        values++;
+                    }
+                }
+            }
+        }
+        for (String fixture : ImmutableList.<String>builder().addAll(DUCKDB_FIXTURES).addAll(ShreddedVariantTestFiles.DUCKDB_PROPERTIES_FIXTURES).build()) {
+            for (Optional<Variant> row : readVariants(DUCKDB.resolve(fixture + ".parquet"), "v")) {
+                if (row.isPresent()) {
+                    assertThat(VariantRepairs.repair(row.get())).as(fixture).isNotNull();
+                    values++;
+                }
+            }
+        }
+        assertThat(values).isGreaterThan(1000);
+    }
+
+    /// Through a block, since a value whose header has an unknown type cannot be created
+    private static void assertInvalid(Metadata metadata, Slice data, String description)
+    {
+        assertThatThrownBy(() -> VariantRepairs.repair(variantEntries(metadata, data))).as(description).isInstanceOf(InvalidVariantException.class);
+    }
+
+    /// A block of one value, whose encoding the block does not check
+    private static Block variantEntries(Metadata metadata, Slice data)
+    {
+        BlockBuilder builder = VARIANT.createBlockBuilder(null, 1);
+        ((VariantBlockBuilder) builder).writeEntry(metadata.toSlice(), data);
+        return builder.build();
+    }
+
+    /// An object with the field `a` that holds the value, with one-byte offsets
+    private static Slice inObject(Slice value)
+    {
+        Slice object = Slices.allocate(5 + value.length());
+        object.setByte(0, objectHeader(1, 1, false));
+        object.setByte(1, 1);
+        object.setByte(2, 0);
+        object.setByte(3, 0);
+        object.setByte(4, value.length());
+        object.setBytes(5, value);
+        return object;
+    }
+
+    /// An array of the value alone, with one-byte offsets
+    private static Slice inArray(Slice value)
+    {
+        Slice array = Slices.allocate(4 + value.length());
+        array.setByte(0, arrayHeader(1, false));
+        array.setByte(1, 1);
+        array.setByte(2, 0);
+        array.setByte(3, value.length());
+        array.setBytes(4, value);
+        return array;
+    }
+
+    /// Containers whose encoding the decoder rejects: an array whose header claims five
+    /// elements in two bytes, and an object whose second field id is outside its dictionary
+    private static List<Variant> corruptContainers()
+    {
+        Variant shortArray = Variant.from(EMPTY_METADATA, Slices.wrappedBuffer(arrayHeader(1, false), (byte) 5));
+        Variant fieldIdOutOfRange = Variant.from(Metadata.of(ImmutableList.of(utf8Slice("a"))), unsortedObject().data());
+        return ImmutableList.of(shortArray, fieldIdOutOfRange);
+    }
+
+    @Test
+    public void testRepairedWideObjectIsWrittenInNameOrderInEveryPosition()
+    {
+        // An object of more than 64 fields, nested in an array, in an object, the case where lookups use binary search
+        List<Slice> names = IntStream.range(0, 70)
+                .mapToObj(key -> utf8Slice("k%02d".formatted(69 - key)))
+                .collect(toImmutableList());
+        Metadata metadata = falselySorted(Metadata.of(names));
+        List<Slice> values = IntStream.range(0, 70)
+                .mapToObj(id -> Variant.ofInt(69 - id).data())
+                .collect(toImmutableList());
+        Slice data = Slices.allocate(encodedObjectSize(69, 70, values.stream().mapToInt(Slice::length).sum()));
+        encodeObject(70, id -> id, values::get, data, 0);
+        Variant wideObject = Variant.from(metadata, data);
+        Variant repaired = VariantRepairs.repair(wideObject);
+        assertThat(repaired.metadata().isSorted()).isTrue();
+        assertSortedAndUnique(repaired.metadata());
+        assertThat(repaired.objectFieldNames().map(Slice::toStringUtf8)).isSorted().hasSize(70);
+        for (int key = 0; key < 70; key++) {
+            assertThat(repaired.getObjectField(utf8Slice("k%02d".formatted(key))).orElseThrow().getInt()).isEqualTo(key);
+        }
+        assertThat(VariantRepairs.repair(repaired)).isSameAs(repaired);
+    }
+
+    @Test
+    public void testValuesThatDeclareImpossibleSizes()
+    {
+        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("a", primitive(ShreddedType.INT32))));
+        Metadata oneName = Metadata.of(ImmutableList.of(utf8Slice("a")));
+        // A large object and a large array that declare 2^31 - 1 entries in five bytes fail before
+        // decoding allocates arrays of that size, which would exhaust the heap
+        for (byte header : new byte[] {objectHeader(1, 1, true), arrayHeader(1, true)}) {
+            Variant hugeCount = Variant.from(oneName, Slices.wrappedBuffer(header, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0x7F));
+            assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(hugeCount))))
+                    .isInstanceOf(InvalidVariantException.class)
+                    .hasMessage("v: VARIANT value is truncated");
+            assertThatThrownBy(() -> VariantRepairs.repair(hugeCount))
+                    .isInstanceOf(InvalidVariantException.class)
+                    .hasMessage("VARIANT value is truncated");
+        }
+        // A large count that is negative as a signed integer
+        Variant negativeCount = Variant.from(oneName, Slices.wrappedBuffer(objectHeader(1, 1, true), (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF));
+        assertThatThrownBy(() -> VariantRepairs.repair(negativeCount)).isInstanceOf(InvalidVariantException.class);
+
+        // A string or binary whose length is negative, or overflows the size, at the top level and in an object
+        for (PrimitiveType type : ImmutableList.of(STRING, PrimitiveType.BINARY)) {
+            for (int length : new int[] {-1, -4, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE - 4}) {
+                Slice data = Slices.allocate(5);
+                data.setByte(0, primitiveHeader(type));
+                data.setInt(1, length);
+                Variant badLength = Variant.from(EMPTY_METADATA, data);
+                assertThatThrownBy(() -> VariantRepairs.repair(badLength))
+                        .as("%s of length %s", type, length)
+                        .isInstanceOf(InvalidVariantException.class);
+                assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(badLength))))
+                        .as("%s of length %s, shredded", type, length)
+                        .isInstanceOf(InvalidVariantException.class);
+
+                // {"a": <bad length>}, with offsets that agree with the bytes that are present
+                Slice object = Slices.allocate(5 + 5);
+                object.setByte(0, objectHeader(1, 1, false));
+                object.setByte(1, 1);
+                object.setByte(2, 0);
+                object.setByte(3, 0);
+                object.setByte(4, 5);
+                object.setBytes(5, data);
+                Variant inObject = Variant.from(oneName, object);
+                assertThatThrownBy(() -> VariantRepairs.repair(inObject))
+                        .as("%s of length %s in an object", type, length)
+                        .isInstanceOf(InvalidVariantException.class);
+                assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(inObject))))
+                        .as("%s of length %s in an object, shredded", type, length)
+                        .isInstanceOf(InvalidVariantException.class);
+            }
+        }
+        // An empty string is valid
+        Variant emptyString = Variant.ofString("");
+        assertThat(VariantRepairs.repair(emptyString)).isSameAs(emptyString);
+    }
+
+    @Test
+    public void testDeeplyNestedValueThatNeedsARepair()
+            throws IOException
+    {
+        // An unsorted object in 50,000 nested arrays: repairing it copies each level with
+        // recursion, so it fails instead of overflowing the stack
+        Variant deep = nestedInArrays(unsortedObject(), 50_000);
+        // A typed schema, since the library writes an unshredded group as it is; Hoglake repairs those values before
+        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("a", primitive(ShreddedType.INT32))));
+        assertThatThrownBy(() -> write(schema, ImmutableList.of(Optional.of(deep))))
+                .isInstanceOf(InvalidVariantException.class)
+                .hasMessage("v: VARIANT value is nested more than %s deep in a part that needs a repair or a copy".formatted(VariantRepairs.MAX_REPAIR_DEPTH));
+        assertThatThrownBy(() -> VariantRepairs.repair(variantBlock(ImmutableList.of(Optional.of(deep)))))
+                .isInstanceOf(InvalidVariantException.class);
+
+        // The same depth without a defect is checked without recursion, and written as it is
+        Variant deepSorted = nestedInArrays(variantObject("a", 1, "b", 2), 50_000);
+        assertThat(VariantRepairs.repair(deepSorted)).isSameAs(deepSorted);
+        Slice file = write(schema, ImmutableList.of(Optional.of(deepSorted)));
+        assertThat(topLevelValue(physical(file), 0).data()).isEqualTo(deepSorted.data());
+
+        // At the limit, a value that needs a repair is repaired
+        Variant atLimit = nestedInArrays(unsortedObject(), VariantRepairs.MAX_REPAIR_DEPTH);
+        Variant repaired = VariantRepairs.repair(atLimit);
+        for (int level = 0; level < VariantRepairs.MAX_REPAIR_DEPTH; level++) {
+            repaired = repaired.getArrayElement(0);
+        }
+        assertRepairedObject(repaired);
+        assertThatThrownBy(() -> VariantRepairs.repair(nestedInArrays(unsortedObject(), VariantRepairs.MAX_REPAIR_DEPTH + 1)))
+                .isInstanceOf(InvalidVariantException.class);
+    }
+
+    @Test
+    public void testRepairOfOneValueThrowsOnlyTheTypedException()
+    {
+        // The public method promises InvalidVariantException for every value it cannot decode
+        Slice array = Variant.ofArray(ImmutableList.of(Variant.ofLong(1), Variant.ofLong(2))).data();
+        Variant truncatedArray = Variant.from(EMPTY_METADATA, array.slice(0, array.length() - 1));
+        assertThatThrownBy(() -> VariantRepairs.repair(truncatedArray))
+                .isInstanceOf(InvalidVariantException.class);
+        Variant fieldIdOutOfRange = Variant.from(
+                Metadata.of(ImmutableList.of(utf8Slice("a"))),
+                Slices.wrappedBuffer(objectHeader(1, 1, false), (byte) 1, (byte) 9, (byte) 0, (byte) 2, primitiveHeader(PrimitiveType.INT8), (byte) 1));
+        assertThatThrownBy(() -> VariantRepairs.repair(fieldIdOutOfRange))
+                .isInstanceOf(InvalidVariantException.class)
+                .rootCause().isInstanceOf(IndexOutOfBoundsException.class);
+        for (Variant corrupt : corruptContainers()) {
+            assertThatThrownBy(() -> VariantRepairs.repair(corrupt)).isInstanceOf(InvalidVariantException.class);
+        }
+    }
+
+    /// `value` in `levels` nested arrays of one element each
+    private static Variant nestedInArrays(Variant value, int levels)
+    {
+        // Encoded from the inside out with four-byte offsets, which hold any size here
+        Slice data = value.data();
+        for (int level = 0; level < levels; level++) {
+            Slice outer = Slices.allocate(1 + 1 + 2 * Integer.BYTES + data.length());
+            outer.setByte(0, arrayHeader(4, false));
+            outer.setByte(1, 1);
+            outer.setInt(2, 0);
+            outer.setInt(6, data.length());
+            outer.setBytes(10, data);
+            data = outer;
+        }
+        return Variant.from(value.metadata(), data);
+    }
+
+    /// {"a": 7} over a dictionary ["b","a"] that claims to be sorted
+    private static Variant falselySortedObject()
+    {
+        Metadata metadata = falselySorted(Metadata.of(ImmutableList.of(utf8Slice("b"), utf8Slice("a"))));
+        Variant object = Variant.from(metadata, Slices.wrappedBuffer(objectHeader(1, 1, false), (byte) 1, (byte) 1, (byte) 0, (byte) 2, primitiveHeader(PrimitiveType.INT8), (byte) 7));
+        assertThat(object.metadata().isSorted()).isTrue();
+        return object;
+    }
+
+    /// An INT64 value of which only the first of eight bytes is present
+    private static Variant truncatedLong()
+    {
+        return Variant.from(EMPTY_METADATA, Slices.wrappedBuffer(primitiveHeader(PrimitiveType.INT64), (byte) 1));
+    }
+
+    /// Metadata ["b","a"], and an object that lists field 0 ("b": 2) before field 1 ("a": 1)
+    private static Variant unsortedObject()
+    {
+        Metadata metadata = Metadata.of(ImmutableList.of(utf8Slice("b"), utf8Slice("a")));
+        Slice data = Slices.wrappedBuffer(
+                (byte) 0x02,
+                (byte) 0x02,
+                (byte) 0x00,
+                (byte) 0x01,
+                (byte) 0x00,
+                (byte) 0x05,
+                (byte) 0x0A,
+                (byte) 0x14,
+                (byte) 0x02,
+                (byte) 0x00,
+                (byte) 0x00,
+                (byte) 0x00,
+                (byte) 0x14,
+                (byte) 0x01,
+                (byte) 0x00,
+                (byte) 0x00,
+                (byte) 0x00);
+        Variant unsorted = Variant.from(metadata, data);
+        assertThat(unsorted.objectFieldNames().map(Slice::toStringUtf8)).containsExactly("b", "a");
+        return unsorted;
+    }
+
+    private static void assertRepairedObject(Variant object)
+    {
+        assertThat(object.objectFieldNames().map(Slice::toStringUtf8)).containsExactly("a", "b");
+        assertThat(object.getObjectField(utf8Slice("a")).orElseThrow().getInt()).isEqualTo(1);
+        assertThat(object.getObjectField(utf8Slice("b")).orElseThrow().getInt()).isEqualTo(2);
     }
 
     private static Metadata falselySorted(Metadata metadata)
