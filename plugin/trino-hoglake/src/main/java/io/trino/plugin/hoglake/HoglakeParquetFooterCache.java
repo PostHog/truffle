@@ -60,7 +60,11 @@ import static java.util.Objects.requireNonNull;
 public final class HoglakeParquetFooterCache
 {
     static final DataSize DEFAULT_CALLER_SCOPED_MAX_SIZE = DataSize.of(64, MEGABYTE);
+    static final DataSize MAX_CALLER_SCOPED_MAX_SIZE = DataSize.of(512, MEGABYTE);
     static final Duration DEFAULT_CALLER_SCOPED_TTL = Duration.ofMinutes(15);
+    private static final long CALLER_SCOPED_HEAP_DIVISOR = 256;
+    private static final long MULTI_SEGMENT_THRESHOLD_BYTES = DataSize.of(64, MEGABYTE).toBytes();
+    private static final int MULTI_SEGMENT_CONCURRENCY_LEVEL = 4;
 
     private final Cache<Key, ParsedFooter> cache;
 
@@ -85,17 +89,43 @@ public final class HoglakeParquetFooterCache
                     .build();
         }
         else {
+            // Guava divides the weight bound among segments. For small bounds (< 64 MiB), keep a
+            // single segment so any footer up to the whole bound can be retained. At >= 64 MiB,
+            // 4 segments keep each segment >= 16 MiB (above maxFooterReadSize = 15 MiB) while
+            // reducing lock contention across concurrent worker drivers.
+            int concurrencyLevel = maxSizeBytes >= MULTI_SEGMENT_THRESHOLD_BYTES ? MULTI_SEGMENT_CONCURRENCY_LEVEL : 1;
             EvictableCacheBuilder<Key, ParsedFooter> builder = EvictableCacheBuilder.newBuilder()
                     .maximumWeight(maxSizeBytes)
-                    // Guava divides the weight bound among segments; a single segment makes the
-                    // bound apply to the cache as a whole, so any footer up to it can be kept.
-                    // Contention is low: a worker loads each file's footer once.
-                    .concurrencyLevel(1)
+                    .concurrencyLevel(concurrencyLevel)
                     .weigher((Key _, ParsedFooter footer) -> footer.weight())
                     .recordStats();
             expireAfterWrite.ifPresent(builder::expireAfterWrite);
             this.cache = builder.build();
         }
+    }
+
+    /**
+     * Scales the default caller-scoped footer cache with the JVM heap so large
+     * workers retain full wide-scan working sets (up to 512 MiB of serialized
+     * footer weight) while small JVMs keep the 64 MiB floor.
+     */
+    static DataSize defaultCallerScopedMaxSize()
+    {
+        return defaultCallerScopedMaxSize(Runtime.getRuntime().maxMemory());
+    }
+
+    @VisibleForTesting
+    static DataSize defaultCallerScopedMaxSize(long maxHeapBytes)
+    {
+        if (maxHeapBytes <= 0 || maxHeapBytes == Long.MAX_VALUE) {
+            return DEFAULT_CALLER_SCOPED_MAX_SIZE;
+        }
+        long scaledBytes = maxHeapBytes / CALLER_SCOPED_HEAP_DIVISOR;
+        long clampedBytes = Math.clamp(
+                scaledBytes,
+                DEFAULT_CALLER_SCOPED_MAX_SIZE.toBytes(),
+                MAX_CALLER_SCOPED_MAX_SIZE.toBytes());
+        return DataSize.ofBytes(clampedBytes);
     }
 
     void invalidateAll()

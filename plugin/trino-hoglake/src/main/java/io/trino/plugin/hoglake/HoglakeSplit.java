@@ -212,11 +212,10 @@ public record HoglakeSplit(
     }
 
     /**
-     * The key the split manager obtained from the filesystem's
-     * {@code SplitAffinityProvider}: present only when the catalog caches
-     * filesystem data, so that the same byte range of the same file is
-     * preferably scheduled on the worker whose cache holds it. Empty for an
-     * uncached catalog, which leaves scheduling unconstrained.
+     * Scheduling affinity key for this split: the caching filesystem's range
+     * key when filesystem caching is enabled, or the file path on wide scans
+     * so repeat queries and multi-split files share worker Parquet footer
+     * caches. Empty on narrow uncached scans to keep scheduling unconstrained.
      */
     @Override
     public Optional<String> getAffinityKey()

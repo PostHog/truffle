@@ -319,6 +319,35 @@ class TestHoglakeParquetFooterCache
         assertThat(cache.contains(keyB)).isFalse();
     }
 
+    @Test
+    void defaultCallerScopedMaxSizeScalesWithHeapWithinBounds()
+    {
+        long gib = 1024L * 1024L * 1024L;
+        long mib = 1024L * 1024L;
+
+        assertThat(HoglakeParquetFooterCache.defaultCallerScopedMaxSize(0).toBytes()).isEqualTo(64 * mib);
+        assertThat(HoglakeParquetFooterCache.defaultCallerScopedMaxSize(Long.MAX_VALUE).toBytes()).isEqualTo(64 * mib);
+        assertThat(HoglakeParquetFooterCache.defaultCallerScopedMaxSize(4 * gib).toBytes()).isEqualTo(64 * mib);
+        assertThat(HoglakeParquetFooterCache.defaultCallerScopedMaxSize(20 * gib).toBytes()).isEqualTo(80 * mib);
+        assertThat(HoglakeParquetFooterCache.defaultCallerScopedMaxSize(88 * gib).toBytes()).isEqualTo(352 * mib);
+        assertThat(HoglakeParquetFooterCache.defaultCallerScopedMaxSize(288 * gib).toBytes()).isEqualTo(512 * mib);
+    }
+
+    @Test
+    void multiSegmentCacheRetainsMaxFooterSizedEntries()
+            throws IOException
+    {
+        // At 64 MiB with 4 segments, each segment holds 16 MiB (> 15 MiB maxFooterReadSize).
+        int fifteenMib = 15 * 1024 * 1024;
+        HoglakeParquetFooterCache cache = new HoglakeParquetFooterCache(HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_MAX_SIZE);
+        AtomicInteger loads = new AtomicInteger();
+        Key key = new Key("s3://bucket/wide-footer.parquet", 671_000_000L, 1L);
+
+        assertThat(cache.get(key, () -> footer(loads, fifteenMib)).hit()).isFalse();
+        assertThat(cache.get(key, () -> footer(loads, fifteenMib)).hit()).isTrue();
+        assertThat(loads).hasValue(1);
+    }
+
     private static ParsedFooter footer(AtomicInteger loads, int weight)
     {
         loads.incrementAndGet();
