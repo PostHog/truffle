@@ -15,6 +15,8 @@ package io.trino.plugin.hoglake;
 
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ListMultimap;
+import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.blob.cache.memory.MemoryBlobCache;
 import io.trino.blob.cache.memory.MemoryBlobCacheConfig;
@@ -28,6 +30,7 @@ import io.trino.filesystem.TrinoInputStream;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.cache.CacheInputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.reader.ChunkedInputStream;
@@ -43,6 +46,8 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.Type;
 import io.trino.spi.variant.Variant;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
@@ -55,6 +60,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -64,10 +70,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Objects.checkFromIndexSize;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -79,6 +89,10 @@ final class TestHoglakeParquetPrefetch
     private static final ParquetReaderOptions NO_MERGE_OPTIONS = ParquetReaderOptions.builder()
             .withSmallFileThreshold(DataSize.ofBytes(0))
             .withMaxMergeDistance(DataSize.ofBytes(0))
+            .build();
+
+    private static final ParquetReaderOptions DEFAULT_MERGE_NO_SMALL_FILE_OPTIONS = ParquetReaderOptions.builder()
+            .withSmallFileThreshold(DataSize.ofBytes(0))
             .build();
 
     @Test
@@ -206,6 +220,119 @@ final class TestHoglakeParquetPrefetch
     }
 
     @Test
+    void perSplitPrefetchLimitAppliesAcrossMultiplePlanReadCalls()
+            throws Exception
+    {
+        byte[] fileBytes = deterministicBytes(20 * 1024);
+        CountDownLatch blockPrefetches = new CountDownLatch(1);
+        CountDownLatch fourStarted = new CountDownLatch(HoglakeParquetDataSource.MAX_PREFETCH_RANGES_PER_SPLIT);
+        AtomicInteger totalBackgroundStarted = new AtomicInteger();
+
+        TrinoInputFile inputFile = new HookedInputFile("s3://bucket/table/two-plans.parquet", fileBytes, (_, _, inputIndex) -> {
+            if (inputIndex > 0) {
+                totalBackgroundStarted.incrementAndGet();
+                fourStarted.countDown();
+                try {
+                    blockPrefetches.await(5, SECONDS);
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+            }
+        });
+
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        try (HoglakeParquetPrefetchExecutor executor = new HoglakeParquetPrefetchExecutor(8, 1024 * 1024);
+                HoglakeParquetDataSource dataSource = new HoglakeParquetDataSource(inputFile, fileBytes.length, NO_MERGE_OPTIONS, executor)) {
+            ListMultimap<String, DiskRange> planA = ArrayListMultimap.create();
+            planA.put("a0", new DiskRange(0, 256));
+            planA.put("a1", new DiskRange(1024, 256));
+            planA.put("a2", new DiskRange(2048, 256));
+            planA.put("a3", new DiskRange(3072, 256));
+
+            ListMultimap<String, DiskRange> planB = ArrayListMultimap.create();
+            planB.put("b0", new DiskRange(5120, 256));
+            planB.put("b1", new DiskRange(6144, 256));
+            planB.put("b2", new DiskRange(7168, 256));
+            planB.put("b3", new DiskRange(8192, 256));
+
+            Map<String, ChunkedInputStream> streamsA = dataSource.planRead(planA, memoryContext);
+            Map<String, ChunkedInputStream> streamsB = dataSource.planRead(planB, memoryContext);
+            try {
+                // Reading a0 fills 3 of the 4 split-wide prefetch slots (a1, a2, a3).
+                assertThat(readAll(streamsA.get("a0"), 256)).isEqualTo(slice(fileBytes, 0, 256));
+                // Reading b0 can only fill 1 remaining split-wide slot (b1), not 3 more.
+                assertThat(readAll(streamsB.get("b0"), 256)).isEqualTo(slice(fileBytes, 5120, 256));
+                assertThat(fourStarted.await(5, SECONDS)).isTrue();
+                assertThat(totalBackgroundStarted.get()).isEqualTo(HoglakeParquetDataSource.MAX_PREFETCH_RANGES_PER_SPLIT);
+                assertThat(executor.reservedBytes()).isEqualTo(HoglakeParquetDataSource.MAX_PREFETCH_RANGES_PER_SPLIT * 256L);
+
+                blockPrefetches.countDown();
+                for (String key : List.of("a1", "a2", "a3")) {
+                    assertThat(readAll(streamsA.get(key), 256)).hasSize(256);
+                }
+                for (String key : List.of("b1", "b2", "b3")) {
+                    assertThat(readAll(streamsB.get(key), 256)).hasSize(256);
+                }
+            }
+            finally {
+                blockPrefetches.countDown();
+                for (ChunkedInputStream stream : streamsA.values()) {
+                    stream.close();
+                }
+                for (ChunkedInputStream stream : streamsB.values()) {
+                    stream.close();
+                }
+            }
+
+            assertThat(memoryContext.getBytes()).isZero();
+            assertThat(executor.availablePermits()).isEqualTo(8);
+            assertThat(executor.reservedBytes()).isZero();
+        }
+    }
+
+    @Test
+    void speculativeMemoryPressureDeclinesPrefetchWithoutFailingScan()
+            throws Exception
+    {
+        byte[] fileBytes = deterministicBytes(8192);
+        AtomicInteger bgReads = new AtomicInteger();
+
+        TrinoInputFile inputFile = new HookedInputFile("s3://bucket/table/mem-pressure.parquet", fileBytes, (_, _, inputIndex) -> {
+            if (inputIndex > 0) {
+                bgReads.incrementAndGet();
+            }
+        });
+
+        // Decline all speculative trySetBytes calls while still allowing demanded setBytes reads.
+        AggregatedMemoryContext decliningMemoryContext = new DecliningTrySetAggregatedMemoryContext();
+        try (HoglakeParquetPrefetchExecutor executor = new HoglakeParquetPrefetchExecutor(4, 1024 * 1024);
+                HoglakeParquetDataSource dataSource = new HoglakeParquetDataSource(inputFile, fileBytes.length, NO_MERGE_OPTIONS, executor)) {
+            ListMultimap<String, DiskRange> ranges = ArrayListMultimap.create();
+            ranges.put("c0", new DiskRange(0, 512));
+            ranges.put("c1", new DiskRange(2000, 512));
+
+            Map<String, ChunkedInputStream> streams = dataSource.planRead(ranges, decliningMemoryContext);
+            try {
+                assertThat(readAll(streams.get("c0"), 512)).isEqualTo(slice(fileBytes, 0, 512));
+                assertThat(readAll(streams.get("c1"), 512)).isEqualTo(slice(fileBytes, 2000, 512));
+            }
+            finally {
+                for (ChunkedInputStream stream : streams.values()) {
+                    stream.close();
+                }
+            }
+
+            assertThat(bgReads.get()).isZero();
+            assertThat(dataSource.getReadBytes()).isEqualTo(2 * 512L);
+            assertThat(decliningMemoryContext.getBytes()).isZero();
+            assertThat(executor.availablePermits()).isEqualTo(4);
+            assertThat(executor.reservedBytes()).isZero();
+        }
+    }
+
+    @Test
     void saturationFallsBackSynchronouslyWithoutDeadlock()
             throws Exception
     {
@@ -297,24 +424,41 @@ final class TestHoglakeParquetPrefetch
     }
 
     @Test
-    void closeCancelsInFlightPrefetchAndReleasesResources()
+    void cancelledRunningPrefetchKeepsBytesReservedUntilWorkerExits()
             throws Exception
     {
         byte[] fileBytes = deterministicBytes(8192);
         CountDownLatch prefetchStarted = new CountDownLatch(1);
-        CountDownLatch prefetchInterrupted = new CountDownLatch(1);
+        CountDownLatch allowWorkerExit = new CountDownLatch(1);
 
-        TrinoInputFile inputFile = new HookedInputFile("s3://bucket/table/cancel.parquet", fileBytes, (position, _, inputIndex) -> {
+        TrinoInputFile inputFile = new HookedInputFile("s3://bucket/table/cancel-running.parquet", fileBytes, (position, _, inputIndex) -> {
             if (inputIndex > 0 && position == 2000) {
                 prefetchStarted.countDown();
+                // Simulate a non-interruptible native read still holding its buffer after cancel().
+                boolean interrupted = false;
                 try {
-                    Thread.sleep(30_000);
+                    while (!allowWorkerExit.await(5, SECONDS)) {
+                        // wait until released by test
+                    }
                 }
-                catch (InterruptedException e) {
-                    prefetchInterrupted.countDown();
-                    Thread.currentThread().interrupt();
-                    throw new IOException("Cancelled", e);
+                catch (InterruptedException _) {
+                    interrupted = true;
+                    while (true) {
+                        try {
+                            allowWorkerExit.await();
+                            break;
+                        }
+                        catch (InterruptedException _) {
+                            // keep waiting until test checks reservedBytes
+                        }
+                    }
                 }
+                finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                throw new IOException("Cancelled");
             }
         });
 
@@ -326,26 +470,121 @@ final class TestHoglakeParquetPrefetch
             ranges.put("c1", new DiskRange(2000, 512));
 
             Map<String, ChunkedInputStream> streams = dataSource.planRead(ranges, memoryContext);
-            // Reading c0 launches the prefetch for c1.
             assertThat(readAll(streams.get("c0"), 512)).isEqualTo(slice(fileBytes, 0, 512));
             assertThat(prefetchStarted.await(5, SECONDS)).isTrue();
             assertThat(executor.reservedBytes()).isEqualTo(512L);
 
-            // Close without ever reading c1.
+            // Cancel while the worker still holds its buffer: bytes MUST stay reserved.
             for (ChunkedInputStream stream : streams.values()) {
                 stream.close();
             }
             dataSource.close();
+            assertThat(executor.reservedBytes()).isEqualTo(512L);
+            assertThat(memoryContext.getBytes()).isZero();
 
-            assertThat(prefetchInterrupted.await(5, SECONDS)).isTrue();
-            // Permit releases inside worker finally block shortly after interrupt.
+            // Once the worker exits, both bytes and permit are released.
+            allowWorkerExit.countDown();
             long deadline = System.nanoTime() + SECONDS.toNanos(5);
-            while (executor.availablePermits() < 4 && System.nanoTime() < deadline) {
+            while ((executor.reservedBytes() > 0 || executor.availablePermits() < 4) && System.nanoTime() < deadline) {
                 Thread.sleep(5);
             }
             assertThat(executor.availablePermits()).isEqualTo(4);
             assertThat(executor.reservedBytes()).isZero();
+        }
+    }
+
+    @Test
+    void discardedCompletedPrefetchCountsTowardPhysicalReadBytes()
+            throws Exception
+    {
+        byte[] fileBytes = deterministicBytes(8192);
+        CountDownLatch prefetchFinished = new CountDownLatch(1);
+
+        TrinoInputFile inputFile = new HookedInputFile("s3://bucket/table/discarded.parquet", fileBytes, (position, _, inputIndex) -> {
+            if (inputIndex > 0 && position == 2000) {
+                prefetchFinished.countDown();
+            }
+        });
+
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        try (HoglakeParquetPrefetchExecutor executor = new HoglakeParquetPrefetchExecutor(4, 1024 * 1024);
+                HoglakeParquetDataSource dataSource = new HoglakeParquetDataSource(inputFile, fileBytes.length, NO_MERGE_OPTIONS, executor)) {
+            ListMultimap<String, DiskRange> ranges = ArrayListMultimap.create();
+            ranges.put("c0", new DiskRange(0, 512));
+            ranges.put("c1", new DiskRange(2000, 512));
+
+            Map<String, ChunkedInputStream> streams = dataSource.planRead(ranges, memoryContext);
+            assertThat(readAll(streams.get("c0"), 512)).isEqualTo(slice(fileBytes, 0, 512));
+            assertThat(prefetchFinished.await(5, SECONDS)).isTrue();
+
+            // Wait for background task to finish incrementing backgroundReadBytes.
+            long deadline = System.nanoTime() + SECONDS.toNanos(5);
+            while (dataSource.getReadBytes() < 1024L && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertThat(dataSource.getReadBytes()).isEqualTo(1024L);
+
+            // Discard c1 without reading it: bytes remain counted and resources release cleanly.
+            for (ChunkedInputStream stream : streams.values()) {
+                stream.close();
+            }
+            assertThat(dataSource.getReadBytes()).isEqualTo(1024L);
             assertThat(memoryContext.getBytes()).isZero();
+            assertThat(executor.reservedBytes()).isZero();
+        }
+    }
+
+    @Test
+    void executorCloseUnblocksQueuedAwaiterAndReleasesReservations()
+            throws Exception
+    {
+        CountDownLatch runningStarted = new CountDownLatch(1);
+        CountDownLatch releaseRunning = new CountDownLatch(1);
+        HoglakeParquetPrefetchExecutor executor = new HoglakeParquetPrefetchExecutor(2, 1024 * 1024);
+        try {
+            // Submit a task that occupies the pool, then close() before awaiting.
+            HoglakeParquetPrefetchExecutor.PrefetchHandle handle = executor.trySubmit(512, () -> {
+                runningStarted.countDown();
+                try {
+                    releaseRunning.await(5, SECONDS);
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted", e);
+                }
+                return new byte[512];
+            }).orElseThrow();
+            assertThat(runningStarted.await(5, SECONDS)).isTrue();
+
+            AtomicReference<Throwable> awaitFailure = new AtomicReference<>();
+            CountDownLatch awaitDone = new CountDownLatch(1);
+            Thread waiter = new Thread(() -> {
+                try {
+                    handle.await();
+                }
+                catch (Throwable t) {
+                    awaitFailure.set(t);
+                }
+                finally {
+                    awaitDone.countDown();
+                }
+            });
+            waiter.start();
+
+            executor.close();
+            releaseRunning.countDown();
+            assertThat(awaitDone.await(5, SECONDS)).isTrue();
+            assertThat(awaitFailure.get()).isInstanceOf(IOException.class);
+            long deadline = System.nanoTime() + SECONDS.toNanos(5);
+            while ((executor.reservedBytes() > 0 || executor.availablePermits() < 2) && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertThat(executor.reservedBytes()).isZero();
+            assertThat(executor.availablePermits()).isEqualTo(2);
+        }
+        finally {
+            releaseRunning.countDown();
+            executor.close();
         }
     }
 
@@ -388,7 +627,7 @@ final class TestHoglakeParquetPrefetch
     }
 
     @Test
-    void unshreddedVariantUnderPredicateIsNotPrefetchedWhenLazyBlockNotLoaded()
+    void unshreddedVariantUnderPredicateIsNeitherMergedNorPrefetchedWhenLazyBlockNotLoaded()
             throws Exception
     {
         int rowCount = 200;
@@ -420,13 +659,21 @@ final class TestHoglakeParquetPrefetch
         TupleDomain<HoglakeColumnHandle> predicate = TupleDomain.withColumnDomains(Map.of(
                 keyCol, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 0L)), false)));
 
-        TrinoFileSystemFactory fileSystemFactory = _ -> new SingleS3FileSystem(path, fileBytes);
+        AtomicLong actualBytesRead = new AtomicLong();
+        AtomicInteger actualBgReads = new AtomicInteger();
+        TrinoFileSystemFactory fileSystemFactory = _ -> new SingleS3FileSystem(path, fileBytes, (_, length, inputIndex) -> {
+            actualBytesRead.addAndGet(length);
+            if (inputIndex > 0) {
+                actualBgReads.incrementAndGet();
+            }
+        });
         try (HoglakeParquetPrefetchExecutor executor = new HoglakeParquetPrefetchExecutor(4, 16 * 1024 * 1024)) {
-            HoglakePageSourceProvider provider = new HoglakePageSourceProvider(fileSystemFactory, NO_MERGE_OPTIONS, executor);
+            // Even with default maxMergeDistance (1 MiB), unshredded VARIANT under predicate must
+            // neither merge into the scalar k read nor be speculatively prefetched.
+            HoglakePageSourceProvider provider = new HoglakePageSourceProvider(fileSystemFactory, DEFAULT_MERGE_NO_SMALL_FILE_OPTIONS, executor);
 
-            long keyOnlyBytes;
+            long keyOnlyActualBytes;
             try (ConnectorPageSource source = open(provider, path, fileBytes.length, rowCount, List.of(keyCol, variantCol), predicate)) {
-                long afterFooter = source.getCompletedBytes();
                 int seen = 0;
                 for (SourcePage page = source.getNextSourcePage(); page != null; page = source.getNextSourcePage()) {
                     Block keyBlock = page.getBlock(0);
@@ -435,19 +682,127 @@ final class TestHoglakeParquetPrefetch
                     }
                 }
                 assertThat(seen).isEqualTo(rowCount);
-                keyOnlyBytes = source.getCompletedBytes() - afterFooter;
+                keyOnlyActualBytes = actualBytesRead.get();
             }
 
-            long bothBytes;
+            actualBytesRead.set(0);
+            long bothActualBytes;
             try (ConnectorPageSource source = open(provider, path, fileBytes.length, rowCount, List.of(keyCol, variantCol), predicate)) {
-                long afterFooter = source.getCompletedBytes();
                 for (SourcePage page = source.getNextSourcePage(); page != null; page = source.getNextSourcePage()) {
                     page.getPage();
                 }
-                bothBytes = source.getCompletedBytes() - afterFooter;
+                bothActualBytes = actualBytesRead.get();
             }
 
-            assertThat(keyOnlyBytes).isLessThan(bothBytes / 4);
+            assertThat(actualBgReads.get()).isZero();
+            assertThat(keyOnlyActualBytes).isLessThan(bothActualBytes / 10);
+            assertThat(executor.availablePermits()).isEqualTo(4);
+            assertThat(executor.reservedBytes()).isZero();
+        }
+    }
+
+    @Test
+    void shreddedVariantUnderPredicateMergesLeavesWithoutSpeculativePrefetch()
+            throws Exception
+    {
+        int rowCount = 200;
+        List<Object> keys = new ArrayList<>(rowCount);
+        List<Object> spacers = new ArrayList<>(rowCount);
+        List<Object> shreddedRows = new ArrayList<>(rowCount);
+        RowType typedFieldA = RowType.from(List.of(
+                RowType.field("value", VARBINARY),
+                RowType.field("typed_value", VARCHAR)));
+        RowType typedFieldB = RowType.from(List.of(
+                RowType.field("value", VARBINARY),
+                RowType.field("typed_value", BIGINT)));
+        RowType typedValueType = RowType.from(List.of(
+                RowType.field("a", typedFieldA),
+                RowType.field("b", typedFieldB)));
+        RowType shreddedType = RowType.from(List.of(
+                RowType.field("metadata", VARBINARY),
+                RowType.field("value", VARBINARY),
+                RowType.field("typed_value", typedValueType)));
+
+        String longA = "a".repeat(256);
+        Slice emptyMetadata = Variant.EMPTY_OBJECT.metadata().toSlice();
+        for (int i = 0; i < rowCount; i++) {
+            keys.add((long) i);
+            spacers.add((long) i * 29);
+            shreddedRows.add(Arrays.asList(
+                    emptyMetadata,
+                    null,
+                    Arrays.asList(
+                            Arrays.asList(null, i + "-" + longA),
+                            Arrays.asList(null, (long) i * 10))));
+        }
+
+        GroupType shreddedParquetType = Types.optionalGroup()
+                .id(2)
+                .required(PrimitiveTypeName.BINARY).named("metadata")
+                .optional(PrimitiveTypeName.BINARY).named("value")
+                .optionalGroup()
+                .requiredGroup()
+                .optional(PrimitiveTypeName.BINARY).named("value")
+                .optional(PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("typed_value")
+                .named("a")
+                .requiredGroup()
+                .optional(PrimitiveTypeName.BINARY).named("value")
+                .optional(PrimitiveTypeName.INT64).named("typed_value")
+                .named("b")
+                .named("typed_value")
+                .named("props");
+
+        Map<List<String>, Type> primitiveTypes = Map.of(
+                List.of("props", "metadata"), VARBINARY,
+                List.of("props", "value"), VARBINARY,
+                List.of("props", "typed_value", "a", "value"), VARBINARY,
+                List.of("props", "typed_value", "a", "typed_value"), VARCHAR,
+                List.of("props", "typed_value", "b", "value"), VARBINARY,
+                List.of("props", "typed_value", "b", "typed_value"), BIGINT);
+
+        byte[] fileBytes = ConnectorTestFixtures.writeParquet(List.of(
+                new FileColumn(Types.required(PrimitiveTypeName.INT64).id(1).named("k"), BIGINT, keys),
+                new FileColumn(Types.required(PrimitiveTypeName.INT64).id(99).named("spacer"), BIGINT, spacers),
+                new FileColumn(shreddedParquetType, shreddedType, shreddedRows, primitiveTypes)));
+
+        String path = "s3://bucket/events/shredded.parquet";
+        HoglakeColumnHandle keyCol = new HoglakeColumnHandle("k", 1, BIGINT, false);
+        HoglakeColumnHandle variantCol = new HoglakeColumnHandle("props", 2, VARIANT, true);
+        TupleDomain<HoglakeColumnHandle> predicate = TupleDomain.withColumnDomains(Map.of(
+                keyCol, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 0L)), false)));
+
+        AtomicInteger rangeReadOps = new AtomicInteger();
+        AtomicLong backgroundBytesRead = new AtomicLong();
+        AtomicLong totalBytesRead = new AtomicLong();
+        TrinoFileSystemFactory fileSystemFactory = _ -> new SingleS3FileSystem(path, fileBytes, (_, length, inputIndex) -> {
+            rangeReadOps.incrementAndGet();
+            totalBytesRead.addAndGet(length);
+            if (inputIndex > 0) {
+                backgroundBytesRead.addAndGet(length);
+            }
+        });
+        try (HoglakeParquetPrefetchExecutor executor = new HoglakeParquetPrefetchExecutor(4, 16 * 1024 * 1024)) {
+            HoglakePageSourceProvider provider = new HoglakePageSourceProvider(fileSystemFactory, DEFAULT_MERGE_NO_SMALL_FILE_OPTIONS, executor);
+
+            // Under a predicate, all 6 shredded VARIANT leaves still merge into 1 single read
+            // (1 scalar k range read + 1 merged VARIANT range read = 2 range reads total)
+            // instead of splitting into per-leaf GETs. Only the small scalar k chunk is eligible
+            // for background prefetch, never the shredded VARIANT chunk.
+            int seen = 0;
+            try (ConnectorPageSource source = open(provider, path, fileBytes.length, rowCount, List.of(keyCol, variantCol), predicate)) {
+                for (SourcePage page = source.getNextSourcePage(); page != null; page = source.getNextSourcePage()) {
+                    Block keyBlock = page.getBlock(0);
+                    Block variantBlock = page.getBlock(1);
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        assertThat(BIGINT.getLong(keyBlock, i)).isEqualTo(seen++);
+                        assertThat(variantBlock.isNull(i)).isFalse();
+                    }
+                }
+            }
+
+            assertThat(seen).isEqualTo(rowCount);
+            assertThat(rangeReadOps.get()).isEqualTo(2);
+            assertThat(backgroundBytesRead.get()).isLessThan(totalBytesRead.get() / 10);
             assertThat(executor.availablePermits()).isEqualTo(4);
             assertThat(executor.reservedBytes()).isZero();
         }
@@ -524,6 +879,68 @@ final class TestHoglakeParquetPrefetch
                 throws IOException;
     }
 
+    private static final class DecliningTrySetAggregatedMemoryContext
+            implements AggregatedMemoryContext
+    {
+        private final AggregatedMemoryContext delegate = newSimpleAggregatedMemoryContext();
+
+        @Override
+        public AggregatedMemoryContext newAggregatedMemoryContext()
+        {
+            return new DecliningTrySetAggregatedMemoryContext();
+        }
+
+        @Override
+        public LocalMemoryContext newLocalMemoryContext(String allocationTag)
+        {
+            LocalMemoryContext local = delegate.newLocalMemoryContext(allocationTag);
+            return new LocalMemoryContext()
+            {
+                @Override
+                public long getBytes()
+                {
+                    return local.getBytes();
+                }
+
+                @Override
+                public ListenableFuture<Void> setBytes(long bytes)
+                {
+                    return local.setBytes(bytes);
+                }
+
+                @Override
+                public ListenableFuture<Void> addBytes(long delta)
+                {
+                    return local.addBytes(delta);
+                }
+
+                @Override
+                public boolean trySetBytes(long bytes)
+                {
+                    return false;
+                }
+
+                @Override
+                public void close()
+                {
+                    local.close();
+                }
+            };
+        }
+
+        @Override
+        public long getBytes()
+        {
+            return delegate.getBytes();
+        }
+
+        @Override
+        public void close()
+        {
+            delegate.close();
+        }
+    }
+
     private static final class HookedInputFile
             implements TrinoInputFile
     {
@@ -559,10 +976,10 @@ final class TestHoglakeParquetPrefetch
 
                 @Override
                 public int readTail(byte[] buffer, int bufferOffset, int maxLength)
-                        throws IOException
                 {
                     int length = Math.min(bytes.length, maxLength);
-                    readFully(bytes.length - length, buffer, bufferOffset, length);
+                    checkFromIndexSize(bufferOffset, length, buffer.length);
+                    System.arraycopy(bytes, bytes.length - length, buffer, bufferOffset, length);
                     return length;
                 }
 
@@ -607,11 +1024,13 @@ final class TestHoglakeParquetPrefetch
     {
         private final String expectedPath;
         private final byte[] bytes;
+        private final ReadHook hook;
 
-        private SingleS3FileSystem(String expectedPath, byte[] bytes)
+        private SingleS3FileSystem(String expectedPath, byte[] bytes, ReadHook hook)
         {
             this.expectedPath = expectedPath;
             this.bytes = bytes;
+            this.hook = hook;
         }
 
         @Override
@@ -624,7 +1043,7 @@ final class TestHoglakeParquetPrefetch
         public TrinoInputFile newInputFile(Location location, long length)
         {
             assertThat(location.toString()).isEqualTo(expectedPath);
-            return new HookedInputFile(location.toString(), bytes, (_, _, _) -> {});
+            return new HookedInputFile(location.toString(), bytes, hook);
         }
 
         @Override

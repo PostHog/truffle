@@ -79,12 +79,9 @@ import static java.util.Objects.requireNonNull;
  * splits that each report nothing.
  *
  * <p>Each split's scheduling affinity comes from the filesystem's
- * {@link SplitAffinityProvider} when the catalog caches filesystem data. When
- * no filesystem cache provider supplies a key and a scan is wide (at least
- * {@link #WIDE_SCAN_FILE_THRESHOLD} files), splits carry the file path as a
- * file-level affinity key so sibling splits of very large files and repeat
- * queries land on the same worker's decoded Parquet footer cache while narrow
- * scans remain unconstrained across every worker.
+ * {@link SplitAffinityProvider}, which the filesystem module binds to a key
+ * provider only when the catalog caches filesystem data and to a no-op
+ * otherwise, so an uncached catalog schedules splits without constraint.
  *
  * <p>The vector's bytes are not fetched at planning: a split describes a
  * worker's job, and the page source reads the vector through the
@@ -120,8 +117,7 @@ public class HoglakeSplitManager
     /**
      * File count threshold above which a scan already has ample file-level
      * parallelism to keep compacted files as single whole-file splits up to
-     * {@link #WIDE_SCAN_MAX_SPLIT_SIZE} and to use file-level affinity keys
-     * for Parquet footer cache locality.
+     * {@link #WIDE_SCAN_MAX_SPLIT_SIZE}.
      */
     static final int WIDE_SCAN_FILE_THRESHOLD = 256;
 
@@ -264,7 +260,6 @@ public class HoglakeSplitManager
     {
         long effectiveMaxSplitSize = effectiveMaxSplitSize(scan, maxSplitSize);
         ImmutableList.Builder<HoglakeSplit> splits = ImmutableList.builder();
-        int fileCount = scan.size();
         for (HoglakeDtos.ScanFile file : scan) {
             HoglakeSplit wholeFile = toSplit(file);
             long fileSizeBytes = wholeFile.fileSizeBytes();
@@ -274,7 +269,7 @@ public class HoglakeSplitManager
                         0,
                         fileSizeBytes,
                         splitWeight(fileSizeBytes, fileMaxSplitSize),
-                        splitAffinityKey(affinityProvider, wholeFile.path(), 0, fileSizeBytes, fileCount)));
+                        affinityProvider.getKey(wholeFile.path(), 0, fileSizeBytes)));
                 continue;
             }
             for (ByteRange range : planRanges(fileSizeBytes, wholeFile.footerSize(), file.dataFile().splitOffsets(), fileMaxSplitSize)) {
@@ -282,34 +277,10 @@ public class HoglakeSplitManager
                         range.start(),
                         range.length(),
                         splitWeight(range.length(), fileMaxSplitSize),
-                        splitAffinityKey(affinityProvider, wholeFile.path(), range.start(), range.length(), fileCount)));
+                        affinityProvider.getKey(wholeFile.path(), range.start(), range.length())));
             }
         }
         return splits.build();
-    }
-
-    /**
-     * Returns the scheduling affinity key for a split. A caching filesystem's
-     * range key always takes precedence; otherwise wide scans (at least
-     * {@link #WIDE_SCAN_FILE_THRESHOLD} files) key on the file path so repeat
-     * queries and multi-split files > 1 GiB share worker footer caches without
-     * constraining narrow scans to a subset of workers.
-     */
-    static Optional<String> splitAffinityKey(
-            SplitAffinityProvider affinityProvider,
-            String path,
-            long start,
-            long length,
-            int fileCount)
-    {
-        Optional<String> providerKey = affinityProvider.getKey(path, start, length);
-        if (providerKey.isPresent()) {
-            return providerKey;
-        }
-        if (fileCount >= WIDE_SCAN_FILE_THRESHOLD) {
-            return Optional.of(path);
-        }
-        return Optional.empty();
     }
 
     /**

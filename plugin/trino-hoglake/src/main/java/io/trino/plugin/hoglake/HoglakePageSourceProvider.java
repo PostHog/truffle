@@ -31,6 +31,7 @@ import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.PrimitiveField;
+import io.trino.parquet.VariantField;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
@@ -598,6 +599,7 @@ public class HoglakePageSourceProvider
         // Reader columns + page adaptations (nulls for unbound columns).
         List<Column> parquetColumns = new ArrayList<>();
         Set<ColumnPath> separatelyPlannedColumns = new HashSet<>();
+        Set<ColumnDescriptor> lazyVariantDescriptors = new HashSet<>();
         List<HoglakePageSource.ColumnAdaptation> adaptations = new ArrayList<>();
         for (int i = 0; i < columns.size(); i++) {
             HoglakeColumnHandle column = columns.get(i);
@@ -618,6 +620,11 @@ public class HoglakePageSourceProvider
                     Field value = constructField(RowType.from(List.of(physicalFields.get(1))), groupColumn).orElseThrow();
                     separatelyPlannedColumns.add(leafPath(metadata));
                     separatelyPlannedColumns.add(leafPath(value));
+                    if (!predicate.isAll()) {
+                        collectPrimitiveDescriptors(typedValue, lazyVariantDescriptors);
+                        collectPrimitiveDescriptors(metadata, lazyVariantDescriptors);
+                        collectPrimitiveDescriptors(value, lazyVariantDescriptors);
+                    }
                     int typedValueChannel = parquetColumns.size();
                     parquetColumns.add(new Column(column.name(), typedValue));
                     parquetColumns.add(new Column(column.name(), metadata));
@@ -631,10 +638,11 @@ public class HoglakePageSourceProvider
                     continue;
                 }
                 Field field = constructField(shredding.physicalType(), groupColumn).orElseThrow();
-                if (!predicate.isAll() && column.variantPathTree().isEmpty()) {
-                    // Keep full VARIANT columns out of merged/prefetched scalar reads when a
-                    // predicate may filter out batches before the lazy block is materialized.
-                    collectLeafPaths(field, separatelyPlannedColumns);
+                if (!predicate.isAll()) {
+                    // Exclude VARIANT column chunks from speculative prefetch when a predicate
+                    // may filter out batches before the lazy block is materialized, while
+                    // preserving normal range merging across adjacent shredded leaves.
+                    collectPrimitiveDescriptors(field, lazyVariantDescriptors);
                 }
                 if (variantPathAssembly) {
                     // The assembler builds only the paths of the column, and reads SQL NULLs itself
@@ -656,10 +664,9 @@ public class HoglakePageSourceProvider
                     readerField(column, lookupColumnByName(messageColumn, parquetField.getName()), split.path()));
             if (field.isPresent()) {
                 if (!predicate.isAll() && column.type().equals(VARIANT)) {
-                    // Plan unshredded VARIANT columns separately under predicates so wide
-                    // variant chunks are neither merged into scalar column reads nor
-                    // prefetched before the filter selects matching rows.
-                    collectLeafPaths(field.get(), separatelyPlannedColumns);
+                    // Exclude native unshredded VARIANT chunks (VariantField metadata + value)
+                    // from speculative prefetch when a predicate may filter out batches.
+                    collectPrimitiveDescriptors(field.get(), lazyVariantDescriptors);
                 }
                 if (HoglakeUnsigned.needsConversion(column)) {
                     adaptations.add(new HoglakePageSource.UnsignedColumn(parquetColumns.size(), column));
@@ -719,6 +726,20 @@ public class HoglakePageSourceProvider
         // The reader charges into the split's one aggregation, alongside the
         // deletion vector's bitmap, so there is a single total to report.
         AggregatedMemoryContext allocation = resources.allocation();
+        if (!lazyVariantDescriptors.isEmpty() && dataSource instanceof HoglakeParquetDataSource hoglakeDataSource && !rowGroups.isEmpty()) {
+            List<HoglakeParquetDataSource.ByteInterval> excluded = new ArrayList<>();
+            for (RowGroupInfo rowGroup : rowGroups) {
+                for (ColumnDescriptor descriptor : lazyVariantDescriptors) {
+                    ColumnChunkMetadata chunk = rowGroup.prunedBlockMetadata().getColumnChunkMetaData(descriptor);
+                    if (chunk != null && chunk.getTotalSize() > 0) {
+                        excluded.add(new HoglakeParquetDataSource.ByteInterval(
+                                chunk.getStartingPos(),
+                                chunk.getStartingPos() + chunk.getTotalSize()));
+                    }
+                }
+            }
+            hoglakeDataSource.setNoPrefetchIntervals(excluded);
+        }
         // The reader appends the file row position of every row as an extra
         // channel when a deletion vector must be applied. That position is
         // the row's original, file-relative ordinal — row-group offsets
@@ -869,21 +890,13 @@ public class HoglakePageSourceProvider
         if (field instanceof PrimitiveField primitive) {
             descriptors.add(primitive.getDescriptor());
         }
+        else if (field instanceof VariantField variant) {
+            collectPrimitiveDescriptors(variant.getMetadata(), descriptors);
+            collectPrimitiveDescriptors(variant.getValue(), descriptors);
+        }
         else if (field instanceof GroupField group) {
             for (Optional<Field> child : group.getChildren()) {
                 child.ifPresent(c -> collectPrimitiveDescriptors(c, descriptors));
-            }
-        }
-    }
-
-    private static void collectLeafPaths(Field field, Set<ColumnPath> paths)
-    {
-        if (field instanceof PrimitiveField primitive) {
-            paths.add(ColumnPath.get(primitive.getDescriptor().getPath()));
-        }
-        else if (field instanceof GroupField group) {
-            for (Optional<Field> child : group.getChildren()) {
-                child.ifPresent(c -> collectLeafPaths(c, paths));
             }
         }
     }

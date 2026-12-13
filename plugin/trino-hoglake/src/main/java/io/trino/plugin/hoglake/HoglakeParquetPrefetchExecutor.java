@@ -19,7 +19,9 @@ import io.airlift.units.DataSize;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -39,12 +41,12 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
- * Worker-wide bounded I/O executor for opportunistic parallel Parquet range
- * prefetching. Admissions are strictly non-blocking: when either the global
- * concurrency semaphore or the global in-flight byte budget is saturated,
- * {@link #trySubmit} immediately returns empty so the caller falls back to a
- * synchronous read on its driver thread without queueing or head-of-line
- * blocking across tenants.
+ * Connector-scoped bounded I/O executor for opportunistic parallel Parquet
+ * range prefetching (shared across both read paths in the multi-tenant shared
+ * connector). Admissions are strictly non-blocking: when either the concurrency
+ * semaphore or the in-flight byte budget is saturated, {@link #trySubmit}
+ * immediately returns empty so the caller falls back to a synchronous read on
+ * its driver thread without queueing or head-of-line blocking across tenants.
  */
 final class HoglakeParquetPrefetchExecutor
         implements AutoCloseable
@@ -58,6 +60,7 @@ final class HoglakeParquetPrefetchExecutor
     private final Semaphore permits;
     private final AtomicLong reservedBytes = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final Set<PrefetchHandle> activeHandles = ConcurrentHashMap.newKeySet();
     private final ExecutorService executor;
 
     HoglakeParquetPrefetchExecutor()
@@ -122,13 +125,22 @@ final class HoglakeParquetPrefetchExecutor
                     return task.read();
                 }
                 finally {
+                    handle.markFinished();
                     handle.releasePermitOnce();
+                    if (handle.isCancelled()) {
+                        handle.releaseBytesOnce();
+                    }
                 }
             });
             handle.setFuture(future);
+            activeHandles.add(handle);
+            if (closed.get()) {
+                handle.cancel();
+                return Optional.empty();
+            }
             return Optional.of(handle);
         }
-        catch (RejectedExecutionException e) {
+        catch (RejectedExecutionException _) {
             handle.releasePermitOnce();
             handle.releaseBytesOnce();
             return Optional.empty();
@@ -144,7 +156,17 @@ final class HoglakeParquetPrefetchExecutor
     public void close()
     {
         if (closed.compareAndSet(false, true)) {
-            executor.shutdownNow();
+            // shutdownNow() drains queued FutureTasks without completing them; cancel
+            // drained futures and tracked handles so drivers blocked in await() wake up
+            // immediately and release their reservations.
+            for (Runnable dropped : executor.shutdownNow()) {
+                if (dropped instanceof Future<?> future) {
+                    future.cancel(false);
+                }
+            }
+            for (PrefetchHandle handle : activeHandles) {
+                handle.cancel();
+            }
         }
     }
 
@@ -201,9 +223,11 @@ final class HoglakeParquetPrefetchExecutor
     {
         private final long rangeBytes;
         private final AtomicBoolean started = new AtomicBoolean();
+        private final AtomicBoolean finished = new AtomicBoolean();
+        private final AtomicBoolean cancelled = new AtomicBoolean();
         private final AtomicBoolean permitReleased = new AtomicBoolean();
         private final AtomicBoolean bytesReleased = new AtomicBoolean();
-        private Future<byte[]> future;
+        private volatile Future<byte[]> future;
 
         private PrefetchHandle(long rangeBytes)
         {
@@ -220,6 +244,16 @@ final class HoglakeParquetPrefetchExecutor
             return started.compareAndSet(false, true);
         }
 
+        private void markFinished()
+        {
+            finished.set(true);
+        }
+
+        private boolean isCancelled()
+        {
+            return cancelled.get();
+        }
+
         private void releasePermitOnce()
         {
             if (permitReleased.compareAndSet(false, true)) {
@@ -230,6 +264,7 @@ final class HoglakeParquetPrefetchExecutor
         private void releaseBytesOnce()
         {
             if (bytesReleased.compareAndSet(false, true)) {
+                activeHandles.remove(this);
                 releaseBytes(rangeBytes);
             }
         }
@@ -239,6 +274,8 @@ final class HoglakeParquetPrefetchExecutor
         {
             try {
                 byte[] result = future.get();
+                // The worker has finished; transfer ownership to the driver's LocalMemoryContext.
+                releaseBytesOnce();
                 if (result == null) {
                     throw new IOException("Parquet range prefetch was cancelled");
                 }
@@ -250,29 +287,36 @@ final class HoglakeParquetPrefetchExecutor
                 throw new InterruptedIOException("Interrupted while waiting for Parquet range prefetch");
             }
             catch (CancellationException e) {
+                cancel();
                 throw new IOException("Parquet range prefetch was cancelled", e);
             }
             catch (ExecutionException e) {
+                releaseBytesOnce();
                 Throwable cause = e.getCause();
                 throwIfInstanceOf(cause, IOException.class);
                 throwIfUnchecked(cause);
                 throw new IOException(cause);
             }
-            finally {
-                // Once awaited, ownership transfers to the driver's LocalMemoryContext
-                // (or is freed on failure), so release the worker-wide speculative budget.
-                releaseBytesOnce();
-            }
         }
 
         void cancel()
         {
-            future.cancel(true);
-            if (started.compareAndSet(false, true)) {
-                // Never entered the task body, so release the permit immediately.
-                releasePermitOnce();
+            cancelled.set(true);
+            Future<byte[]> taskFuture = future;
+            if (taskFuture != null) {
+                taskFuture.cancel(true);
             }
-            releaseBytesOnce();
+            if (started.compareAndSet(false, true)) {
+                // Never entered the task body, so release both permit and bytes immediately.
+                releasePermitOnce();
+                releaseBytesOnce();
+            }
+            else if (finished.get()) {
+                // Worker already exited before observing cancelled == true.
+                releaseBytesOnce();
+            }
+            // Otherwise the worker is still running with its buffer allocated; its finally
+            // block observes cancelled == true and releases bytes when the read exits.
         }
     }
 }

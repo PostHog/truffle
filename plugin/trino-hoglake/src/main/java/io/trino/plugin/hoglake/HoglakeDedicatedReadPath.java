@@ -14,6 +14,7 @@
 package io.trino.plugin.hoglake;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -26,8 +27,6 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoOutputFile;
-import io.trino.filesystem.cache.NoopSplitAffinityProvider;
-import io.trino.filesystem.cache.SplitAffinityProvider;
 import io.trino.plugin.hoglake.HoglakeReadSessionContext.StorageGrant;
 import io.trino.plugin.hoglake.HoglakeReadSessionContext.StorageSession;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
@@ -1155,12 +1154,10 @@ final class HoglakeDedicatedReadPath
         }
     }
 
-    private static final SplitAffinityProvider NOOP_AFFINITY = new NoopSplitAffinityProvider();
-
-    private static List<HoglakeSplit> toLocalSplits(List<HoglakeDtos.ScanFile> scanFiles, long maxSplitSize)
+    @VisibleForTesting
+    static List<HoglakeSplit> toLocalSplits(List<HoglakeDtos.ScanFile> scanFiles, long maxSplitSize)
     {
         long effectiveMaxSplitSize = HoglakeSplitManager.effectiveMaxSplitSize(scanFiles, maxSplitSize);
-        int fileCount = scanFiles.size();
         ImmutableList.Builder<HoglakeSplit> splits = ImmutableList.builder();
         for (HoglakeDtos.ScanFile file : scanFiles) {
             HoglakeDtos.DataFile dataFile = file.dataFile();
@@ -1195,7 +1192,7 @@ final class HoglakeDedicatedReadPath
                         0,
                         fileSizeBytes,
                         HoglakeSplitManager.splitWeight(fileSizeBytes, fileMaxSplitSize),
-                        HoglakeSplitManager.splitAffinityKey(NOOP_AFFINITY, dataFile.path(), 0, fileSizeBytes, fileCount)));
+                        Optional.empty()));
                 continue;
             }
             for (HoglakeSplitManager.ByteRange range : HoglakeSplitManager.planRanges(fileSizeBytes, footerSize, dataFile.splitOffsets(), fileMaxSplitSize)) {
@@ -1203,7 +1200,7 @@ final class HoglakeDedicatedReadPath
                         range.start(),
                         range.length(),
                         HoglakeSplitManager.splitWeight(range.length(), fileMaxSplitSize),
-                        HoglakeSplitManager.splitAffinityKey(NOOP_AFFINITY, dataFile.path(), range.start(), range.length(), fileCount)));
+                        Optional.empty()));
             }
         }
         return splits.build();

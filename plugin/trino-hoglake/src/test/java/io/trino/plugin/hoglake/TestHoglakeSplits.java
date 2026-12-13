@@ -378,7 +378,7 @@ class TestHoglakeSplits
     }
 
     @Test
-    void wideScanWidensDefaultSplitTargetToOneGigabyteAndAddsFileAffinity()
+    void wideScanWidensDefaultSplitTargetToOneGigabyteWithoutConstrainingAffinity()
     {
         long mb = DataSize.of(1, MEGABYTE).toBytes();
         long gb = DataSize.of(1, GIGABYTE).toBytes();
@@ -394,7 +394,8 @@ class TestHoglakeSplits
                 .hasSize((HoglakeSplitManager.WIDE_SCAN_FILE_THRESHOLD - 1) * 3)
                 .allSatisfy(split -> assertThat(split.getAffinityKey()).isEmpty());
 
-        // At threshold (256 files of 671MB, including DV files): widens to 1GB whole-file splits with file affinity.
+        // At threshold (256 files of 671MB, including DV files): widens to 1GB whole-file splits
+        // while leaving uncached scheduling unconstrained across workers.
         HoglakeDtos.DeleteFile firstFileDelete = new HoglakeDtos.DeleteFile(200, 100, "s3://lake/t/file_0.dv", "puffin-dv", 3, 64, 4);
         List<HoglakeDtos.ScanFile> wideScan = IntStream.range(0, HoglakeSplitManager.WIDE_SCAN_FILE_THRESHOLD)
                 .mapToObj(i -> new HoglakeDtos.ScanFile(
@@ -407,14 +408,23 @@ class TestHoglakeSplits
         assertThat(wideSplits).hasSize(HoglakeSplitManager.WIDE_SCAN_FILE_THRESHOLD);
         assertThat(wideSplits).allSatisfy(split -> {
             assertThat(split.wholeFile()).isTrue();
-            assertThat(split.getAffinityKey()).contains(split.path());
+            assertThat(split.getAffinityKey()).isEmpty();
         });
 
-        // Caching filesystem affinity keys still take precedence over file-level fallback.
+        // Dedicated read path split planning applies the exact same wide-scan widening.
+        List<HoglakeSplit> dedicatedWideSplits = HoglakeDedicatedReadPath.toLocalSplits(wideScan, defaultTarget);
+        assertThat(dedicatedWideSplits).hasSize(HoglakeSplitManager.WIDE_SCAN_FILE_THRESHOLD);
+        assertThat(dedicatedWideSplits).allSatisfy(split -> {
+            assertThat(split.wholeFile()).isTrue();
+            assertThat(split.recordCount()).isNegative();
+            assertThat(split.getAffinityKey()).isEmpty();
+        });
+
+        // Caching filesystem affinity keys are preserved on wide scans.
         assertThat(HoglakeSplitManager.toSplits(wideScan, defaultTarget, new CacheSplitAffinityProvider()))
                 .allSatisfy(split -> assertThat(split.getAffinityKey()).contains(split.path() + ":0:" + compactedFileSize));
 
-        // Files larger than 1GB on a wide scan still split at 1GB, sharing one file-level affinity key.
+        // Files larger than 1GB on a wide scan still split at 1GB with unconstrained affinity.
         List<HoglakeDtos.ScanFile> wideWithMultiGb = IntStream.range(0, HoglakeSplitManager.WIDE_SCAN_FILE_THRESHOLD)
                 .mapToObj(i -> new HoglakeDtos.ScanFile(
                         numberedFile(i, i == 0 ? (long) (1.5 * gb) : compactedFileSize, List.of()),
@@ -425,7 +435,7 @@ class TestHoglakeSplits
                 .toList();
         assertThat(firstFileSplits).hasSize(2);
         assertContiguousCover(firstFileSplits, (long) (1.5 * gb));
-        assertThat(firstFileSplits).allSatisfy(split -> assertThat(split.getAffinityKey()).contains("s3://lake/t/file_0.parquet"));
+        assertThat(firstFileSplits).allSatisfy(split -> assertThat(split.getAffinityKey()).isEmpty());
 
         // Explicit non-default max_split_size overrides are never widened.
         long explicitTarget = 128 * mb;

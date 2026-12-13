@@ -24,6 +24,7 @@ import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.parquet.AbstractParquetDataSource;
 import io.trino.parquet.ChunkReader;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSource;
@@ -42,6 +43,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -58,14 +60,16 @@ import static java.util.Objects.requireNonNull;
  * ParquetDataSource over a {@link TrinoInputFile} with optional bounded
  * sliding-window prefetching of non-adjacent merged {@link DiskRange}s.
  *
- * <p>When a {@link HoglakeParquetPrefetchExecutor} is supplied and a planned
- * read spans multiple merged ranges, the first range requested by the driver is
- * read synchronously while up to {@link #MAX_PREFETCH_RANGES_PER_SPLIT} upcoming
- * ranges (within {@link #MAX_PREFETCH_RANGE_BYTES} each and
- * {@link #MAX_PREFETCH_BYTES_PER_SPLIT} per split) are fetched in parallel on
- * independent {@link TrinoInput} handles. All {@link LocalMemoryContext}
- * reservations and read-byte/time accounting happen strictly on the driver
- * thread.
+ * <p>Range splitting and merging mirror {@link AbstractParquetDataSource}.
+ * When a {@link HoglakeParquetPrefetchExecutor} is supplied and a planned read
+ * spans multiple merged ranges, the first range requested by the driver is read
+ * synchronously while up to {@link #MAX_PREFETCH_RANGES_PER_SPLIT} upcoming
+ * ranges across the split (within {@link #MAX_PREFETCH_RANGE_BYTES} each and
+ * {@link #MAX_PREFETCH_BYTES_PER_SPLIT} total across all live {@code planRead}
+ * calls on this data source) are fetched in parallel on independent
+ * {@link TrinoInput} handles. Speculative reservations use
+ * {@link LocalMemoryContext#trySetBytes(long)} strictly on the driver thread so
+ * memory pressure declines prefetch without failing the scan.
  */
 public class HoglakeParquetDataSource
         implements ParquetDataSource
@@ -84,9 +88,13 @@ public class HoglakeParquetDataSource
     private final ParquetReaderOptions options;
     private final HoglakeParquetPrefetchExecutor prefetchExecutor;
     private final Set<PrefetchHandle> activeHandles = ConcurrentHashMap.newKeySet();
+    private final AtomicLong backgroundReadBytes = new AtomicLong();
 
     private volatile boolean closed;
     // Accessed strictly on the driver thread.
+    private List<ByteInterval> noPrefetchIntervals = List.of();
+    private int splitInFlightCount;
+    private long splitInFlightBytes;
     private long readTimeNanos;
     private long readBytes;
 
@@ -111,6 +119,16 @@ public class HoglakeParquetDataSource
         this.input = file.newInput();
     }
 
+    /**
+     * Marks file byte intervals (for example, lazy VARIANT column chunks under
+     * a predicate) as ineligible for speculative background prefetching. These
+     * ranges still merge normally when read synchronously on demand.
+     */
+    void setNoPrefetchIntervals(List<ByteInterval> intervals)
+    {
+        this.noPrefetchIntervals = List.copyOf(requireNonNull(intervals, "intervals is null"));
+    }
+
     @Override
     public ParquetDataSourceId getId()
     {
@@ -120,7 +138,7 @@ public class HoglakeParquetDataSource
     @Override
     public long getReadBytes()
     {
-        return readBytes;
+        return readBytes + backgroundReadBytes.get();
     }
 
     @Override
@@ -251,7 +269,8 @@ public class HoglakeParquetDataSource
 
         ImmutableListMultimap.Builder<K, ChunkReader> slices = ImmutableListMultimap.builder();
         for (DiskRange mergedRange : mergedRanges) {
-            ReferenceCountedReader mergedRangeLoader = new ReferenceCountedReader(mergedRange, memoryContext, window);
+            boolean prefetchEligible = window != null && isPrefetchEligible(mergedRange);
+            ReferenceCountedReader mergedRangeLoader = new ReferenceCountedReader(mergedRange, memoryContext, window, prefetchEligible);
             if (window != null) {
                 window.add(mergedRangeLoader);
             }
@@ -294,6 +313,30 @@ public class HoglakeParquetDataSource
         return sliceStreams;
     }
 
+    private boolean isPrefetchEligible(DiskRange range)
+    {
+        long length = range.length();
+        if (length <= 0 || length > MAX_PREFETCH_RANGE_BYTES) {
+            return false;
+        }
+        return !overlapsNoPrefetchInterval(range);
+    }
+
+    private boolean overlapsNoPrefetchInterval(DiskRange range)
+    {
+        if (noPrefetchIntervals.isEmpty()) {
+            return false;
+        }
+        long start = range.offset();
+        long end = range.end();
+        for (ByteInterval excluded : noPrefetchIntervals) {
+            if (start < excluded.end() && end > excluded.start()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private <K> ListMultimap<K, ChunkReader> readLargeDiskRanges(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext)
     {
         if (diskRanges.isEmpty()) {
@@ -301,12 +344,12 @@ public class HoglakeParquetDataSource
         }
         ImmutableListMultimap.Builder<K, ChunkReader> slices = ImmutableListMultimap.builder();
         for (Entry<K, DiskRange> entry : diskRanges.entries()) {
-            slices.put(entry.getKey(), new ReferenceCountedReader(entry.getValue(), memoryContext, null));
+            slices.put(entry.getKey(), new ReferenceCountedReader(entry.getValue(), memoryContext, null, false));
         }
         return slices.build();
     }
 
-    private static List<DiskRange> mergeAdjacentDiskRanges(Collection<DiskRange> diskRanges, DataSize maxMergeDistance, DataSize maxReadSize)
+    private List<DiskRange> mergeAdjacentDiskRanges(Collection<DiskRange> diskRanges, DataSize maxMergeDistance, DataSize maxReadSize)
     {
         List<DiskRange> ranges = new ArrayList<>(diskRanges);
         ranges.sort(comparingLong(DiskRange::offset));
@@ -316,8 +359,10 @@ public class HoglakeParquetDataSource
 
         ImmutableList.Builder<DiskRange> result = ImmutableList.builder();
         DiskRange last = ranges.get(0);
+        boolean lastExcluded = overlapsNoPrefetchInterval(last);
         for (int i = 1; i < ranges.size(); i++) {
             DiskRange current = ranges.get(i);
+            boolean currentExcluded = overlapsNoPrefetchInterval(current);
             DiskRange merged = null;
             boolean blockTooLong = false;
             try {
@@ -326,12 +371,15 @@ public class HoglakeParquetDataSource
             catch (ArithmeticException _) {
                 blockTooLong = true;
             }
-            if (!blockTooLong && merged.length() <= maxReadSizeBytes && last.end() + maxMergeDistanceBytes >= current.offset()) {
+            // Keep lazy excluded intervals (e.g. VARIANT under predicates) from merging
+            // into eager scalar reads while still allowing adjacent excluded leaves to merge.
+            if (!blockTooLong && lastExcluded == currentExcluded && merged.length() <= maxReadSizeBytes && last.end() + maxMergeDistanceBytes >= current.offset()) {
                 last = merged;
             }
             else {
                 result.add(last);
                 last = current;
+                lastExcluded = currentExcluded;
             }
         }
         result.add(last);
@@ -351,19 +399,30 @@ public class HoglakeParquetDataSource
         try (TrinoInput prefetchInput = file.newInput()) {
             prefetchInput.readFully(range.offset(), buffer, 0, length);
         }
+        // Account for completed background I/O immediately so physical bytes are
+        // counted exactly once even if this prefetch is later discarded on free/close.
+        backgroundReadBytes.addAndGet(length);
         return buffer;
     }
 
+    record ByteInterval(long start, long end)
+    {
+        ByteInterval
+        {
+            checkArgument(start >= 0, "start is negative: %s", start);
+            checkArgument(end >= start, "end %s is before start %s", end, start);
+        }
+    }
+
     /**
-     * Per-planRead sliding window of opportunistic background prefetches.
-     * Accessed strictly on the driver thread.
+     * Per-planRead sliding window that shares split-wide in-flight counters on
+     * the enclosing {@link HoglakeParquetDataSource}. Accessed strictly on the
+     * driver thread.
      */
     private final class PrefetchWindow
     {
         private final List<ReferenceCountedReader> readers;
         private int nextScanIndex;
-        private int inFlightCount;
-        private long inFlightBytes;
 
         private PrefetchWindow(int expectedSize)
         {
@@ -383,32 +442,29 @@ public class HoglakeParquetDataSource
             while (nextScanIndex < readers.size() && readers.get(nextScanIndex).isDoneForPrefetch()) {
                 nextScanIndex++;
             }
-            for (int i = nextScanIndex; i < readers.size() && inFlightCount < MAX_PREFETCH_RANGES_PER_SPLIT; i++) {
+            for (int i = nextScanIndex; i < readers.size() && splitInFlightCount < MAX_PREFETCH_RANGES_PER_SPLIT; i++) {
                 ReferenceCountedReader candidate = readers.get(i);
                 if (!candidate.canStartPrefetch()) {
                     continue;
                 }
                 long length = candidate.rangeLength();
-                if (length <= 0 || length > MAX_PREFETCH_RANGE_BYTES) {
-                    continue;
-                }
-                if (inFlightBytes + length > MAX_PREFETCH_BYTES_PER_SPLIT) {
+                if (splitInFlightBytes + length > MAX_PREFETCH_BYTES_PER_SPLIT) {
                     break;
                 }
                 if (!candidate.tryStartPrefetch()) {
-                    // Worker-wide pool or global byte budget is saturated; stop
-                    // trying further ranges and let the driver proceed synchronously.
+                    // Query memory context, pool permits, or global byte budget is
+                    // saturated; stop trying further ranges and proceed synchronously.
                     break;
                 }
-                inFlightCount++;
-                inFlightBytes += length;
+                splitInFlightCount++;
+                splitInFlightBytes += length;
             }
         }
 
         private void onPrefetchCompleted(long length)
         {
-            inFlightCount--;
-            inFlightBytes -= length;
+            splitInFlightCount--;
+            splitInFlightBytes -= length;
         }
     }
 
@@ -418,17 +474,23 @@ public class HoglakeParquetDataSource
         private final DiskRange range;
         private final LocalMemoryContext readerMemoryUsage;
         private final PrefetchWindow window;
+        private final boolean prefetchEligible;
         private Slice data;
         private int referenceCount = 1;
         private boolean readingSync;
         private PrefetchHandle prefetchHandle;
 
-        private ReferenceCountedReader(DiskRange range, AggregatedMemoryContext memoryContext, PrefetchWindow window)
+        private ReferenceCountedReader(
+                DiskRange range,
+                AggregatedMemoryContext memoryContext,
+                PrefetchWindow window,
+                boolean prefetchEligible)
         {
             this.range = range;
             checkArgument(range.length() <= MAX_ARRAY_SIZE, "Cannot read range bigger than %s but got %s", MAX_ARRAY_SIZE, range);
             this.readerMemoryUsage = memoryContext.newLocalMemoryContext(ReferenceCountedReader.class.getSimpleName());
             this.window = window;
+            this.prefetchEligible = prefetchEligible;
         }
 
         private void addReference()
@@ -444,18 +506,22 @@ public class HoglakeParquetDataSource
 
         private boolean isDoneForPrefetch()
         {
-            return data != null || referenceCount == 0 || prefetchHandle != null;
+            return !prefetchEligible || data != null || referenceCount == 0 || prefetchHandle != null;
         }
 
         private boolean canStartPrefetch()
         {
-            return referenceCount > 0 && data == null && prefetchHandle == null && !readingSync;
+            return prefetchEligible && referenceCount > 0 && data == null && prefetchHandle == null && !readingSync;
         }
 
         private boolean tryStartPrefetch()
         {
             long length = range.length();
-            readerMemoryUsage.setBytes(length);
+            // Use trySetBytes so speculative lookahead never throws EXCEEDED_LOCAL_MEMORY_LIMIT
+            // on a query that still has room for its demanded synchronous read.
+            if (!readerMemoryUsage.trySetBytes(length)) {
+                return false;
+            }
             Optional<PrefetchHandle> submitted;
             try {
                 submitted = prefetchExecutor.trySubmit(length, () -> readRangeInBackground(range));
@@ -505,7 +571,6 @@ public class HoglakeParquetDataSource
                     throw t;
                 }
                 readTimeNanos += System.nanoTime() - waitStart;
-                readBytes += buffer.length;
                 data = Slices.wrappedBuffer(buffer);
                 window.scheduleAhead();
                 return data;
