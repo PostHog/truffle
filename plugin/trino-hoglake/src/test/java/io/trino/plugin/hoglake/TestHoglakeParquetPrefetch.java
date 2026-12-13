@@ -44,6 +44,7 @@ import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.variant.Variant;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Types;
@@ -401,7 +402,7 @@ final class TestHoglakeParquetPrefetch
             variants.add(Variant.ofString(i + "-" + bigPayload));
         }
 
-        org.apache.parquet.schema.GroupType variantParquetType = Types.optionalGroup()
+        GroupType variantParquetType = Types.optionalGroup()
                 .as(LogicalTypeAnnotation.variantType((byte) 1))
                 .id(2)
                 .required(PrimitiveTypeName.BINARY).named("metadata")
