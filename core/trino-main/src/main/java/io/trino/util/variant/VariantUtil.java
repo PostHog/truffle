@@ -13,12 +13,11 @@
  */
 package io.trino.util.variant;
 
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.core.io.NumberOutput;
+import com.google.common.base.Utf8;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
-import io.airlift.slice.SliceOutput;
 import io.trino.operator.scalar.time.TimeOperators;
 import io.trino.operator.scalar.timestamp.VarcharToTimestampCast;
 import io.trino.operator.scalar.timestamptz.VarcharToTimestampWithTimeZoneCast;
@@ -67,23 +66,21 @@ import io.trino.type.UnknownType;
 import io.trino.type.UuidOperators;
 import io.trino.type.VarcharOperators;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
-import static com.fasterxml.jackson.core.JsonFactory.Feature.CANONICALIZE_FIELD_NAMES;
-import static com.fasterxml.jackson.core.json.JsonWriteFeature.COMBINE_UNICODE_SURROGATES_IN_UTF8;
-import static com.fasterxml.jackson.core.json.JsonWriteFeature.ESCAPE_NON_ASCII;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.slice.Slices.utf8Slice;
-import static io.trino.plugin.base.util.JsonUtils.jsonFactoryBuilder;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
@@ -117,28 +114,44 @@ import static io.trino.spi.type.VarcharType.UNBOUNDED_LENGTH;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.spi.variant.Header.BasicType.PRIMITIVE;
 import static io.trino.spi.variant.Header.PrimitiveType.BINARY;
+import static io.trino.spi.variant.Header.arrayFieldOffsetSize;
+import static io.trino.spi.variant.Header.arrayIsLarge;
+import static io.trino.spi.variant.Header.getBasicType;
+import static io.trino.spi.variant.Header.getPrimitiveType;
+import static io.trino.spi.variant.Header.objectFieldIdSize;
+import static io.trino.spi.variant.Header.objectFieldOffsetSize;
+import static io.trino.spi.variant.Header.objectIsLarge;
+import static io.trino.spi.variant.Header.shortStringLength;
+import static io.trino.spi.variant.VariantUtils.readOffset;
 import static io.trino.type.BooleanOperators.castToVarchar;
 import static io.trino.type.DateTimes.formatTimestamp;
 import static io.trino.type.DateTimes.formatTimestampWithTimeZone;
 import static io.trino.type.DateTimes.rescale;
 import static io.trino.type.DateTimes.scaleFactor;
 import static io.trino.type.JsonType.JSON;
-import static io.trino.util.JsonUtil.createJsonGenerator;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
 import static java.lang.String.format;
 import static java.math.RoundingMode.HALF_UP;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.ZoneOffset.UTC;
+import static java.util.Objects.checkFromIndexSize;
 
 public final class VariantUtil
 {
-    private static final JsonMapper JSON_MAPPER = new JsonMapper(jsonFactoryBuilder()
-            .disable(CANONICALIZE_FIELD_NAMES)
-            // prevents characters outside BMP (e.g., emoji) from being escaped as surrogate pairs
-            .enable(COMBINE_UNICODE_SURROGATES_IN_UTF8)
-            .disable(ESCAPE_NON_ASCII)
-            .build());
+    private static final byte[] NULL_JSON = {'n', 'u', 'l', 'l'};
+    private static final byte[] TRUE_JSON = {'t', 'r', 'u', 'e'};
+    private static final byte[] FALSE_JSON = {'f', 'a', 'l', 's', 'e'};
+    private static final byte[] ESCAPED_QUOTE = {'\\', '"'};
+    private static final byte[] ESCAPED_BACKSLASH = {'\\', '\\'};
+    private static final byte[] ESCAPED_BACKSPACE = {'\\', 'b'};
+    private static final byte[] ESCAPED_FORM_FEED = {'\\', 'f'};
+    private static final byte[] ESCAPED_NEWLINE = {'\\', 'n'};
+    private static final byte[] ESCAPED_CARRIAGE_RETURN = {'\\', 'r'};
+    private static final byte[] ESCAPED_TAB = {'\\', 't'};
+    private static final byte[] ESCAPED_UNICODE_PREFIX = {'\\', 'u', '0', '0'};
+    private static final byte[] HEX_DIGITS = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
 
     private VariantUtil() {}
 
@@ -1241,90 +1254,301 @@ public final class VariantUtil
 
     public static Slice asJson(Variant variant)
     {
-        try (SliceOutput output = new DynamicSliceOutput(40); JsonGenerator jsonGenerator = createJsonGenerator(JSON_MAPPER, output)) {
-            toJsonValue(jsonGenerator, variant);
-            jsonGenerator.flush();
-            return output.slice();
-        }
-        catch (IOException e) {
-            throw new RuntimeException(e);
+        DynamicSliceOutput output = new DynamicSliceOutput(estimatedJsonSize(variant));
+        writeJsonValue(output, variant.metadata(), variant.data(), 0, new byte[24]);
+        return output.slice();
+    }
+
+    private static int estimatedJsonSize(Variant variant)
+    {
+        int dataLength = variant.data().length();
+        return switch (variant.basicType()) {
+            case OBJECT, ARRAY -> (int) Math.min(Integer.MAX_VALUE, Math.max(64L, dataLength * 2L));
+            case SHORT_STRING -> Math.max(32, dataLength + 8);
+            case PRIMITIVE -> switch (variant.primitiveType()) {
+                case STRING -> (int) Math.min(Integer.MAX_VALUE, Math.max(32L, dataLength + 8L));
+                case BINARY -> (int) Math.min(Integer.MAX_VALUE, Math.max(32L, (dataLength * 4L) / 3L + 8L));
+                case NULL,
+                     BOOLEAN_TRUE,
+                     BOOLEAN_FALSE,
+                     INT8,
+                     INT16,
+                     INT32,
+                     INT64,
+                     DOUBLE,
+                     DECIMAL4,
+                     DECIMAL8,
+                     DECIMAL16,
+                     DATE,
+                     TIMESTAMP_UTC_MICROS,
+                     TIMESTAMP_NTZ_MICROS,
+                     FLOAT,
+                     TIME_NTZ_MICROS,
+                     TIMESTAMP_UTC_NANOS,
+                     TIMESTAMP_NTZ_NANOS,
+                     UUID -> 48;
+            };
+        };
+    }
+
+    private static void writeJsonValue(DynamicSliceOutput output, Metadata metadata, Slice data, int offset, byte[] numberBuffer)
+    {
+        byte header = data.getByte(offset);
+        switch (getBasicType(header)) {
+            case PRIMITIVE -> {
+                switch (getPrimitiveType(header)) {
+                    case NULL -> output.writeBytes(NULL_JSON);
+                    case BINARY -> {
+                        int length = data.getInt(offset + 1);
+                        writeBase64String(output, data, offset + 5, length);
+                    }
+                    case STRING -> {
+                        int length = data.getInt(offset + 1);
+                        writeJsonString(output, data, offset + 5, length);
+                    }
+                    case BOOLEAN_TRUE -> output.writeBytes(TRUE_JSON);
+                    case BOOLEAN_FALSE -> output.writeBytes(FALSE_JSON);
+                    case INT8 -> writeInt(output, data.getByte(offset + 1), numberBuffer);
+                    case INT16 -> writeInt(output, data.getShort(offset + 1), numberBuffer);
+                    case INT32 -> writeInt(output, data.getInt(offset + 1), numberBuffer);
+                    case INT64 -> writeLong(output, data.getLong(offset + 1), numberBuffer);
+                    case DECIMAL4 -> {
+                        int scale = readDecimalScale(data, offset);
+                        writeAscii(output, BigDecimal.valueOf(data.getInt(offset + 2), scale).toString());
+                    }
+                    case DECIMAL8 -> {
+                        int scale = readDecimalScale(data, offset);
+                        writeAscii(output, BigDecimal.valueOf(data.getLong(offset + 2), scale).toString());
+                    }
+                    case DECIMAL16 -> {
+                        int scale = readDecimalScale(data, offset);
+                        byte[] bigEndian = new byte[16];
+                        for (int i = 0; i < 16; i++) {
+                            bigEndian[15 - i] = data.getByte(offset + 2 + i);
+                        }
+                        writeAscii(output, new BigDecimal(new BigInteger(bigEndian), scale).toString());
+                    }
+                    case FLOAT -> {
+                        float value = data.getFloat(offset + 1);
+                        String formatted = NumberOutput.toString(value, true);
+                        if (NumberOutput.notFinite(value)) {
+                            writeQuotedAscii(output, formatted);
+                        }
+                        else {
+                            writeAscii(output, formatted);
+                        }
+                    }
+                    case DOUBLE -> {
+                        double value = data.getDouble(offset + 1);
+                        String formatted = NumberOutput.toString(value, true);
+                        if (NumberOutput.notFinite(value)) {
+                            writeQuotedAscii(output, formatted);
+                        }
+                        else {
+                            writeAscii(output, formatted);
+                        }
+                    }
+                    case DATE -> {
+                        output.writeByte('"');
+                        output.writeBytes(DateOperators.castToVarchar(UNBOUNDED_LENGTH, data.getInt(offset + 1)));
+                        output.writeByte('"');
+                    }
+                    case TIME_NTZ_MICROS -> {
+                        output.writeByte('"');
+                        output.writeBytes(TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, data.getLong(offset + 1) * PICOSECONDS_PER_MICROSECOND));
+                        output.writeByte('"');
+                    }
+                    case TIMESTAMP_UTC_MICROS -> {
+                        long micros = data.getLong(offset + 1);
+                        long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
+                        int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
+                        writeQuotedAscii(output, formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
+                    }
+                    case TIMESTAMP_NTZ_MICROS -> writeQuotedAscii(output, formatTimestamp(6, data.getLong(offset + 1), 0, UTC));
+                    case TIMESTAMP_UTC_NANOS -> {
+                        long nanos = data.getLong(offset + 1);
+                        long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
+                        int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
+                        writeQuotedAscii(output, formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
+                    }
+                    case TIMESTAMP_NTZ_NANOS -> {
+                        long nanos = data.getLong(offset + 1);
+                        long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
+                        int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
+                        writeQuotedAscii(output, formatTimestamp(9, epochMicros, picosOfMicros, UTC));
+                    }
+                    case UUID -> {
+                        long mostSigBits = Long.reverseBytes(data.getLong(offset + 1));
+                        long leastSigBits = Long.reverseBytes(data.getLong(offset + 9));
+                        writeQuotedAscii(output, new java.util.UUID(mostSigBits, leastSigBits).toString());
+                    }
+                }
+            }
+            case SHORT_STRING -> writeJsonString(output, data, offset + 1, shortStringLength(header));
+            case ARRAY -> {
+                boolean large = arrayIsLarge(header);
+                int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
+                checkState(count >= 0, "Corrupt array count: %s", count);
+                int offsetSize = arrayFieldOffsetSize(header);
+                int offsetsStart = offset + 1 + (large ? 4 : 1);
+                int valuesStart = offsetsStart + (count + 1) * offsetSize;
+
+                output.writeByte('[');
+                for (int i = 0; i < count; i++) {
+                    if (i > 0) {
+                        output.writeByte(',');
+                    }
+                    int elementOffset = valuesStart + readOffset(data, offsetsStart + i * offsetSize, offsetSize);
+                    writeJsonValue(output, metadata, data, elementOffset, numberBuffer);
+                }
+                output.writeByte(']');
+            }
+            case OBJECT -> {
+                boolean large = objectIsLarge(header);
+                int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
+                checkState(count >= 0, "Corrupt object field count: %s", count);
+                int idSize = objectFieldIdSize(header);
+                int offsetSize = objectFieldOffsetSize(header);
+                int idsStart = offset + 1 + (large ? 4 : 1);
+                int offsetsStart = idsStart + count * idSize;
+                int valuesStart = offsetsStart + (count + 1) * offsetSize;
+
+                output.writeByte('{');
+                for (int i = 0; i < count; i++) {
+                    if (i > 0) {
+                        output.writeByte(',');
+                    }
+                    int fieldId = readOffset(data, idsStart + i * idSize, idSize);
+                    Slice fieldName = metadata.get(fieldId);
+                    writeJsonString(output, fieldName, 0, fieldName.length());
+                    output.writeByte(':');
+                    int valueOffset = valuesStart + readOffset(data, offsetsStart + i * offsetSize, offsetSize);
+                    writeJsonValue(output, metadata, data, valueOffset, numberBuffer);
+                }
+                output.writeByte('}');
+            }
         }
     }
 
-    private static void toJsonValue(JsonGenerator generator, Variant variant)
-            throws IOException
+    private static int readDecimalScale(Slice data, int offset)
     {
-        switch (variant.basicType()) {
-            case PRIMITIVE -> {
-                switch (variant.primitiveType()) {
-                    case NULL -> generator.writeNull();
-                    case BINARY -> {
-                        Slice binary = variant.getBinary();
-                        generator.writeBinary(binary.byteArray(), binary.byteArrayOffset(), binary.length());
-                    }
-                    case STRING -> generator.writeString(variant.getString().toStringUtf8());
-                    case BOOLEAN_TRUE -> generator.writeBoolean(true);
-                    case BOOLEAN_FALSE -> generator.writeBoolean(false);
-                    case INT8 -> generator.writeNumber(variant.getByte());
-                    case INT16 -> generator.writeNumber(variant.getShort());
-                    case INT32 -> generator.writeNumber(variant.getInt());
-                    case INT64 -> generator.writeNumber(variant.getLong());
-                    case DECIMAL4, DECIMAL8, DECIMAL16 -> generator.writeNumber(variant.getDecimal());
-                    case FLOAT -> generator.writeNumber(variant.getFloat());
-                    case DOUBLE -> generator.writeNumber(variant.getDouble());
-                    case DATE -> generator.writeString(DateOperators.castToVarchar(UNBOUNDED_LENGTH, variant.getDate()).toStringUtf8());
-                    case TIME_NTZ_MICROS -> generator.writeString(TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, variant.getTimeMicros() * PICOSECONDS_PER_MICROSECOND).toStringUtf8());
-                    case TIMESTAMP_UTC_MICROS -> {
-                        long micros = variant.getTimestampMicros();
-                        long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
-                        int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
-                        generator.writeString(formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
-                    }
-                    case TIMESTAMP_NTZ_MICROS -> generator.writeString(formatTimestamp(6, variant.getTimestampMicros(), 0, UTC));
-                    case TIMESTAMP_UTC_NANOS -> {
-                        long nanos = variant.getTimestampNanos();
-                        long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
+        int scale = data.getByte(offset + 1);
+        checkState(scale >= 0 && scale <= 38, "Corrupt DECIMAL scale: %s", scale);
+        return scale;
+    }
 
-                        int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
-                        generator.writeString(formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
-                    }
-                    case TIMESTAMP_NTZ_NANOS -> {
-                        long nanos = variant.getTimestampNanos();
-                        long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
+    private static void writeInt(DynamicSliceOutput output, int value, byte[] numberBuffer)
+    {
+        int length = NumberOutput.outputInt(value, numberBuffer, 0);
+        output.writeBytes(numberBuffer, 0, length);
+    }
 
-                        int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
-                        generator.writeString(formatTimestamp(9, epochMicros, picosOfMicros, UTC));
-                    }
-                    case UUID -> generator.writeString(variant.getUuid().toString());
+    private static void writeLong(DynamicSliceOutput output, long value, byte[] numberBuffer)
+    {
+        int length = NumberOutput.outputLong(value, numberBuffer, 0);
+        output.writeBytes(numberBuffer, 0, length);
+    }
+
+    private static void writeAscii(DynamicSliceOutput output, String value)
+    {
+        for (int i = 0; i < value.length(); i++) {
+            output.writeByte(value.charAt(i));
+        }
+    }
+
+    private static void writeQuotedAscii(DynamicSliceOutput output, String value)
+    {
+        output.writeByte('"');
+        writeAscii(output, value);
+        output.writeByte('"');
+    }
+
+    private static void writeBase64String(DynamicSliceOutput output, Slice data, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, data.length());
+        output.writeByte('"');
+        if (length > 0) {
+            ByteBuffer input = ByteBuffer.wrap(data.byteArray(), data.byteArrayOffset() + offset, length);
+            ByteBuffer encoded = Base64.getEncoder().encode(input);
+            output.writeBytes(encoded.array(), encoded.arrayOffset() + encoded.position(), encoded.remaining());
+        }
+        output.writeByte('"');
+    }
+
+    private static void writeJsonString(DynamicSliceOutput output, Slice slice, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, slice.length());
+        writeJsonUtf8Bytes(output, slice.byteArray(), slice.byteArrayOffset() + offset, length);
+    }
+
+    private static void writeJsonUtf8Bytes(DynamicSliceOutput output, byte[] bytes, int offset, int length)
+    {
+        output.writeByte('"');
+        int end = offset + length;
+        int runStart = offset;
+        for (int i = offset; i < end; i++) {
+            byte b = bytes[i];
+            if (b >= 0x20 && b != '"' && b != '\\') {
+                continue;
+            }
+            if (b < 0) {
+                if (Utf8.isWellFormed(bytes, i, end - i)) {
+                    writeEscapedValidUtf8Bytes(output, bytes, runStart, i + 1, end);
                 }
+                else {
+                    if (i > runStart) {
+                        output.writeBytes(bytes, runStart, i - runStart);
+                    }
+                    byte[] sanitized = new String(bytes, i, end - i, UTF_8).getBytes(UTF_8);
+                    writeEscapedValidUtf8Bytes(output, sanitized, 0, 0, sanitized.length);
+                }
+                output.writeByte('"');
+                return;
             }
-            case SHORT_STRING -> generator.writeString(variant.getString().toStringUtf8());
-            case ARRAY -> {
-                generator.writeStartArray();
-                variant.arrayElements().forEach(element -> {
-                    try {
-                        toJsonValue(generator, element);
-                    }
-                    catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                });
-                generator.writeEndArray();
+            if (i > runStart) {
+                output.writeBytes(bytes, runStart, i - runStart);
             }
-            case OBJECT -> {
-                Metadata metadata = variant.metadata();
-                generator.writeStartObject();
-                variant.objectFields().forEach(fieldIdValue -> {
-                    try {
-                        String fieldName = metadata.get(fieldIdValue.fieldId()).toStringUtf8();
-                        generator.writeFieldName(fieldName);
-                        toJsonValue(generator, fieldIdValue.value());
-                    }
-                    catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                });
-                generator.writeEndObject();
+            writeJsonEscape(output, b);
+            runStart = i + 1;
+        }
+        if (end > runStart) {
+            output.writeBytes(bytes, runStart, end - runStart);
+        }
+        output.writeByte('"');
+    }
+
+    private static void writeEscapedValidUtf8Bytes(DynamicSliceOutput output, byte[] bytes, int runStart, int scanStart, int end)
+    {
+        for (int i = scanStart; i < end; i++) {
+            byte b = bytes[i];
+            if (b < 0 || (b >= 0x20 && b != '"' && b != '\\')) {
+                continue;
+            }
+            if (i > runStart) {
+                output.writeBytes(bytes, runStart, i - runStart);
+            }
+            writeJsonEscape(output, b);
+            runStart = i + 1;
+        }
+        if (end > runStart) {
+            output.writeBytes(bytes, runStart, end - runStart);
+        }
+    }
+
+    private static void writeJsonEscape(DynamicSliceOutput output, byte b)
+    {
+        switch (b) {
+            case '"' -> output.writeBytes(ESCAPED_QUOTE);
+            case '\\' -> output.writeBytes(ESCAPED_BACKSLASH);
+            case '\b' -> output.writeBytes(ESCAPED_BACKSPACE);
+            case '\f' -> output.writeBytes(ESCAPED_FORM_FEED);
+            case '\n' -> output.writeBytes(ESCAPED_NEWLINE);
+            case '\r' -> output.writeBytes(ESCAPED_CARRIAGE_RETURN);
+            case '\t' -> output.writeBytes(ESCAPED_TAB);
+            default -> {
+                output.writeBytes(ESCAPED_UNICODE_PREFIX);
+                output.writeByte(HEX_DIGITS[(b >>> 4) & 0x0F]);
+                output.writeByte(HEX_DIGITS[b & 0x0F]);
             }
         }
     }
