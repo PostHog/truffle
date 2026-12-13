@@ -1778,6 +1778,26 @@ class TestVariant
         return Variant.from(metadata, data);
     }
 
+    @Test
+    void testHeaderTypeLookupAndBounds()
+    {
+        for (Header.BasicType basicType : Header.BasicType.values()) {
+            assertThat(Header.getBasicType((byte) basicType.ordinal())).isEqualTo(basicType);
+            assertThat(Header.getBasicType((byte) (basicType.ordinal() | 0b1111_1100))).isEqualTo(basicType);
+        }
+
+        for (Header.PrimitiveType primitiveType : Header.PrimitiveType.values()) {
+            byte header = Header.primitiveHeader(primitiveType);
+            assertThat(Header.getBasicType(header)).isEqualTo(Header.BasicType.PRIMITIVE);
+            assertThat(Header.getPrimitiveType(header)).isEqualTo(primitiveType);
+        }
+
+        int invalidPrimitiveOrdinal = Header.PrimitiveType.values().length;
+        byte invalidPrimitiveHeader = (byte) (invalidPrimitiveOrdinal << 2);
+        assertThatThrownBy(() -> Header.getPrimitiveType(invalidPrimitiveHeader))
+                .isInstanceOf(ArrayIndexOutOfBoundsException.class);
+    }
+
     private record ObjectField(int fieldId, Slice variantValue)
     {
         private ObjectField(int fieldId, Variant variant)

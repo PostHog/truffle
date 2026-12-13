@@ -1124,6 +1124,7 @@ final class HoglakeDedicatedReadPath
 
     private static List<HoglakeSplit> toLocalSplits(List<HoglakeDtos.ScanFile> scanFiles, long maxSplitSize)
     {
+        long effectiveMaxSplitSize = HoglakeSplitManager.effectiveMaxSplitSize(scanFiles, maxSplitSize);
         ImmutableList.Builder<HoglakeSplit> splits = ImmutableList.builder();
         for (HoglakeDtos.ScanFile file : scanFiles) {
             HoglakeDtos.DataFile dataFile = file.dataFile();
@@ -1152,19 +1153,20 @@ final class HoglakeDedicatedReadPath
                     footerSize,
                     Optional.empty());
             long fileSizeBytes = dataFile.fileSizeBytes();
-            if (fileSizeBytes <= maxSplitSize) {
+            long fileMaxSplitSize = HoglakeSplitManager.fileMaxSplitSize(file, maxSplitSize, effectiveMaxSplitSize);
+            if (fileSizeBytes <= fileMaxSplitSize) {
                 splits.add(wholeFile.withRange(
                         0,
                         fileSizeBytes,
-                        HoglakeSplitManager.splitWeight(fileSizeBytes, maxSplitSize),
+                        HoglakeSplitManager.splitWeight(fileSizeBytes, fileMaxSplitSize),
                         Optional.empty()));
                 continue;
             }
-            for (HoglakeSplitManager.ByteRange range : HoglakeSplitManager.planRanges(fileSizeBytes, footerSize, dataFile.splitOffsets(), maxSplitSize)) {
+            for (HoglakeSplitManager.ByteRange range : HoglakeSplitManager.planRanges(fileSizeBytes, footerSize, dataFile.splitOffsets(), fileMaxSplitSize)) {
                 splits.add(wholeFile.withRange(
                         range.start(),
                         range.length(),
-                        HoglakeSplitManager.splitWeight(range.length(), maxSplitSize),
+                        HoglakeSplitManager.splitWeight(range.length(), fileMaxSplitSize),
                         Optional.empty()));
             }
         }

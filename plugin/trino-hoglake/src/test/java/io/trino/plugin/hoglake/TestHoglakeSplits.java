@@ -26,10 +26,13 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.stream.IntStream;
 
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -186,15 +189,216 @@ class TestHoglakeSplits
         assertThat(splits.getFirst().footerSize()).isEqualTo(OptionalLong.of(321));
         assertThat(HoglakeSplitManager.toSplits(List.of(new HoglakeDtos.ScanFile(DELETED_FROM, DELETE_FILE))).getFirst().footerSize()).isEmpty();
 
-        // The default target is 256MB: a file of exactly that size stays whole, one byte more is cut in two.
-        long target = HoglakeConfig.DEFAULT_MAX_SPLIT_SIZE.toBytes();
-        assertThat(target).isEqualTo(DataSize.of(256, MEGABYTE).toBytes());
-        assertThat(HoglakeSplitManager.toSplits(List.of(new HoglakeDtos.ScanFile(largeFile(target, List.of()), null))))
+        // A single file up to the adaptive floor (8MB) stays one whole-file split.
+        long minAdaptive = HoglakeSplitManager.MIN_ADAPTIVE_SPLIT_SIZE;
+        assertThat(minAdaptive).isEqualTo(DataSize.of(8, MEGABYTE).toBytes());
+        assertThat(HoglakeSplitManager.toSplits(List.of(new HoglakeDtos.ScanFile(largeFile(minAdaptive, List.of()), null))))
                 .singleElement()
                 .satisfies(split -> assertThat(split.wholeFile()).isTrue());
-        assertThat(HoglakeSplitManager.toSplits(List.of(new HoglakeDtos.ScanFile(largeFile(target + 1, List.of()), null))))
+
+        // The default target is 256MB: on wide scans (at least TARGET_ADAPTIVE_SPLITS files),
+        // a file of exactly 256MB stays whole and one byte more is cut in two.
+        long target = HoglakeConfig.DEFAULT_MAX_SPLIT_SIZE.toBytes();
+        assertThat(target).isEqualTo(DataSize.of(256, MEGABYTE).toBytes());
+        List<HoglakeDtos.ScanFile> wideExact = IntStream.range(0, HoglakeSplitManager.TARGET_ADAPTIVE_SPLITS)
+                .mapToObj(i -> new HoglakeDtos.ScanFile(numberedFile(i, target, List.of()), null))
+                .toList();
+        assertThat(HoglakeSplitManager.toSplits(wideExact))
+                .hasSize(HoglakeSplitManager.TARGET_ADAPTIVE_SPLITS)
+                .allSatisfy(split -> assertThat(split.wholeFile()).isTrue());
+
+        List<HoglakeDtos.ScanFile> wideOverByOne = new ArrayList<>(wideExact);
+        wideOverByOne.set(0, new HoglakeDtos.ScanFile(numberedFile(0, target + 1, List.of()), null));
+        List<HoglakeSplit> overByOneSplits = HoglakeSplitManager.toSplits(wideOverByOne);
+        assertThat(overByOneSplits).hasSize(HoglakeSplitManager.TARGET_ADAPTIVE_SPLITS + 1);
+        assertThat(overByOneSplits.subList(0, 2))
                 .extracting(HoglakeSplit::start)
                 .containsExactly(0L, target);
+    }
+
+    @Test
+    void narrowScanAdaptsSplitSizeToParallelizeMediumFiles()
+    {
+        long mb = DataSize.of(1, MEGABYTE).toBytes();
+
+        // Single 32MB file with four 8MB row groups -> effective split size floors at 8MB -> 4 splits.
+        List<Long> fourRowGroups = List.of(4L, 8 * mb, 16 * mb, 24 * mb);
+        List<HoglakeSplit> single32Mb = HoglakeSplitManager.toSplits(List.of(
+                new HoglakeDtos.ScanFile(largeFile(32 * mb, fourRowGroups), null)));
+        assertThat(single32Mb).hasSize(4);
+        assertContiguousCover(single32Mb, 32 * mb);
+        assertThat(single32Mb).extracting(HoglakeSplit::start).containsExactly(0L, 8 * mb, 16 * mb, 24 * mb);
+        assertThat(single32Mb).allSatisfy(split -> {
+            assertThat(split.length()).isEqualTo(8 * mb);
+            assertThat(split.getSplitWeight()).isEqualTo(SplitWeight.standard());
+        });
+
+        // Two 200MB files (400MB total) -> 400MB / 32 = 12.5MB effective target (between 8MB floor and 256MB cap).
+        long expectedEffective = (400 * mb) / HoglakeSplitManager.TARGET_ADAPTIVE_SPLITS;
+        List<Long> sixteenRowGroups = IntStream.range(0, 16)
+                .mapToObj(i -> i == 0 ? 4L : i * expectedEffective)
+                .toList();
+        List<HoglakeDtos.ScanFile> twoFiles = List.of(
+                new HoglakeDtos.ScanFile(numberedFile(1, 200 * mb, sixteenRowGroups), null),
+                new HoglakeDtos.ScanFile(numberedFile(2, 200 * mb, sixteenRowGroups), null));
+        assertThat(HoglakeSplitManager.effectiveMaxSplitSize(twoFiles, HoglakeConfig.DEFAULT_MAX_SPLIT_SIZE.toBytes()))
+                .isEqualTo(expectedEffective);
+        List<HoglakeSplit> twoFileSplits = HoglakeSplitManager.toSplits(twoFiles);
+        assertThat(twoFileSplits).hasSize(32);
+    }
+
+    @Test
+    void narrowScanSkipsAdaptiveShrinkingForFilesWithDeletionVectors()
+    {
+        long mb = DataSize.of(1, MEGABYTE).toBytes();
+        long configured = HoglakeConfig.DEFAULT_MAX_SPLIT_SIZE.toBytes();
+        List<Long> sixRowGroups = List.of(4L, 10 * mb, 20 * mb, 30 * mb, 40 * mb, 50 * mb);
+
+        // A 60MB file with a deletion vector keeps configuredMaxSplitSize (256MB) and stays whole.
+        HoglakeDtos.DataFile dvFile = new HoglakeDtos.DataFile(11, "s3://lake/t/dv.parquet", "parquet", 40, 60 * mb, 50L, 0, "provided", 3, sixRowGroups);
+        List<HoglakeSplit> dvOnlySplits = HoglakeSplitManager.toSplits(List.of(new HoglakeDtos.ScanFile(dvFile, DELETE_FILE)));
+        assertThat(dvOnlySplits).singleElement().satisfies(split -> {
+            assertThat(split.wholeFile()).isTrue();
+            assertThat(split.deleteFilePath()).contains("s3://lake/t/b.dv");
+            assertThat(split.getSplitWeight()).isEqualTo(HoglakeSplitManager.splitWeight(60 * mb, configured));
+        });
+
+        // A 600MB file with a deletion vector splits at configuredMaxSplitSize (256 MiB), not adaptive target.
+        List<Long> largeOffsets = List.of(4L, 100_000_000L, 200_000_000L, 350_000_000L, 500_000_000L);
+        HoglakeDtos.DataFile largeDvFile = new HoglakeDtos.DataFile(11, "s3://lake/t/large_dv.parquet", "parquet", 40, 600_000_000L, 1000L, 0, "provided", 3, largeOffsets);
+        List<HoglakeSplit> largeDvSplits = HoglakeSplitManager.toSplits(List.of(new HoglakeDtos.ScanFile(largeDvFile, DELETE_FILE)));
+        assertContiguousCover(largeDvSplits, 600_000_000L);
+        assertThat(largeDvSplits).extracting(HoglakeSplit::start).containsExactly(0L, 200_000_000L, 350_000_000L);
+
+        // In a mixed narrow scan, files without deletion vectors still adapt while files with DVs keep configuredMaxSplitSize.
+        HoglakeDtos.DataFile plainFile = numberedFile(1, 60 * mb, sixRowGroups);
+        List<HoglakeSplit> mixedSplits = HoglakeSplitManager.toSplits(List.of(
+                new HoglakeDtos.ScanFile(plainFile, null),
+                new HoglakeDtos.ScanFile(dvFile, DELETE_FILE)));
+        List<HoglakeSplit> plainSplits = mixedSplits.stream().filter(split -> split.path().equals(plainFile.path())).toList();
+        List<HoglakeSplit> pairedDvSplits = mixedSplits.stream().filter(split -> split.path().equals(dvFile.path())).toList();
+        assertThat(plainSplits).extracting(HoglakeSplit::start)
+                .containsExactly(0L, 10 * mb, 20 * mb, 30 * mb, 40 * mb, 50 * mb);
+        assertThat(pairedDvSplits).singleElement().satisfies(split -> assertThat(split.wholeFile()).isTrue());
+    }
+
+    @Test
+    void narrowScanSkipsAdaptiveShrinkingWithoutUsableSplitOffsets()
+    {
+        long mb = DataSize.of(1, MEGABYTE).toBytes();
+        long configured = HoglakeConfig.DEFAULT_MAX_SPLIT_SIZE.toBytes();
+
+        // Missing or unusable splitOffsets keep configuredMaxSplitSize (256MB) so medium files stay whole.
+        for (List<Long> unusableOffsets : List.of(
+                List.<Long>of(),
+                List.of(4L, 20 * mb, 10 * mb),
+                List.of(4L, 10 * mb, 10 * mb),
+                List.of(4L, 60 * mb),
+                List.of(-1L, 10 * mb))) {
+            List<HoglakeSplit> splits = HoglakeSplitManager.toSplits(List.of(
+                    new HoglakeDtos.ScanFile(largeFile(60 * mb, unusableOffsets), null)));
+            assertThat(splits)
+                    .describedAs("offsets %s", unusableOffsets)
+                    .singleElement()
+                    .satisfies(split -> {
+                        assertThat(split.wholeFile()).isTrue();
+                        assertThat(split.getSplitWeight()).isEqualTo(HoglakeSplitManager.splitWeight(60 * mb, configured));
+                    });
+        }
+
+        // A 600MB file without splitOffsets falls back to even cuts at configuredMaxSplitSize (256 MiB), not adaptive 18.75MB.
+        List<HoglakeSplit> largeNoOffsets = HoglakeSplitManager.toSplits(List.of(
+                new HoglakeDtos.ScanFile(largeFile(600 * mb, List.of()), null)));
+        assertContiguousCover(largeNoOffsets, 600 * mb);
+        assertThat(largeNoOffsets).extracting(HoglakeSplit::start)
+                .containsExactly(0L, configured, 2 * configured);
+
+        // In a mixed narrow scan, files with usable splitOffsets adapt while files without them keep configuredMaxSplitSize.
+        List<Long> sixRowGroups = List.of(4L, 10 * mb, 20 * mb, 30 * mb, 40 * mb, 50 * mb);
+        HoglakeDtos.DataFile withOffsets = numberedFile(1, 60 * mb, sixRowGroups);
+        HoglakeDtos.DataFile withoutOffsets = numberedFile(2, 60 * mb, List.of());
+        List<HoglakeSplit> mixedSplits = HoglakeSplitManager.toSplits(List.of(
+                new HoglakeDtos.ScanFile(withOffsets, null),
+                new HoglakeDtos.ScanFile(withoutOffsets, null)));
+        assertThat(mixedSplits.stream().filter(split -> split.path().equals(withOffsets.path())).toList())
+                .extracting(HoglakeSplit::start)
+                .containsExactly(0L, 10 * mb, 20 * mb, 30 * mb, 40 * mb, 50 * mb);
+        assertThat(mixedSplits.stream().filter(split -> split.path().equals(withoutOffsets.path())).toList())
+                .singleElement()
+                .satisfies(split -> assertThat(split.wholeFile()).isTrue());
+    }
+
+    @Test
+    void narrowScanAdaptiveSplittingRespectsRowGroupBoundaries()
+    {
+        long mb = DataSize.of(1, MEGABYTE).toBytes();
+        // 60MB file with six 10MB row groups: effective split size is 8MB, so each row group
+        // becomes its own split without ever cutting inside a row group.
+        List<Long> offsets = List.of(4L, 10 * mb, 20 * mb, 30 * mb, 40 * mb, 50 * mb);
+        List<HoglakeSplit> splits = HoglakeSplitManager.toSplits(List.of(
+                new HoglakeDtos.ScanFile(largeFile(60 * mb, offsets), null)));
+
+        assertContiguousCover(splits, 60 * mb);
+        assertThat(splits).extracting(HoglakeSplit::start)
+                .containsExactly(0L, 10 * mb, 20 * mb, 30 * mb, 40 * mb, 50 * mb);
+
+        // A single 60MB row group stays whole even when the adaptive target is 8MB.
+        List<HoglakeSplit> singleRowGroup = HoglakeSplitManager.toSplits(List.of(
+                new HoglakeDtos.ScanFile(largeFile(60 * mb, List.of(4L)), null)));
+        assertThat(singleRowGroup).singleElement().satisfies(split -> assertThat(split.wholeFile()).isTrue());
+    }
+
+    @Test
+    void wideScanAndLargeTotalBytesKeepConfiguredMaxSplitSize()
+    {
+        long mb = DataSize.of(1, MEGABYTE).toBytes();
+        long gb = DataSize.of(1, GIGABYTE).toBytes();
+        long configured = HoglakeConfig.DEFAULT_MAX_SPLIT_SIZE.toBytes();
+
+        // 100 files of 100MB each: wide scan keeps configured 256MB -> zero extra splits.
+        List<HoglakeDtos.ScanFile> wideScan = IntStream.range(0, 100)
+                .mapToObj(i -> new HoglakeDtos.ScanFile(numberedFile(i, 100 * mb, List.of()), null))
+                .toList();
+        assertThat(HoglakeSplitManager.effectiveMaxSplitSize(wideScan, configured)).isEqualTo(configured);
+        assertThat(HoglakeSplitManager.toSplits(wideScan))
+                .hasSize(100)
+                .allSatisfy(split -> assertThat(split.wholeFile()).isTrue());
+
+        // 16 files of 1GB each (16GB / 32 = 512MB > 256MB) clamps at configured 256MB.
+        List<HoglakeDtos.ScanFile> largeNarrowScan = IntStream.range(0, 16)
+                .mapToObj(i -> new HoglakeDtos.ScanFile(numberedFile(i, gb, List.of()), null))
+                .toList();
+        assertThat(HoglakeSplitManager.effectiveMaxSplitSize(largeNarrowScan, configured)).isEqualTo(configured);
+
+        // Overflowing total bytes across multiple huge files clamps cleanly to configured maxSplitSize.
+        List<HoglakeDtos.ScanFile> hugeScan = List.of(
+                new HoglakeDtos.ScanFile(numberedFile(1, Long.MAX_VALUE - 10, List.of()), null),
+                new HoglakeDtos.ScanFile(numberedFile(2, Long.MAX_VALUE - 10, List.of()), null));
+        assertThat(HoglakeSplitManager.effectiveMaxSplitSize(hugeScan, configured)).isEqualTo(configured);
+    }
+
+    @Test
+    void explicitSmallMaxSplitSizeOverridesAdaptiveFloor()
+    {
+        long mb = DataSize.of(1, MEGABYTE).toBytes();
+        long explicitSmall = 4 * mb;
+        List<HoglakeDtos.ScanFile> scan = List.of(
+                new HoglakeDtos.ScanFile(largeFile(16 * mb, List.of()), null));
+
+        assertThat(HoglakeSplitManager.effectiveMaxSplitSize(scan, explicitSmall)).isEqualTo(explicitSmall);
+        List<HoglakeSplit> splits = HoglakeSplitManager.toSplits(scan, explicitSmall);
+        assertThat(splits).hasSize(4);
+        assertContiguousCover(splits, 16 * mb);
+        assertThat(splits).extracting(HoglakeSplit::length).containsOnly(explicitSmall);
+    }
+
+    @Test
+    void emptyScanAndMalformedEntryAreHandledSafely()
+    {
+        assertThat(HoglakeSplitManager.toSplits(List.of())).isEmpty();
+        assertThatThrownBy(() -> HoglakeSplitManager.toSplits(List.of(new HoglakeDtos.ScanFile(null, null))))
+                .isInstanceOfSatisfying(TrinoException.class, e ->
+                        assertThat(e.getErrorCode()).isEqualTo(HOGLAKE_INVALID_RESPONSE.toErrorCode()));
     }
 
     @Test
@@ -441,6 +645,11 @@ class TestHoglakeSplits
     private static HoglakeDtos.DataFile largeFile(long size, List<Long> splitOffsets)
     {
         return new HoglakeDtos.DataFile(12, "s3://lake/t/large.parquet", "parquet", 40, size, 50L, 0, "provided", 3, splitOffsets);
+    }
+
+    private static HoglakeDtos.DataFile numberedFile(int id, long size, List<Long> splitOffsets)
+    {
+        return new HoglakeDtos.DataFile(100L + id, "s3://lake/t/file_" + id + ".parquet", "parquet", 40, size, 50L, 0, "provided", 3, splitOffsets);
     }
 
     private static void assertContiguousCover(List<HoglakeSplit> splits, long fileSize)

@@ -41,6 +41,8 @@ import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.math.LongMath.saturatedAdd;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.plugin.hoglake.HoglakeConfig.DEFAULT_MAX_SPLIT_SIZE;
 import static io.trino.plugin.hoglake.HoglakeErrorCode.HOGLAKE_INVALID_RESPONSE;
 import static java.util.Objects.requireNonNull;
@@ -54,8 +56,12 @@ import static java.util.Objects.requireNonNull;
  *
  * <p>Ranges are planned from the catalog's file sizes (and row-group offsets
  * when the scan reports them) without opening any file, so planning costs the
- * same single REST call however large the files are. A file no larger than
- * the target split size stays one whole-file split.
+ * same single REST call however large the files are. Wide scans use the
+ * configured max split size directly, while narrow scans with few files adapt
+ * the effective target downward (within a floor) for files with usable
+ * row-group offsets and no deletion vector so medium files still fan out
+ * across worker threads. A file no larger than its split target stays one
+ * whole-file split.
  *
  * <p>When the pushed-down predicate constrains columns the catalog keeps
  * bounds for, the same scan also returns those columns' per-file statistics
@@ -91,6 +97,18 @@ public class HoglakeSplitManager
      * The most ranges even cuts make of one file, whatever size the catalog reports for it.
      */
     static final int MAX_EVEN_RANGES_PER_FILE = 1024;
+
+    /**
+     * Target split parallelism for narrow scans with few files. Scans with at
+     * least this many files keep the configured max split size unchanged.
+     */
+    static final int TARGET_ADAPTIVE_SPLITS = 32;
+
+    /**
+     * Floor applied when scaling down the split target for narrow scans.
+     * Explicit {@code max_split_size} settings below this floor still take precedence.
+     */
+    static final long MIN_ADAPTIVE_SPLIT_SIZE = DataSize.of(8, MEGABYTE).toBytes();
 
     private final HoglakeClient client;
     private final Function<ConnectorSession, DataSize> maxSplitSize;
@@ -212,35 +230,85 @@ public class HoglakeSplitManager
 
     /**
      * Pure split construction, unit-testable without a server. Each file
-     * becomes one or more byte-range splits of at most {@code maxSplitSize}
-     * bytes (a single row group larger than that stays whole), emitted in
-     * file order and ascending range order, each carrying the affinity key
+     * becomes one or more byte-range splits sized up to the file's split
+     * target (at most {@code maxSplitSize}, scaled down for narrow scans with
+     * few files when the file has usable row-group offsets and no deletion
+     * vector; a single row group larger than the target stays whole), emitted
+     * in file order and ascending range order, each carrying the affinity key
      * the provider assigns to its byte range.
      */
     static List<HoglakeSplit> toSplits(List<HoglakeDtos.ScanFile> scan, long maxSplitSize, SplitAffinityProvider affinityProvider)
     {
-        checkArgument(maxSplitSize > 0, "maxSplitSize must be positive: %s", maxSplitSize);
+        long effectiveMaxSplitSize = effectiveMaxSplitSize(scan, maxSplitSize);
         ImmutableList.Builder<HoglakeSplit> splits = ImmutableList.builder();
         for (HoglakeDtos.ScanFile file : scan) {
             HoglakeSplit wholeFile = toSplit(file);
             long fileSizeBytes = wholeFile.fileSizeBytes();
-            if (fileSizeBytes <= maxSplitSize) {
+            long fileMaxSplitSize = fileMaxSplitSize(file, maxSplitSize, effectiveMaxSplitSize);
+            if (fileSizeBytes <= fileMaxSplitSize) {
                 splits.add(wholeFile.withRange(
                         0,
                         fileSizeBytes,
-                        splitWeight(fileSizeBytes, maxSplitSize),
+                        splitWeight(fileSizeBytes, fileMaxSplitSize),
                         affinityProvider.getKey(wholeFile.path(), 0, fileSizeBytes)));
                 continue;
             }
-            for (ByteRange range : planRanges(fileSizeBytes, wholeFile.footerSize(), file.dataFile().splitOffsets(), maxSplitSize)) {
+            for (ByteRange range : planRanges(fileSizeBytes, wholeFile.footerSize(), file.dataFile().splitOffsets(), fileMaxSplitSize)) {
                 splits.add(wholeFile.withRange(
                         range.start(),
                         range.length(),
-                        splitWeight(range.length(), maxSplitSize),
+                        splitWeight(range.length(), fileMaxSplitSize),
                         affinityProvider.getKey(wholeFile.path(), range.start(), range.length())));
             }
         }
         return splits.build();
+    }
+
+    /**
+     * Returns the split target for a single file. Adaptive shrinking below
+     * {@code configuredMaxSplitSize} applies only to files without deletion
+     * vectors and with usable row-group {@code splitOffsets}, so we neither
+     * multiply deletion-vector downloads/decodes across splits nor create empty
+     * even-cut splits on single-row-group files when offsets are unavailable.
+     */
+    static long fileMaxSplitSize(HoglakeDtos.ScanFile file, long configuredMaxSplitSize, long effectiveMaxSplitSize)
+    {
+        if (effectiveMaxSplitSize >= configuredMaxSplitSize) {
+            return configuredMaxSplitSize;
+        }
+        if (file == null || file.deleteFile() != null || file.dataFile() == null) {
+            return configuredMaxSplitSize;
+        }
+        HoglakeDtos.DataFile dataFile = file.dataFile();
+        if (!isUsable(dataFile.splitOffsets(), dataFile.fileSizeBytes())) {
+            return configuredMaxSplitSize;
+        }
+        return effectiveMaxSplitSize;
+    }
+
+    /**
+     * Computes the effective target split size for a scan. Wide scans already
+     * have enough files to saturate workers and keep {@code configuredMaxSplitSize}
+     * unchanged so they do not multiply footer reads or split scheduling overhead.
+     * Narrow scans with fewer than {@link #TARGET_ADAPTIVE_SPLITS} files scale
+     * the target down toward {@code totalBytes / TARGET_ADAPTIVE_SPLITS}, floored
+     * at {@link #MIN_ADAPTIVE_SPLIT_SIZE} and capped at {@code configuredMaxSplitSize}
+     * so explicit smaller overrides are always honored.
+     */
+    static long effectiveMaxSplitSize(List<HoglakeDtos.ScanFile> scan, long configuredMaxSplitSize)
+    {
+        checkArgument(configuredMaxSplitSize > 0, "maxSplitSize must be positive: %s", configuredMaxSplitSize);
+        if (scan.isEmpty() || scan.size() >= TARGET_ADAPTIVE_SPLITS || configuredMaxSplitSize <= MIN_ADAPTIVE_SPLIT_SIZE) {
+            return configuredMaxSplitSize;
+        }
+        long totalBytes = 0;
+        for (HoglakeDtos.ScanFile file : scan) {
+            if (file != null && file.dataFile() != null && file.dataFile().fileSizeBytes() > 0) {
+                totalBytes = saturatedAdd(totalBytes, file.dataFile().fileSizeBytes());
+            }
+        }
+        long targetSplitSize = totalBytes / TARGET_ADAPTIVE_SPLITS;
+        return Math.clamp(targetSplitSize, MIN_ADAPTIVE_SPLIT_SIZE, configuredMaxSplitSize);
     }
 
     /**
@@ -325,7 +393,7 @@ public class HoglakeSplitManager
      */
     private static boolean isUsable(List<Long> offsets, long fileSizeBytes)
     {
-        if (offsets.isEmpty() || offsets.getFirst() < 0 || offsets.getLast() >= fileSizeBytes) {
+        if (offsets == null || offsets.isEmpty() || offsets.getFirst() < 0 || offsets.getLast() >= fileSizeBytes) {
             return false;
         }
         for (int i = 1; i < offsets.size(); i++) {
