@@ -14,6 +14,8 @@
 package io.trino.util.variant;
 
 import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.StreamWriteConstraints;
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -59,6 +61,10 @@ import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.VarcharType.UNBOUNDED_LENGTH;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
+import static io.trino.spi.variant.VariantEncoder.encodeArrayHeading;
+import static io.trino.spi.variant.VariantEncoder.encodeObjectHeading;
+import static io.trino.spi.variant.VariantEncoder.encodedArraySize;
 import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static io.trino.spi.variant.VariantUtils.getOffsetSize;
 import static io.trino.spi.variant.VariantUtils.writeOffset;
@@ -69,6 +75,7 @@ import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestVariantUtil
 {
@@ -140,13 +147,137 @@ class TestVariantUtil
             assertMatchesJackson(variant);
         }
 
-        for (int length : new int[] {0, 1, 2, 3, 4, 5, 16, 63, 64, 127}) {
+        for (int length : new int[] {0, 1, 2, 3, 4, 5, 16, 63, 64, 127, 3071, 3072, 3073, 3074, 6144, 6145, 20_000, 20_001, 20_002}) {
             byte[] payload = new byte[length];
             for (int i = 0; i < length; i++) {
                 payload[i] = (byte) (i * 31 + 7);
             }
-            assertMatchesJackson(Variant.ofBinary(wrappedBuffer(payload)));
+            Variant binary = Variant.ofBinary(wrappedBuffer(payload));
+            assertMatchesJackson(binary);
+            if (length >= 20_000) {
+                assertMatchesJackson(Variant.ofObject(ImmutableMap.of(utf8Slice("blob"), binary)));
+            }
         }
+    }
+
+    @Test
+    void testAsJsonEscapesOutOfRangeTimeValues()
+    {
+        long microsPerHour = 3_600_000_000L;
+        long[] outOfRangeTimes = {
+                -1L,
+                -140L * microsPerHour, // produces '"'
+                440L * microsPerHour, // produces '\'
+                -480L * microsPerHour, // produces NUL (0x00)
+                800L * microsPerHour, // produces non-ASCII / invalid UTF-8 byte (0x80)
+                Long.MIN_VALUE,
+                Long.MAX_VALUE,
+        };
+        for (long micros : outOfRangeTimes) {
+            assertMatchesJackson(Variant.ofTimeMicrosNtz(micros));
+        }
+    }
+
+    @Test
+    void testAsJsonPreservesNestedValueBoundaries()
+    {
+        Slice truncatedInt32 = Variant.ofInt(0x11223344).data().slice(0, 2);
+        Slice truncatedShortString = Variant.ofString("hello").data().slice(0, 3);
+        Slice truncatedLongString = Variant.ofString("a".repeat(80)).data().slice(0, 10);
+        Slice truncatedBinary = Variant.ofBinary(wrappedBuffer(new byte[20])).data().slice(0, 10);
+        Slice truncatedNestedArray = Variant.ofArray(ImmutableList.of(Variant.ofInt(1), Variant.ofInt(2))).data().slice(0, 4);
+        Slice validSibling = Variant.ofInt(0x55667788).data();
+
+        // Truncated array children must fail on their own slot boundary rather than reading sibling bytes.
+        for (Slice truncated : ImmutableList.of(truncatedInt32, truncatedShortString, truncatedLongString, truncatedBinary, truncatedNestedArray)) {
+            Variant arrayWithTruncatedChild = buildRawArray(ImmutableList.of(truncated, validSibling));
+            assertThatThrownBy(() -> referenceAsJson(arrayWithTruncatedChild))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> VariantUtil.asJson(arrayWithTruncatedChild))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+        }
+
+        // Truncated object children with monotonic physical offsets.
+        for (Slice truncated : ImmutableList.of(truncatedInt32, truncatedShortString, truncatedLongString, truncatedBinary, truncatedNestedArray)) {
+            Variant objectMonotonic = buildRawObjectWithPhysicalOrder(
+                    ImmutableList.of("a", "b"),
+                    ImmutableList.of(truncated, validSibling),
+                    new int[] {0, 1});
+            assertThatThrownBy(() -> referenceAsJson(objectMonotonic))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> VariantUtil.asJson(objectMonotonic))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+        }
+
+        // Truncated object children with out-of-order physical offsets (physically middle field truncated before sibling).
+        for (Slice truncated : ImmutableList.of(truncatedInt32, truncatedShortString, truncatedLongString, truncatedBinary, truncatedNestedArray)) {
+            Variant objectOutOfOrder = buildRawObjectWithPhysicalOrder(
+                    ImmutableList.of("a", "b", "c"),
+                    ImmutableList.of(validSibling, validSibling, truncated),
+                    new int[] {1, 2, 0});
+            assertThatThrownBy(() -> referenceAsJson(objectOutOfOrder))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> VariantUtil.asJson(objectOutOfOrder))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+        }
+
+        // Non-monotonic array offsets must fail rather than computing negative child lengths.
+        Slice validArrayData = buildRawArray(ImmutableList.of(validSibling, validSibling)).data();
+        Slice corruptArrayOffsets = wrappedBuffer(validArrayData.getBytes());
+        // Header (1) + count=2 (1) + offsets [0, 5, 10] -> rewrite offsets to [5, 0, 10]
+        corruptArrayOffsets.setByte(2, 5);
+        corruptArrayOffsets.setByte(3, 0);
+        Variant nonMonotonicArray = Variant.from(EMPTY_METADATA, corruptArrayOffsets);
+        assertThatThrownBy(() -> referenceAsJson(nonMonotonicArray))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantUtil.asJson(nonMonotonicArray))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+    }
+
+    @Test
+    void testAsJsonEnforcesNestingDepthLimit()
+    {
+        int maxDepth = StreamWriteConstraints.DEFAULT_MAX_DEPTH;
+
+        Variant nestedArraysAtLimit = buildNestedArrays(maxDepth, Variant.ofInt(7));
+        assertMatchesJackson(nestedArraysAtLimit);
+
+        Variant nestedObjectsAtLimit = buildNestedObjects(maxDepth, Variant.ofBoolean(true));
+        assertMatchesJackson(nestedObjectsAtLimit);
+
+        Variant nestedArraysOverLimit = buildNestedArrays(maxDepth + 1, Variant.ofInt(7));
+        assertThatThrownBy(() -> referenceAsJson(nestedArraysOverLimit))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(StreamConstraintsException.class);
+        assertThatThrownBy(() -> VariantUtil.asJson(nestedArraysOverLimit))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(StreamConstraintsException.class);
+
+        Variant nestedObjectsOverLimit = buildNestedObjects(maxDepth + 1, Variant.ofBoolean(true));
+        assertThatThrownBy(() -> referenceAsJson(nestedObjectsOverLimit))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(StreamConstraintsException.class);
+        assertThatThrownBy(() -> VariantUtil.asJson(nestedObjectsOverLimit))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(StreamConstraintsException.class);
+    }
+
+    @Test
+    void testAsJsonCapsInitialContainerBufferAllocation()
+    {
+        int elementCount = 50_000;
+        List<Variant> elements = new ArrayList<>(elementCount);
+        for (int i = 0; i < elementCount; i++) {
+            elements.add(Variant.ofLong(0L));
+        }
+        Variant compactLongArray = Variant.ofArray(elements);
+        assertThat(compactLongArray.data().length()).isGreaterThan(600_000);
+
+        Slice json = VariantUtil.asJson(compactLongArray);
+        assertThat(json).isEqualTo(referenceAsJson(compactLongArray));
+        // Serialized JSON is ~100 KiB; retained backing array must stay proportional to output, not 2x raw Variant bytes.
+        assertThat(json.byteArray().length).isLessThanOrEqualTo(json.length() * 2);
+        assertThat(json.byteArray().length).isLessThan(compactLongArray.data().length());
     }
 
     @Test
@@ -355,12 +486,32 @@ class TestVariantUtil
 
     private static Variant buildObjectWithPhysicalOrder(List<String> fieldNames, List<Variant> fieldValues, int[] physicalOrder)
     {
+        return buildRawObjectWithPhysicalOrder(
+                fieldNames,
+                fieldValues.stream().map(Variant::data).toList(),
+                physicalOrder);
+    }
+
+    private static Variant buildRawArray(List<Slice> rawElements)
+    {
+        int totalLength = rawElements.stream().mapToInt(Slice::length).sum();
+        Slice data = Slices.allocate(encodedArraySize(rawElements.size(), totalLength));
+        int position = encodeArrayHeading(rawElements.size(), index -> rawElements.get(index).length(), data, 0);
+        for (Slice element : rawElements) {
+            data.setBytes(position, element);
+            position += element.length();
+        }
+        return Variant.from(EMPTY_METADATA, data);
+    }
+
+    private static Variant buildRawObjectWithPhysicalOrder(List<String> fieldNames, List<Slice> rawFieldValues, int[] physicalOrder)
+    {
         int fieldCount = fieldNames.size();
         int[] valueOffsets = new int[fieldCount];
         int totalLength = 0;
         for (int logicalIndex : physicalOrder) {
             valueOffsets[logicalIndex] = totalLength;
-            totalLength += fieldValues.get(logicalIndex).data().length();
+            totalLength += rawFieldValues.get(logicalIndex).length();
         }
 
         Metadata metadata = Metadata.of(fieldNames.stream().map(Slices::utf8Slice).toList());
@@ -389,10 +540,37 @@ class TestVariantUtil
 
         int writePosition = headerSize;
         for (int logicalIndex : physicalOrder) {
-            Slice fieldValue = fieldValues.get(logicalIndex).data();
+            Slice fieldValue = rawFieldValues.get(logicalIndex);
             data.setBytes(writePosition, fieldValue);
             writePosition += fieldValue.length();
         }
         return Variant.from(metadata, data);
+    }
+
+    private static Variant buildNestedArrays(int depth, Variant leaf)
+    {
+        Slice current = leaf.data();
+        for (int i = 0; i < depth; i++) {
+            int currentLength = current.length();
+            Slice next = Slices.allocate(encodedArraySize(1, currentLength));
+            int headerSize = encodeArrayHeading(1, _ -> currentLength, next, 0);
+            next.setBytes(headerSize, current);
+            current = next;
+        }
+        return Variant.from(EMPTY_METADATA, current);
+    }
+
+    private static Variant buildNestedObjects(int depth, Variant leaf)
+    {
+        Metadata metadata = Metadata.of(ImmutableList.of(utf8Slice("k")));
+        Slice current = leaf.data();
+        for (int i = 0; i < depth; i++) {
+            int currentLength = current.length();
+            Slice next = Slices.allocate(encodedObjectSize(0, 1, currentLength));
+            int headerSize = encodeObjectHeading(1, _ -> 0, _ -> currentLength, next, 0);
+            next.setBytes(headerSize, current);
+            current = next;
+        }
+        return Variant.from(metadata, current);
     }
 }

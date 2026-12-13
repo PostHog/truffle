@@ -889,6 +889,141 @@ final class TestHoglakeDedicatedLocalRead
     }
 
     @Test
+    void testDedicatedReadPathSkipsAdaptiveShrinkingForDeletionVectorsAndMissingSplitOffsets()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("remote-adaptive-guards-jwks.json");
+        writeJwks(jwksFile, key, KID);
+
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
+        String plainPath = "s3://example-remote/events/team_id=4/plain.parquet";
+        String dvDataPath = "s3://example-remote/events/team_id=4/with_dv.parquet";
+        String dvPath = "s3://example-remote/events/team_id=4/with_dv.dv";
+        String noOffsetsPath = "s3://example-remote/events/team_id=4/no_offsets.parquet";
+        String teamPrefix = "/v1/catalogs/catalog-a/namespaces/team_4";
+
+        try (DedicatedTestServer server = DedicatedTestServer.start(new CopyOnWriteArrayList<>(), request -> {
+            if (request.isLocalOnly()) {
+                return new Response(404, "{}");
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix)) {
+                return new Response(200, "{\"name\":\"team_4\",\"remote\":true}");
+            }
+            if (request.rawPath().equals(teamPrefix + "/tables/events")) {
+                return new Response(200,
+                        """
+                        {
+                          "name": "events",
+                          "namespace": "team_4",
+                          "table_uuid": "%s",
+                          "read_snapshot_id": 5,
+                          "remote": true,
+                          "columns": [
+                            {"field_id": 1, "ordinal": 0, "name": "id", "type": "long", "nullable": false}
+                          ],
+                          "record_count": 6,
+                          "file_count": 3,
+                          "file_size_bytes": 1260000000
+                        }
+                        """.formatted(ALICE_TABLE_UUID));
+            }
+            if (request.rawPathAndQuery().equals(teamPrefix + "/tables/events/scan?snapshot=5&table_uuid=" + ALICE_TABLE_UUID + "&include=split_offsets")) {
+                return new Response(200,
+                        """
+                        [
+                          {
+                            "data_file": {
+                              "data_file_id": 1,
+                              "path": "%s",
+                              "record_count": 2,
+                              "file_size_bytes": 600000000,
+                              "footer_size": 1000,
+                              "file_format": "parquet",
+                              "begin_snapshot": 5,
+                              "split_offsets": [4, 100000000, 200000000, 350000000, 500000000]
+                            }
+                          },
+                          {
+                            "data_file": {
+                              "data_file_id": 2,
+                              "path": "%s",
+                              "record_count": 2,
+                              "file_size_bytes": 600000000,
+                              "footer_size": 1000,
+                              "file_format": "parquet",
+                              "begin_snapshot": 5,
+                              "split_offsets": [4, 100000000, 200000000, 350000000, 500000000]
+                            },
+                            "delete_file": {
+                              "delete_file_id": 20,
+                              "data_file_id": 2,
+                              "path": "%s",
+                              "file_format": "puffin-dv",
+                              "delete_count": 1,
+                              "file_size_bytes": 128,
+                              "begin_snapshot": 5
+                            }
+                          },
+                          {
+                            "data_file": {
+                              "data_file_id": 3,
+                              "path": "%s",
+                              "record_count": 2,
+                              "file_size_bytes": 60000000,
+                              "footer_size": 1000,
+                              "file_format": "parquet",
+                              "begin_snapshot": 5
+                            }
+                          }
+                        ]
+                        """.formatted(plainPath, dvDataPath, dvPath, noOffsetsPath));
+            }
+            return new Response(404, "{}");
+        });
+                HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(
+                        server.baseUri(),
+                        Duration.ofSeconds(10),
+                        verifier(jwksFile),
+                        new CredentialCheckingFileSystemFactory(Map.of()),
+                        REMOTE_TARGETS)) {
+            Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4");
+            ConnectorSession connectorSession = TestingConnectorSession.builder()
+                    .setPropertyMetadata(new HoglakeSessionProperties(new HoglakeConfig()).getSessionProperties())
+                    .setIdentity(session.getIdentity().toConnectorIdentity())
+                    .build();
+            ConnectorTransactionHandle tx = new HoglakeTransactionHandle(UUID.randomUUID());
+            try {
+                ConnectorMetadata metadata = readPath.metadata(connectorSession, tx);
+                ConnectorTableHandle handle = metadata.getTableHandle(connectorSession, new SchemaTableName("team_4", "events"), Optional.empty(), Optional.empty());
+                ConnectorSplitSource splitSource = readPath.splitManager().getSplits(tx, connectorSession, handle, Set.of(), Constraint.alwaysTrue());
+                List<HoglakeSplit> splits = splitSource.getNextBatch(100, DynamicFilterSnapshot.EMPTY).get().stream()
+                        .map(HoglakeSplit.class::cast)
+                        .toList();
+
+                // File without DV and with split_offsets adapts below 100MB -> 5 splits.
+                assertThat(splits.stream().filter(split -> split.path().equals(plainPath)).toList())
+                        .extracting(HoglakeSplit::start)
+                        .containsExactly(0L, 100_000_000L, 200_000_000L, 350_000_000L, 500_000_000L);
+
+                // File with DV keeps configured 256 MiB maxSplitSize -> 3 splits instead of 5.
+                List<HoglakeSplit> dvSplits = splits.stream().filter(split -> split.path().equals(dvDataPath)).toList();
+                assertThat(dvSplits).extracting(HoglakeSplit::start)
+                        .containsExactly(0L, 200_000_000L, 350_000_000L);
+                assertThat(dvSplits).allSatisfy(split -> assertThat(split.deleteFilePath()).contains(dvPath));
+
+                // 60MB file without split_offsets keeps configured 256 MiB maxSplitSize -> 1 whole-file split.
+                assertThat(splits.stream().filter(split -> split.path().equals(noOffsetsPath)).toList())
+                        .singleElement()
+                        .satisfies(split -> assertThat(split.wholeFile()).isTrue());
+            }
+            finally {
+                readPath.end(tx);
+            }
+        }
+    }
+
+    @Test
     void testLocalOnlyScanKeepsSnapshotAndTableUuidOnlyEvenWithPredicate()
             throws Exception
     {

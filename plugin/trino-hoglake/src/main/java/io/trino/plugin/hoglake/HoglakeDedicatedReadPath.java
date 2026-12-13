@@ -1153,19 +1153,20 @@ final class HoglakeDedicatedReadPath
                     footerSize,
                     Optional.empty());
             long fileSizeBytes = dataFile.fileSizeBytes();
-            if (fileSizeBytes <= effectiveMaxSplitSize) {
+            long fileMaxSplitSize = HoglakeSplitManager.fileMaxSplitSize(file, maxSplitSize, effectiveMaxSplitSize);
+            if (fileSizeBytes <= fileMaxSplitSize) {
                 splits.add(wholeFile.withRange(
                         0,
                         fileSizeBytes,
-                        HoglakeSplitManager.splitWeight(fileSizeBytes, effectiveMaxSplitSize),
+                        HoglakeSplitManager.splitWeight(fileSizeBytes, fileMaxSplitSize),
                         Optional.empty()));
                 continue;
             }
-            for (HoglakeSplitManager.ByteRange range : HoglakeSplitManager.planRanges(fileSizeBytes, footerSize, dataFile.splitOffsets(), effectiveMaxSplitSize)) {
+            for (HoglakeSplitManager.ByteRange range : HoglakeSplitManager.planRanges(fileSizeBytes, footerSize, dataFile.splitOffsets(), fileMaxSplitSize)) {
                 splits.add(wholeFile.withRange(
                         range.start(),
                         range.length(),
-                        HoglakeSplitManager.splitWeight(range.length(), effectiveMaxSplitSize),
+                        HoglakeSplitManager.splitWeight(range.length(), fileMaxSplitSize),
                         Optional.empty()));
             }
         }
