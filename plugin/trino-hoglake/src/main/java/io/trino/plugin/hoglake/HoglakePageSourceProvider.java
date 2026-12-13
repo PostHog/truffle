@@ -22,6 +22,7 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.cache.CacheFileSystem;
+import io.trino.filesystem.cache.CacheInputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.Column;
 import io.trino.parquet.Field;
@@ -30,6 +31,7 @@ import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.PrimitiveField;
+import io.trino.parquet.VariantField;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
@@ -140,6 +142,7 @@ public class HoglakePageSourceProvider
     private final Optional<CacheKey> catalogCacheKey;
     private final boolean s3SecurityMappingEnabled;
     private final ParquetReaderOptions readerOptions;
+    private final HoglakeParquetPrefetchExecutor prefetchExecutor;
 
     public HoglakePageSourceProvider(TrinoFileSystemFactory fileSystemFactory)
     {
@@ -151,15 +154,42 @@ public class HoglakePageSourceProvider
         this(fileSystemFactory, footerCache, Optional.empty(), false);
     }
 
+    HoglakePageSourceProvider(
+            TrinoFileSystemFactory fileSystemFactory,
+            HoglakeParquetFooterCache footerCache,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
+    {
+        this(fileSystemFactory, footerCache, Optional.empty(), false, ParquetReaderOptions.defaultOptions(), prefetchExecutor);
+    }
+
     public HoglakePageSourceProvider(TrinoFileSystemFactory fileSystemFactory, HoglakeParquetFooterCache footerCache, Optional<CacheKey> catalogCacheKey, boolean s3SecurityMappingEnabled)
     {
-        this(fileSystemFactory, footerCache, catalogCacheKey, s3SecurityMappingEnabled, ParquetReaderOptions.defaultOptions());
+        this(fileSystemFactory, footerCache, catalogCacheKey, s3SecurityMappingEnabled, ParquetReaderOptions.defaultOptions(), null);
+    }
+
+    HoglakePageSourceProvider(
+            TrinoFileSystemFactory fileSystemFactory,
+            HoglakeParquetFooterCache footerCache,
+            Optional<CacheKey> catalogCacheKey,
+            boolean s3SecurityMappingEnabled,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
+    {
+        this(fileSystemFactory, footerCache, catalogCacheKey, s3SecurityMappingEnabled, ParquetReaderOptions.defaultOptions(), prefetchExecutor);
     }
 
     @VisibleForTesting
     HoglakePageSourceProvider(TrinoFileSystemFactory fileSystemFactory, ParquetReaderOptions readerOptions)
     {
-        this(fileSystemFactory, HoglakeParquetFooterCache.disabled(), Optional.empty(), false, readerOptions);
+        this(fileSystemFactory, HoglakeParquetFooterCache.disabled(), Optional.empty(), false, readerOptions, null);
+    }
+
+    @VisibleForTesting
+    HoglakePageSourceProvider(
+            TrinoFileSystemFactory fileSystemFactory,
+            ParquetReaderOptions readerOptions,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
+    {
+        this(fileSystemFactory, HoglakeParquetFooterCache.disabled(), Optional.empty(), false, readerOptions, prefetchExecutor);
     }
 
     private HoglakePageSourceProvider(
@@ -167,13 +197,15 @@ public class HoglakePageSourceProvider
             HoglakeParquetFooterCache footerCache,
             Optional<CacheKey> catalogCacheKey,
             boolean s3SecurityMappingEnabled,
-            ParquetReaderOptions readerOptions)
+            ParquetReaderOptions readerOptions,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
     {
         this.readerOptions = requireNonNull(readerOptions, "readerOptions is null");
         this.catalogCacheKey = requireNonNull(catalogCacheKey, "catalogCacheKey is null");
         this.s3SecurityMappingEnabled = s3SecurityMappingEnabled;
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.footerCache = requireNonNull(footerCache, "footerCache is null");
+        this.prefetchExecutor = prefetchExecutor;
     }
 
     @Override
@@ -490,7 +522,30 @@ public class HoglakePageSourceProvider
         if (fileSize >= 0 && fileSize <= options.getSmallFileThreshold().toBytes()) {
             return new HoglakeMemoryParquetDataSource(inputFile, fileSize, memoryContext);
         }
-        return new HoglakeParquetDataSource(inputFile, fileSize, options);
+        HoglakeParquetPrefetchExecutor executor = (prefetchExecutor != null && isPrefetchableInputFile(inputFile))
+                ? prefetchExecutor
+                : null;
+        return new HoglakeParquetDataSource(inputFile, fileSize, options, executor);
+    }
+
+    /**
+     * Enables parallel range prefetching only for uncached remote object-store
+     * files (S3). Local, in-memory, and NVMe-cached inputs have sub-millisecond
+     * reads where background thread handoff only adds overhead.
+     */
+    static boolean isPrefetchableInputFile(TrinoInputFile inputFile)
+    {
+        if (inputFile instanceof CacheInputFile) {
+            return false;
+        }
+        Optional<String> scheme = inputFile.location().scheme();
+        if (scheme.isEmpty()) {
+            return false;
+        }
+        return switch (scheme.get().toLowerCase(ENGLISH)) {
+            case "s3", "s3a", "s3n" -> true;
+            default -> false;
+        };
     }
 
     private static ConnectorPageSource createParquetPageSource(
@@ -544,6 +599,7 @@ public class HoglakePageSourceProvider
         // Reader columns + page adaptations (nulls for unbound columns).
         List<Column> parquetColumns = new ArrayList<>();
         Set<ColumnPath> separatelyPlannedColumns = new HashSet<>();
+        Set<ColumnDescriptor> lazyVariantDescriptors = new HashSet<>();
         List<HoglakePageSource.ColumnAdaptation> adaptations = new ArrayList<>();
         for (int i = 0; i < columns.size(); i++) {
             HoglakeColumnHandle column = columns.get(i);
@@ -564,6 +620,11 @@ public class HoglakePageSourceProvider
                     Field value = constructField(RowType.from(List.of(physicalFields.get(1))), groupColumn).orElseThrow();
                     separatelyPlannedColumns.add(leafPath(metadata));
                     separatelyPlannedColumns.add(leafPath(value));
+                    if (!predicate.isAll()) {
+                        collectPrimitiveDescriptors(typedValue, lazyVariantDescriptors);
+                        collectPrimitiveDescriptors(metadata, lazyVariantDescriptors);
+                        collectPrimitiveDescriptors(value, lazyVariantDescriptors);
+                    }
                     int typedValueChannel = parquetColumns.size();
                     parquetColumns.add(new Column(column.name(), typedValue));
                     parquetColumns.add(new Column(column.name(), metadata));
@@ -577,6 +638,12 @@ public class HoglakePageSourceProvider
                     continue;
                 }
                 Field field = constructField(shredding.physicalType(), groupColumn).orElseThrow();
+                if (!predicate.isAll()) {
+                    // Exclude VARIANT column chunks from speculative prefetch when a predicate
+                    // may filter out batches before the lazy block is materialized, while
+                    // preserving normal range merging across adjacent shredded leaves.
+                    collectPrimitiveDescriptors(field, lazyVariantDescriptors);
+                }
                 if (variantPathAssembly) {
                     // The assembler builds only the paths of the column, and reads SQL NULLs itself
                     adaptations.add(new HoglakePageSource.ShreddedVariantColumn(
@@ -596,6 +663,11 @@ public class HoglakePageSourceProvider
             Optional<Field> field = bindings.get(i).flatMap(parquetField ->
                     readerField(column, lookupColumnByName(messageColumn, parquetField.getName()), split.path()));
             if (field.isPresent()) {
+                if (!predicate.isAll() && column.type().equals(VARIANT)) {
+                    // Exclude native unshredded VARIANT chunks (VariantField metadata + value)
+                    // from speculative prefetch when a predicate may filter out batches.
+                    collectPrimitiveDescriptors(field.get(), lazyVariantDescriptors);
+                }
                 if (HoglakeUnsigned.needsConversion(column)) {
                     adaptations.add(new HoglakePageSource.UnsignedColumn(parquetColumns.size(), column));
                 }
@@ -654,6 +726,20 @@ public class HoglakePageSourceProvider
         // The reader charges into the split's one aggregation, alongside the
         // deletion vector's bitmap, so there is a single total to report.
         AggregatedMemoryContext allocation = resources.allocation();
+        if (!lazyVariantDescriptors.isEmpty() && dataSource instanceof HoglakeParquetDataSource hoglakeDataSource && !rowGroups.isEmpty()) {
+            List<HoglakeParquetDataSource.ByteInterval> excluded = new ArrayList<>();
+            for (RowGroupInfo rowGroup : rowGroups) {
+                for (ColumnDescriptor descriptor : lazyVariantDescriptors) {
+                    ColumnChunkMetadata chunk = rowGroup.prunedBlockMetadata().getColumnChunkMetaData(descriptor);
+                    if (chunk != null && chunk.getTotalSize() > 0) {
+                        excluded.add(new HoglakeParquetDataSource.ByteInterval(
+                                chunk.getStartingPos(),
+                                chunk.getStartingPos() + chunk.getTotalSize()));
+                    }
+                }
+            }
+            hoglakeDataSource.setNoPrefetchIntervals(excluded);
+        }
         // The reader appends the file row position of every row as an extra
         // channel when a deletion vector must be applied. That position is
         // the row's original, file-relative ordinal — row-group offsets
@@ -803,6 +889,10 @@ public class HoglakePageSourceProvider
     {
         if (field instanceof PrimitiveField primitive) {
             descriptors.add(primitive.getDescriptor());
+        }
+        else if (field instanceof VariantField variant) {
+            collectPrimitiveDescriptors(variant.getMetadata(), descriptors);
+            collectPrimitiveDescriptors(variant.getValue(), descriptors);
         }
         else if (field instanceof GroupField group) {
             for (Optional<Field> child : group.getChildren()) {

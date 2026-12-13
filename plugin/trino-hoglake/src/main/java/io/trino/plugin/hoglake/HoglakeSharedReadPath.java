@@ -81,6 +81,15 @@ final class HoglakeSharedReadPath
 
     HoglakeSharedReadPath(HoglakeSharedConfig config, HoglakeSharedSessionVerifier verifier, TrinoFileSystemFactory fileSystemFactory)
     {
+        this(config, verifier, fileSystemFactory, null);
+    }
+
+    HoglakeSharedReadPath(
+            HoglakeSharedConfig config,
+            HoglakeSharedSessionVerifier verifier,
+            TrinoFileSystemFactory fileSystemFactory,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
+    {
         this.verifier = requireNonNull(verifier, "verifier is null");
         baseUri = HoglakeClient.validateBaseUri(config.getUri().toASCIIString()).toString();
         String path = URI.create(baseUri).getRawPath();
@@ -92,11 +101,11 @@ final class HoglakeSharedReadPath
                 .build();
         sessionFileSystems = new SessionFileSystemFactory(verifier, requireNonNull(fileSystemFactory, "fileSystemFactory is null"));
         footerCache = new HoglakeParquetFooterCache(
-                HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_MAX_SIZE,
+                HoglakeParquetFooterCache.defaultCallerScopedMaxSize(),
                 HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_TTL);
         // No shared data cache; parsed footers are isolated by the caller's verified storage session.
         pageSources = HoglakeStorageRedaction.redactPageSourceProvider(
-                new SharedPageSourceProvider(verifier, new HoglakePageSourceProvider(sessionFileSystems, footerCache), sessionFileSystems),
+                new SharedPageSourceProvider(verifier, new HoglakePageSourceProvider(sessionFileSystems, footerCache, prefetchExecutor), sessionFileSystems),
                 HoglakeSharedReadPath::storageDenial);
     }
 

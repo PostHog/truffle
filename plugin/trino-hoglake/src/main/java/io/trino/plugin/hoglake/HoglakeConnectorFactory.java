@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.hoglake;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Binder;
@@ -47,6 +48,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static io.airlift.bootstrap.ClosingBinder.closingBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.trino.plugin.base.Versions.checkStrictSpiVersionMatch;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -139,7 +141,8 @@ public class HoglakeConnectorFactory
      * security mapping, a cache or another file system would each be a second
      * source of authority or a store shared between callers.
      */
-    private static Map<String, String> sessionOnlyS3Properties(Map<String, String> config, String modeProperty)
+    @VisibleForTesting
+    static Map<String, String> sessionOnlyS3Properties(Map<String, String> config, String modeProperty)
     {
         for (String name : config.keySet()) {
             boolean storage = name.startsWith("s3.") || name.startsWith("fs.") || name.startsWith("hoglake.s3.") ||
@@ -155,6 +158,8 @@ public class HoglakeConnectorFactory
         return ImmutableMap.<String, String>builder()
                 .putAll(config)
                 .put("fs.s3.enabled", "true")
+                .put("s3.tcp-keep-alive", "true")
+                .put("s3.connection-max-idle-time", "60s")
                 .buildOrThrow();
     }
 
@@ -176,6 +181,15 @@ public class HoglakeConnectorFactory
         public void configure(Binder binder)
         {
             configBinder(binder).bindConfig(HoglakeSharedConfig.class);
+            closingBinder(binder).registerCloseable(HoglakeParquetPrefetchExecutor.class);
+        }
+
+        @Provides
+        @Singleton
+        @SuppressWarnings("CloseableProvides") // Registered with ClosingBinder above.
+        public HoglakeParquetPrefetchExecutor prefetchExecutor()
+        {
+            return new HoglakeParquetPrefetchExecutor();
         }
 
         @Provides
@@ -199,6 +213,7 @@ public class HoglakeConnectorFactory
                 HoglakeSharedHttpClient client,
                 HoglakeSharedSessionVerifier verifier,
                 LifeCycleManager lifeCycleManager,
+                HoglakeParquetPrefetchExecutor prefetchExecutor,
                 Injector injector)
         {
             Optional<HoglakeSharedReadPath> readPath = Optional.empty();
@@ -212,7 +227,7 @@ public class HoglakeConnectorFactory
             if (storageRegion.isPresent()) {
                 // Only the read path's bootstrap binds a file system
                 TrinoFileSystemFactory fileSystemFactory = injector.getInstance(TrinoFileSystemFactory.class);
-                readPath = Optional.of(new HoglakeSharedReadPath(config, verifier, fileSystemFactory));
+                readPath = Optional.of(new HoglakeSharedReadPath(config, verifier, fileSystemFactory, prefetchExecutor));
                 if (config.getReadSessionProfile().isPresent()) {
                     // The same verifier, issuer, keys and limits as the dedicated catalog. Its grants
                     // bound every file; its remote targets are the only ones this catalog reads.
@@ -236,13 +251,15 @@ public class HoglakeConnectorFactory
                             config.getReadSessionRemoteTargets(),
                             config.isWriteSessionLocalWrite(),
                             trinoVersion,
-                            pageSorter)
+                            pageSorter,
+                            prefetchExecutor)
                             : HoglakeDedicatedReadPath.forRemoteTeamSchema(
                             config.getUri(),
                             Duration.ofNanos(config.getRequestTimeout().roundTo(NANOSECONDS)),
                             readSessionVerifier,
                             fileSystemFactory,
-                            config.getReadSessionRemoteTargets()));
+                            config.getReadSessionRemoteTargets(),
+                            prefetchExecutor));
                 }
             }
             return new HoglakeSharedConnector(client, verifier, lifeCycleManager, readPath, readSessions);

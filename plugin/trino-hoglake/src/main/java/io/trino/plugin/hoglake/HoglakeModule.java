@@ -54,6 +54,7 @@ public class HoglakeModule
         configBinder(binder).bindConfig(HoglakeConfig.class);
         configBinder(binder).bindConfig(S3SecurityMappingEnabledConfig.class);
         closingBinder(binder).registerCloseable(HoglakeClient.class);
+        closingBinder(binder).registerCloseable(HoglakeParquetPrefetchExecutor.class);
         newSetBinder(binder, SessionPropertiesProvider.class).addBinding().to(HoglakeSessionProperties.class).in(Scopes.SINGLETON);
 
         Provider<CatalogName> catalogName = binder.getProvider(CatalogName.class);
@@ -138,9 +139,27 @@ public class HoglakeModule
 
     @Provides
     @Singleton
-    public static ConnectorPageSourceProvider createPageSourceProvider(TrinoFileSystemFactory fileSystemFactory, HoglakeParquetFooterCache footerCache, HoglakeConfig config, S3SecurityMappingEnabledConfig securityMappingConfig)
+    @SuppressWarnings("CloseableProvides") // Registered with ClosingBinder above.
+    public static HoglakeParquetPrefetchExecutor createParquetPrefetchExecutor()
     {
-        return new HoglakePageSourceProvider(fileSystemFactory, footerCache, Optional.of(CacheKey.of("hoglake-data-v1", config.getUri(), config.getCatalog())), securityMappingConfig.isEnabled());
+        return new HoglakeParquetPrefetchExecutor();
+    }
+
+    @Provides
+    @Singleton
+    public static ConnectorPageSourceProvider createPageSourceProvider(
+            TrinoFileSystemFactory fileSystemFactory,
+            HoglakeParquetFooterCache footerCache,
+            HoglakeConfig config,
+            S3SecurityMappingEnabledConfig securityMappingConfig,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
+    {
+        return new HoglakePageSourceProvider(
+                fileSystemFactory,
+                footerCache,
+                Optional.of(CacheKey.of("hoglake-data-v1", config.getUri(), config.getCatalog())),
+                securityMappingConfig.isEnabled(),
+                prefetchExecutor);
     }
 
     @Provides

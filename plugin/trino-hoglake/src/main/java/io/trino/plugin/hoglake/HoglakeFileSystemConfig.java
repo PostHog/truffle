@@ -59,11 +59,15 @@ final class HoglakeFileSystemConfig
 
     public static Map<String, String> defaults(Map<String, String> properties)
     {
+        ImmutableMap.Builder<String, String> defaults = ImmutableMap.<String, String>builder()
+                .put("s3.region", "us-east-1")
+                .put("s3.tcp-keep-alive", "true")
+                .put("s3.connection-max-idle-time", "60s");
         // Do not make the default modern spelling conflict with an explicit legacy alias.
-        if (properties.containsKey("fs.s3.enabled") || properties.containsKey("fs.native-s3.enabled")) {
-            return ImmutableMap.of("s3.region", "us-east-1");
+        if (!properties.containsKey("fs.s3.enabled") && !properties.containsKey("fs.native-s3.enabled")) {
+            defaults.put("fs.s3.enabled", "true");
         }
-        return ImmutableMap.of("fs.s3.enabled", "true", "s3.region", "us-east-1");
+        return defaults.buildOrThrow();
     }
 
     private static String normalizeValue(String property, String value)

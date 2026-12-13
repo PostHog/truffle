@@ -14,6 +14,7 @@
 package io.trino.plugin.hoglake;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -217,7 +218,7 @@ final class HoglakeDedicatedReadPath
 
     HoglakeDedicatedReadPath(URI baseUri, Duration requestTimeout, HoglakeReadSessionVerifier verifier, TrinoFileSystemFactory fileSystemFactory)
     {
-        this(baseUri, requestTimeout, verifier, fileSystemFactory, Scope.Mode.LOCAL_ONLY, ImmutableSet.of(), false, "unknown", null);
+        this(baseUri, requestTimeout, verifier, fileSystemFactory, Scope.Mode.LOCAL_ONLY, ImmutableSet.of(), false, "unknown", null, null);
     }
 
     /**
@@ -231,10 +232,21 @@ final class HoglakeDedicatedReadPath
             TrinoFileSystemFactory fileSystemFactory,
             Set<String> remoteTargets)
     {
+        return forRemoteTeamSchema(baseUri, requestTimeout, verifier, fileSystemFactory, remoteTargets, null);
+    }
+
+    static HoglakeDedicatedReadPath forRemoteTeamSchema(
+            URI baseUri,
+            Duration requestTimeout,
+            HoglakeReadSessionVerifier verifier,
+            TrinoFileSystemFactory fileSystemFactory,
+            Set<String> remoteTargets,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
+    {
         if (remoteTargets == null || remoteTargets.size() != 2) {
             throw new IllegalArgumentException("Invalid Hoglake read session configuration");
         }
-        return new HoglakeDedicatedReadPath(baseUri, requestTimeout, verifier, fileSystemFactory, Scope.Mode.REMOTE_ONLY, remoteTargets, false, "unknown", null);
+        return new HoglakeDedicatedReadPath(baseUri, requestTimeout, verifier, fileSystemFactory, Scope.Mode.REMOTE_ONLY, remoteTargets, false, "unknown", null, prefetchExecutor);
     }
 
     /**
@@ -249,7 +261,7 @@ final class HoglakeDedicatedReadPath
             TrinoFileSystemFactory fileSystemFactory,
             Set<String> remoteTargets)
     {
-        return forSharedReadSession(baseUri, requestTimeout, verifier, fileSystemFactory, remoteTargets, false, "unknown", null);
+        return forSharedReadSession(baseUri, requestTimeout, verifier, fileSystemFactory, remoteTargets, false, "unknown", null, null);
     }
 
     static HoglakeDedicatedReadPath forSharedReadSession(
@@ -261,6 +273,20 @@ final class HoglakeDedicatedReadPath
             boolean localWrite,
             String trinoVersion,
             PageSorter pageSorter)
+    {
+        return forSharedReadSession(baseUri, requestTimeout, verifier, fileSystemFactory, remoteTargets, localWrite, trinoVersion, pageSorter, null);
+    }
+
+    static HoglakeDedicatedReadPath forSharedReadSession(
+            URI baseUri,
+            Duration requestTimeout,
+            HoglakeReadSessionVerifier verifier,
+            TrinoFileSystemFactory fileSystemFactory,
+            Set<String> remoteTargets,
+            boolean localWrite,
+            String trinoVersion,
+            PageSorter pageSorter,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
     {
         if (remoteTargets == null || remoteTargets.size() != 2) {
             throw new IllegalArgumentException("Invalid Hoglake read session configuration");
@@ -274,7 +300,8 @@ final class HoglakeDedicatedReadPath
                 remoteTargets,
                 localWrite,
                 trinoVersion == null ? "unknown" : trinoVersion,
-                pageSorter);
+                pageSorter,
+                prefetchExecutor);
     }
 
     private HoglakeDedicatedReadPath(
@@ -286,7 +313,8 @@ final class HoglakeDedicatedReadPath
             Set<String> remoteTargets,
             boolean localWrite,
             String trinoVersion,
-            PageSorter pageSorter)
+            PageSorter pageSorter,
+            HoglakeParquetPrefetchExecutor prefetchExecutor)
     {
         this.scope = new Scope(mode, remoteTargets, localWrite);
         this.verifier = requireNonNull(verifier, "verifier is null");
@@ -304,10 +332,14 @@ final class HoglakeDedicatedReadPath
                 scope);
         this.splitManager = new DedicatedSplitManager();
         this.footerCache = new HoglakeParquetFooterCache(
-                HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_MAX_SIZE,
+                HoglakeParquetFooterCache.defaultCallerScopedMaxSize(),
                 HoglakeParquetFooterCache.DEFAULT_CALLER_SCOPED_TTL);
         // No shared data cache; parsed footers are isolated by the caller's verified storage session.
-        this.pageSourceProvider = new DedicatedPageSourceProvider(verifier, new HoglakePageSourceProvider(sessionFileSystems, footerCache), sessionFileSystems, scope);
+        this.pageSourceProvider = new DedicatedPageSourceProvider(
+                verifier,
+                new HoglakePageSourceProvider(sessionFileSystems, footerCache, prefetchExecutor),
+                sessionFileSystems,
+                scope);
         this.pageSinkProvider = new DedicatedPageSinkProvider(
                 verifier,
                 new HoglakePageSinkProvider(sessionFileSystems, trinoVersion, pageSorter),
@@ -1122,7 +1154,8 @@ final class HoglakeDedicatedReadPath
         }
     }
 
-    private static List<HoglakeSplit> toLocalSplits(List<HoglakeDtos.ScanFile> scanFiles, long maxSplitSize)
+    @VisibleForTesting
+    static List<HoglakeSplit> toLocalSplits(List<HoglakeDtos.ScanFile> scanFiles, long maxSplitSize)
     {
         long effectiveMaxSplitSize = HoglakeSplitManager.effectiveMaxSplitSize(scanFiles, maxSplitSize);
         ImmutableList.Builder<HoglakeSplit> splits = ImmutableList.builder();
