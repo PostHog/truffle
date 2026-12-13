@@ -822,7 +822,10 @@ final class TestHoglakeDedicatedLocalRead
                 List<HoglakeSplit> splits = splitSource.getNextBatch(100, DynamicFilterSnapshot.EMPTY).get().stream()
                         .map(HoglakeSplit.class::cast)
                         .toList();
-                assertThat(splits).extracting(HoglakeSplit::start).containsExactly(0L, 200_000_000L, 350_000_000L);
+                // A single 600MB file adapts its effective target split size below 100MB, so
+                // every row-group offset becomes a split boundary without cutting inside a row group.
+                assertThat(splits).extracting(HoglakeSplit::start)
+                        .containsExactly(0L, 100_000_000L, 200_000_000L, 350_000_000L, 500_000_000L);
                 assertThat(splits).allSatisfy(split -> assertThat(split.recordCount()).isEqualTo(-1L));
             }
             finally {
