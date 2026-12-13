@@ -163,6 +163,8 @@ public final class Header
         OBJECT,
         ARRAY;
 
+        private static final BasicType[] VALUES = values();
+
         public boolean isContainer()
         {
             return this == OBJECT || this == ARRAY;
@@ -171,7 +173,7 @@ public final class Header
         private static BasicType fromHeader(byte header)
         {
             int basicTypeBits = (header & 0b0000_0011);
-            return values()[basicTypeBits];
+            return VALUES[basicTypeBits];
         }
     }
 
@@ -199,11 +201,13 @@ public final class Header
         TIMESTAMP_NTZ_NANOS,
         UUID;
 
+        private static final PrimitiveType[] VALUES = values();
+
         private static PrimitiveType fromHeader(byte header)
         {
             // Bits 2-7 represent the primitive type
             int primitiveTypeBits = (header & 0b1111_1100) >>> 2;
-            return values()[primitiveTypeBits];
+            return VALUES[primitiveTypeBits];
         }
     }
 }
