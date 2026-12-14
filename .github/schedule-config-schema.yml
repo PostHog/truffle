@@ -47,6 +47,12 @@ items:
         the test job in ci.yml.
       type: integer
       minimum: 1
+    shards:
+      description: >-
+        Number of parallel shards to split test execution into. Defaults to 1 (unsharded).
+        When greater than 1, each shard runs a deterministic round-robin subset of test classes.
+      type: integer
+      minimum: 1
     notify-channels:
       description: Slack channel IDs to notify when tests fail on master or release branches
       type: array

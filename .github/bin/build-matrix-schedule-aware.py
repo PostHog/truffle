@@ -121,17 +121,18 @@ class ScheduleConfigItem:
     profiles: list[str] = field(default_factory=list)
     runners: list[str] = field(default_factory=list)
     timeout_minutes: int | None = None
+    shards: int = 1
     notify_channels: list[str] = field(default_factory=list)
     when: ScheduleFilter | None = None
     matrix_properties: dict[str, Any] = field(default_factory=dict)
 
-    def build_matrix_includes(self) -> list[dict[str, str | list[str]]]:
+    def build_matrix_includes(self) -> list[dict[str, Any]]:
         """Build a list of matrix cells for all tests in this set."""
         return self._matrix_includes_from(self.module_sets)
 
     def build_impacted_matrix_includes(
         self, impacted: set[str]
-    ) -> list[dict[str, str | list[str]]]:
+    ) -> list[dict[str, Any]]:
         """Build a list of matrix cells for impacted tests in this set."""
         if self.when and not self.when.impacted:
             return []
@@ -145,26 +146,37 @@ class ScheduleConfigItem:
 
     def _matrix_includes_from(
         self, module_sets: list[list[str]]
-    ) -> list[dict[str, str | list[str]]]:
+    ) -> list[dict[str, Any]]:
         includes = []
         for module_set, profile in itertools.product(
             module_sets, self.profiles or [None]
         ):
-            include: dict[str, str | list[str]] = {"modules": ",".join(module_set)}
-            if profile:
-                include["profile"] = profile
-            if self.runners:
-                include["runners"] = self.runners
-            if self.timeout_minutes is not None:
-                include["timeout-minutes"] = self.timeout_minutes
-            if self.notify_channels:
-                include["notify-channels"] = self.notify_channels
-            if self.matrix_properties:
-                include.update(self.matrix_properties)
-            include["name"] = build_test_name(
-                module_set, profile, self.matrix_properties
+            shard_indices: list[int | None] = (
+                list(range(1, self.shards + 1)) if self.shards > 1 else [None]
             )
-            includes.append(include)
+            for shard_index in shard_indices:
+                include: dict[str, Any] = {"modules": ",".join(module_set)}
+                if profile:
+                    include["profile"] = profile
+                if self.runners:
+                    include["runners"] = self.runners
+                if self.timeout_minutes is not None:
+                    include["timeout-minutes"] = self.timeout_minutes
+                if self.notify_channels:
+                    include["notify-channels"] = self.notify_channels
+                if self.matrix_properties:
+                    include.update(self.matrix_properties)
+                if shard_index is not None:
+                    include["shard_index"] = shard_index
+                    include["shard_total"] = self.shards
+                include["name"] = build_test_name(
+                    module_set,
+                    profile,
+                    self.matrix_properties,
+                    shard_index=shard_index,
+                    shard_total=self.shards if shard_index is not None else None,
+                )
+                includes.append(include)
         return includes
 
     def matches_event(self, github_context: dict[str, Any]) -> bool:
@@ -185,14 +197,21 @@ def has_impacted_module(module_set: list[str], impacted: set[str]) -> bool:
 
 
 def build_test_name(
-    module_set: list[str], profile: str | None, additional_properties: dict[str, Any]
+    module_set: list[str],
+    profile: str | None,
+    additional_properties: dict[str, Any],
+    shard_index: int | None = None,
+    shard_total: int | None = None,
 ) -> str:
     values = list(module_set)
     if profile:
         values.append(profile)
     for key in sorted(additional_properties):
         values.append(f"{key}={additional_properties[key]}")
-    return f"test ({', '.join(values)})"
+    label = ", ".join(values)
+    if shard_index is not None and shard_total is not None and shard_total > 1:
+        return f"test ({label} ({shard_index}/{shard_total}))"
+    return f"test ({label})"
 
 
 def load_schedule_configs(stream) -> list[ScheduleConfigItem]:
@@ -219,6 +238,11 @@ def load_schedule_configs(stream) -> list[ScheduleConfigItem]:
             raise ValueError(
                 f"timeout-minutes should be a positive integer, was {timeout_minutes}"
             )
+        shards = item.get("shards", 1)
+        if "shards" in item and (
+            isinstance(shards, bool) or not isinstance(shards, int) or shards <= 0
+        ):
+            raise ValueError(f"shards should be a positive integer, was {shards}")
         notify_channels = _expect_str_list(item, "notify-channels")
         when = (
             load_when(_require_type(item["when"], dict, "when"))
@@ -236,6 +260,7 @@ def load_schedule_configs(stream) -> list[ScheduleConfigItem]:
                 profiles=profiles,
                 runners=runners,
                 timeout_minutes=timeout_minutes,
+                shards=shards,
                 notify_channels=notify_channels,
                 when=when,
                 matrix_properties=matrix_properties,
@@ -253,6 +278,8 @@ def check_matrix_properties(matrix_properties: dict[str, Any]) -> None:
         "timeout-minutes",
         "notify-channels",
         "name",
+        "shard_index",
+        "shard_total",
     }
     conflicts = reserved.intersection(matrix_properties.keys())
     if conflicts:
@@ -498,6 +525,8 @@ class TestBuild(unittest.TestCase):
                                  - modules: t
                                  - modules: [u]
                                    timeout-minutes: 45
+                                 - modules: [v]
+                                   shards: 4
                                 """)
         with tempfile.TemporaryFile("w+") as config_file:
             config_file.write(configs)
@@ -526,6 +555,7 @@ class TestBuild(unittest.TestCase):
                 ScheduleConfigItem([["q", "r", "s"]]),
                 ScheduleConfigItem([["t"]]),
                 ScheduleConfigItem([["u"]], timeout_minutes=45),
+                ScheduleConfigItem([["v"]], shards=4),
             ],
         )
 
@@ -538,6 +568,149 @@ class TestBuild(unittest.TestCase):
                     load_schedule_configs(
                         f"- {{ modules: a, timeout-minutes: {timeout} }}"
                     )
+
+    def test_load_schedule_configs_invalid_shards(self):
+        for shards in ["null", "0", "-1", "true", "'4'", "2.5"]:
+            with self.subTest(shards=shards):
+                with self.assertRaisesRegex(
+                    ValueError, "shards should be a positive integer"
+                ):
+                    load_schedule_configs(f"- {{ modules: a, shards: {shards} }}")
+
+    def test_check_matrix_properties_reserved_shard_keys(self):
+        for key in ["shard_index", "shard_total"]:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, "reserved keys"):
+                    load_schedule_configs(
+                        f"- {{ modules: a, matrix-properties: {{ {key}: 1 }} }}"
+                    )
+
+    def test_build_matrix_shards(self):
+        configs = [
+            ScheduleConfigItem(
+                [["testing/trino-tests"]], timeout_minutes=60, shards=4
+            ),
+            ScheduleConfigItem([["plugin/trino-hoglake"]], shards=1),
+        ]
+        matrix = build_matrix_json(configs, set(), {"event_name": "push"})
+        self.assertEqual(
+            matrix,
+            {
+                "include": [
+                    {
+                        "modules": "testing/trino-tests",
+                        "timeout-minutes": 60,
+                        "shard_index": 1,
+                        "shard_total": 4,
+                        "name": "test (testing/trino-tests (1/4))",
+                    },
+                    {
+                        "modules": "testing/trino-tests",
+                        "timeout-minutes": 60,
+                        "shard_index": 2,
+                        "shard_total": 4,
+                        "name": "test (testing/trino-tests (2/4))",
+                    },
+                    {
+                        "modules": "testing/trino-tests",
+                        "timeout-minutes": 60,
+                        "shard_index": 3,
+                        "shard_total": 4,
+                        "name": "test (testing/trino-tests (3/4))",
+                    },
+                    {
+                        "modules": "testing/trino-tests",
+                        "timeout-minutes": 60,
+                        "shard_index": 4,
+                        "shard_total": 4,
+                        "name": "test (testing/trino-tests (4/4))",
+                    },
+                    {
+                        "modules": "plugin/trino-hoglake",
+                        "name": "test (plugin/trino-hoglake)",
+                    },
+                ]
+            },
+        )
+
+    def test_fork_ci_sharded_and_pruned_pr_matrix(self):
+        with Path(".github/schedule-config.yml").open() as stream:
+            configs = load_schedule_configs(stream)
+
+        all_modules = {
+            module
+            for item in configs
+            for module_set in item.module_sets
+            for module in module_set
+        }
+        pr_matrix = build_matrix_json(
+            configs,
+            all_modules,
+            {"event_name": "pull_request", "event": {"pull_request": {"labels": []}}},
+        )
+        pr_names = [item["name"] for item in pr_matrix["include"]]
+
+        # Sharded modules expand completely with clean naming.
+        for mod, total in [
+            ("testing/trino-tests", 4),
+            ("core/trino-main", 3),
+            ("plugin/trino-hive", 2),
+        ]:
+            shards = [
+                item
+                for item in pr_matrix["include"]
+                if item["modules"] == mod and "profile" not in item
+            ]
+            self.assertEqual(
+                [(s["shard_index"], s["shard_total"]) for s in shards],
+                [(i, total) for i in range(1, total + 1)],
+            )
+            self.assertEqual(
+                [s["name"] for s in shards],
+                [f"test ({mod} ({i}/{total}))" for i in range(1, total + 1)],
+            )
+
+        # Unshipped connectors and extended hive profiles stay off PRs.
+        pr_modules = {item["modules"] for item in pr_matrix["include"]}
+        unshipped = {
+            "plugin/trino-bigquery",
+            "plugin/trino-cassandra",
+            "plugin/trino-clickhouse",
+            "plugin/trino-delta-lake",
+            "plugin/trino-druid",
+            "plugin/trino-duckdb",
+            "plugin/trino-elasticsearch",
+            "plugin/trino-exasol",
+            "plugin/trino-google-sheets",
+        }
+        self.assertEqual(pr_modules & unshipped, set())
+        self.assertNotIn("test (plugin/trino-hive, fte-tests)", pr_names)
+        self.assertNotIn("test (plugin/trino-hive, test-parquet)", pr_names)
+
+        # Nightly schedule still includes unshipped connectors and extended hive profiles.
+        nightly_matrix = build_matrix_json(
+            configs,
+            set(),
+            {"event_name": "schedule", "event": {"schedule": "0 0 * * *"}},
+        )
+        nightly_modules = {item["modules"] for item in nightly_matrix["include"]}
+        nightly_names = {item["name"] for item in nightly_matrix["include"]}
+        self.assertTrue(unshipped <= nightly_modules)
+        self.assertIn("test (plugin/trino-hive, fte-tests)", nightly_names)
+        self.assertIn("test (plugin/trino-hive, test-parquet)", nightly_names)
+
+        # Opt-in label runs extended hive profiles on PRs.
+        labeled_matrix = build_matrix_json(
+            configs,
+            {"plugin/trino-hive"},
+            {
+                "event_name": "pull_request",
+                "event": {"pull_request": {"labels": [{"name": "tests:hive-extended"}]}},
+            },
+        )
+        labeled_names = {item["name"] for item in labeled_matrix["include"]}
+        self.assertIn("test (plugin/trino-hive, fte-tests)", labeled_names)
+        self.assertIn("test (plugin/trino-hive, test-parquet)", labeled_names)
 
     def test_matches_scheduled(self):
         nightly_workflow = {

@@ -93,9 +93,24 @@ jobs:
         with:
           driver: docker-container
 
-      # No Maven cache here on purpose. This job publishes an image and any
-      # branch build can write that cache, so reading it would let a branch
-      # decide what goes into a published artifact.
+      # Cache third-party Maven dependencies on master pushes only. GitHub Actions
+      # isolates caches by ref so branch/PR builds cannot write to master's cache,
+      # and Trino's own artifacts are removed before cache save so only external
+      # dependencies are reused.
+      - name: Cache Maven dependencies (master push only)
+        id: maven-cache
+        if: >-
+          github.event_name == 'push'
+          && github.ref == 'refs/heads/master'
+          && steps.metadata.outputs.digest == ''
+          && steps.metadata.outputs.build-digest == ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-${{ runner.arch }}-publish-maven-${{ hashFiles('**/pom.xml', '.mvn/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-publish-maven-
+
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         if: steps.metadata.outputs.digest == '' && steps.metadata.outputs.build-digest == ''
         with:
@@ -128,6 +143,15 @@ jobs:
           core/docker/build.sh -a arm64 -p trino-server-posthog -x -o "$staging_image"
           digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$staging_image" | jq -er 'select(test("^sha256:[0-9a-f]{64}$"))')"
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Remove Trino from local Maven repo to avoid caching it
+        if: >-
+          github.event_name == 'push'
+          && github.ref == 'refs/heads/master'
+          && steps.metadata.outputs.digest == ''
+          && steps.metadata.outputs.build-digest == ''
+          && steps.maven-cache.outputs.cache-hit != 'true'
+        run: rm -rf ~/.m2/repository/io/trino/trino-*
 
       - name: Resolve image tag
         id: tag
