@@ -36,6 +36,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.RecordComponent;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -583,11 +584,22 @@ class TestTrinoCallerTokenClient
                 assertThat(token.get(10, SECONDS)).isEqualTo("token-1");
             }
             assertThat(requests.get()).isEqualTo(1);
+            // The callers that shared the grant in flight count as reuse
+            assertThat(client.getGrantsIssued()).isEqualTo(1);
+            assertThat(client.getTokensReused()).isEqualTo(7);
         }
         finally {
             release.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void testLoggedTextStaysOnOneLine()
+    {
+        assertThat(TrinoCallerTokenClient.printable("db.alice\nforged=1\r\u2028\\x")).isEqualTo("db.alice\\u000aforged=1\\u000d\\u2028\\\\x");
+        assertThat(TrinoCallerTokenClient.printable("example-db.alice+ ü&=name")).isEqualTo("example-db.alice+ ü&=name");
+        assertThat(TrinoCallerTokenClient.printable(null)).isEqualTo("null");
     }
 
     @Test
@@ -813,6 +825,20 @@ class TestTrinoCallerTokenClient
             assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{\"error\":\"temporarily_unavailable\"}"), Failure.UNAVAILABLE, 503);
             assertRequiredFailure(file, reusePeriod, mockResponse(OK, JSON_UTF_8, "{\"access_token\":\"synthetic-opaque-token\"}"), Failure.MALFORMED, 200);
             assertRequiredFailure(file, reusePeriod, null, Failure.TRANSPORT, 0);
+            // A redirect is not a grant refusal
+            assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.FOUND, JSON_UTF_8, SUCCESS), Failure.UNEXPECTED_STATUS, 302);
+            // A 200 whose charset is unknown keeps its status
+            assertRequiredFailure(file, reusePeriod, new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json; charset=no-such-charset"), SUCCESS.getBytes(UTF_8)), Failure.MALFORMED, 200);
+            // A 200 whose body does not arrive is a transport failure
+            assertRequiredFailure(file, reusePeriod, new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json"), new InputStream()
+            {
+                @Override
+                public int read()
+                        throws IOException
+                {
+                    throw new IOException("synthetic connection reset");
+                }
+            }), Failure.TRANSPORT, 200);
         }
         try (var httpClient = new TestingHttpClient(_ -> {
             throw new AssertionError("No request without a cell token");
@@ -884,6 +910,7 @@ class TestTrinoCallerTokenClient
                     .put(Failure.REFUSED, client.getFailedRefused())
                     .put(Failure.THROTTLED, client.getFailedThrottled())
                     .put(Failure.TRANSPORT, client.getFailedTransport())
+                    .put(Failure.UNEXPECTED_STATUS, client.getFailedUnexpectedStatus())
                     .put(Failure.UNAVAILABLE, client.getFailedUnavailable())
                     .buildOrThrow();
             assertThat(counted).allSatisfy((failure, count) -> assertThat(count).as(failure.name()).isEqualTo(failure == expected ? 1 : 0));

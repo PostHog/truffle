@@ -76,6 +76,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 public final class TrinoCallerTokenClient
 {
     private static final Logger log = Logger.get(TrinoCallerTokenClient.class);
+    private static final long WARNING_INTERVAL_NANOS = SECONDS.toNanos(10);
     private static final String GRANT_TYPE = "urn:posthog:params:oauth:grant-type:trino-login";
     private static final int MAX_CELL_TOKEN_FILE_SIZE = 16 * 1024;
     private static final int MAX_GRANT_REQUEST_SIZE = 16 * 1024;
@@ -113,6 +114,9 @@ public final class TrinoCallerTokenClient
     private final AtomicLong requiredAcquisitionFailures = new AtomicLong();
     private final Map<Failure, AtomicLong> failures = Arrays.stream(Failure.values())
             .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong()));
+    private final Map<Failure, AtomicLong> suppressedWarnings = Arrays.stream(Failure.values())
+            .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong()));
+    private final Map<Failure, AtomicLong> nextWarningNanos;
 
     @Inject
     public TrinoCallerTokenClient(@ForTrinoCallerTokens HttpClient httpClient, TrinoCallerTokenConfig config)
@@ -151,6 +155,9 @@ public final class TrinoCallerTokenClient
             throw new IllegalArgumentException("Invalid caller token soft failure hold period");
         }
         this.ticker = requireNonNull(ticker, "ticker is null");
+        long start = ticker.read();
+        nextWarningNanos = Arrays.stream(Failure.values())
+                .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong(start)));
         reusePeriodNanos = reusePeriod.roundTo(NANOSECONDS);
         long softFailureHoldNanos = softFailureHoldPeriod.roundTo(NANOSECONDS);
         if (softFailureHoldNanos == 0) {
@@ -245,7 +252,16 @@ public final class TrinoCallerTokenClient
             }
             // The loader holds the password only for the grant request. A token that
             // this call or a concurrent one was just granted is returned as it is.
-            return uncheckedCacheGet(tokens, evidence, () -> request(verifiedQualifiedLogin, requestPassword, requestTimeout)).token();
+            boolean[] requested = new boolean[1];
+            String token = uncheckedCacheGet(tokens, evidence, () -> {
+                requested[0] = true;
+                return request(verifiedQualifiedLogin, requestPassword, requestTimeout);
+            }).token();
+            if (!requested[0]) {
+                // Another caller's grant, in flight or just held
+                tokensReused.incrementAndGet();
+            }
+            return token;
         }
         catch (RuntimeException e) {
             // Do not retain the loader's failure, only why it failed.
@@ -284,16 +300,50 @@ public final class TrinoCallerTokenClient
             requiredAcquisitionFailures.incrementAndGet();
         }
         String message = "Caller token acquisition failed: login=%s, mode=%s, failure=%s, status=%s".formatted(
-                login,
+                printable(login),
                 soft ? "soft" : "required",
                 exception.failure(),
                 exception.status());
         if (exception.failure() == Failure.HELD) {
             log.debug(message);
+            return;
+        }
+        // At most one warning per class each interval; the counters stay exact.
+        long now = ticker.read();
+        AtomicLong next = nextWarningNanos.get(exception.failure());
+        long due = next.get();
+        if (now - due >= 0 && next.compareAndSet(due, now + WARNING_INTERVAL_NANOS)) {
+            log.warn("%s, similar suppressed=%s", message, suppressedWarnings.get(exception.failure()).getAndSet(0));
         }
         else {
-            log.warn(message);
+            suppressedWarnings.get(exception.failure()).incrementAndGet();
+            log.debug(message);
         }
+    }
+
+    /**
+     * The value with control characters and backslashes escaped, so a log event
+     * stays on one line.
+     */
+    static String printable(String value)
+    {
+        if (value == null) {
+            return "null";
+        }
+        StringBuilder result = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\') {
+                result.append("\\\\");
+            }
+            else if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
+                result.append("\\u%04x".formatted((int) c));
+            }
+            else {
+                result.append(c);
+            }
+        }
+        return result.toString();
     }
 
     @VisibleForTesting
@@ -389,6 +439,12 @@ public final class TrinoCallerTokenClient
     public long getFailedTransport()
     {
         return failures.get(Failure.TRANSPORT).get();
+    }
+
+    @Managed(description = "Failed acquisitions: the issuer answered an unexpected status below 400")
+    public long getFailedUnexpectedStatus()
+    {
+        return failures.get(Failure.UNEXPECTED_STATUS).get();
     }
 
     @Managed(description = "Failed acquisitions: the issuer was unavailable")
@@ -563,18 +619,34 @@ public final class TrinoCallerTokenClient
             if (contentTypes.size() != 1) {
                 throw new AcquisitionException(Failure.MALFORMED, 200);
             }
-            MediaType contentType = MediaType.parse(contentTypes.getFirst());
-            if (!contentType.is(JSON) || !contentType.charset().toJavaUtil().orElse(UTF_8).equals(UTF_8)) {
-                throw new AcquisitionException(Failure.MALFORMED, 200);
-            }
-            try (var input = response.getInputStream()) {
-                byte[] bytes = input.readNBytes(maxResponseBytes + 1);
-                if (bytes.length > maxResponseBytes) {
+            try {
+                // An unparsable media type or an unknown charset throws here
+                MediaType contentType = MediaType.parse(contentTypes.getFirst());
+                if (!contentType.is(JSON) || !contentType.charset().toJavaUtil().orElse(UTF_8).equals(UTF_8)) {
                     throw new AcquisitionException(Failure.MALFORMED, 200);
                 }
-                return parseToken(bytes);
+            }
+            catch (IllegalArgumentException _) {
+                throw new AcquisitionException(Failure.MALFORMED, 200);
+            }
+            byte[] bytes;
+            try (var input = response.getInputStream()) {
+                bytes = input.readNBytes(maxResponseBytes + 1);
             }
             catch (IOException _) {
+                // The issuer answered, but the body did not arrive
+                throw new AcquisitionException(Failure.TRANSPORT, 200);
+            }
+            if (bytes.length > maxResponseBytes) {
+                throw new AcquisitionException(Failure.MALFORMED, 200);
+            }
+            try {
+                return parseToken(bytes);
+            }
+            catch (AcquisitionException e) {
+                throw e;
+            }
+            catch (IOException | RuntimeException _) {
                 throw new AcquisitionException(Failure.MALFORMED, 200);
             }
         }
@@ -591,7 +663,10 @@ public final class TrinoCallerTokenClient
         if (status >= 500) {
             return Failure.UNAVAILABLE;
         }
-        return Failure.REFUSED;
+        if (status >= 400) {
+            return Failure.REFUSED;
+        }
+        return Failure.UNEXPECTED_STATUS;
     }
 
     private static Grant parseToken(byte[] bytes)
@@ -714,9 +789,13 @@ public final class TrinoCallerTokenClient
          */
         THROTTLED,
         /**
-         * No answer: the connection failed or the request timed out.
+         * No complete answer: the connection failed, the request timed out, or the body did not arrive.
          */
         TRANSPORT,
+        /**
+         * The issuer answered a status other than 200 below 400, such as a redirect.
+         */
+        UNEXPECTED_STATUS,
         /**
          * The issuer answered 5xx.
          */

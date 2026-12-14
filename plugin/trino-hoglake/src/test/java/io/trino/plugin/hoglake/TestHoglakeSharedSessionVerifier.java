@@ -552,6 +552,13 @@ class TestHoglakeSharedSessionVerifier
         assertThat(server.getAttribute(name, "RefusedPrincipalMismatch")).isEqualTo(2L);
     }
 
+    @Test
+    void testLoggedTextStaysOnOneLine()
+    {
+        assertThat(HoglakeSharedSessionVerifier.printable("synthetic-db.alice\nforged\\")).isEqualTo("synthetic-db.alice\\u000aforged\\\\");
+        assertThat(HoglakeSharedSessionVerifier.printable(null)).isEqualTo("null");
+    }
+
     private void assertRefusedAs(Refusal expected, Runnable request)
     {
         Map<Refusal, Long> before = refusalCounts();

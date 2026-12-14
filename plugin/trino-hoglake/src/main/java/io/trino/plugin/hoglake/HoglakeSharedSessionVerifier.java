@@ -79,6 +79,7 @@ public final class HoglakeSharedSessionVerifier
     private static final Logger log = Logger.get(HoglakeSharedSessionVerifier.class);
     static final String SESSION_TOKEN = "internal$hoglake_session_jwt";
     private static final long RELOAD_NANOS = SECONDS.toNanos(30);
+    private static final long WARNING_INTERVAL_NANOS = SECONDS.toNanos(10);
     private static final long MAX_VERIFIED_CACHE_SIZE = 4_096;
     private static final java.time.Duration VERIFIED_CACHE_TTL = java.time.Duration.ofSeconds(60);
     private static final Pattern BASE64URL = Pattern.compile("[A-Za-z0-9_-]+");
@@ -107,6 +108,10 @@ public final class HoglakeSharedSessionVerifier
     private final Map<Refusal, AtomicLong> refusals = Arrays.stream(Refusal.values())
             .collect(toImmutableEnumMap(refusal -> refusal, _ -> new AtomicLong()));
     private final AtomicLong keyReloadFailures = new AtomicLong();
+    private final Map<Refusal, AtomicLong> suppressedWarnings = Arrays.stream(Refusal.values())
+            .collect(toImmutableEnumMap(refusal -> refusal, _ -> new AtomicLong()));
+    private final Map<Refusal, AtomicLong> nextWarningNanos = Arrays.stream(Refusal.values())
+            .collect(toImmutableEnumMap(refusal -> refusal, _ -> new AtomicLong(Long.MIN_VALUE)));
     private volatile Map<String, PublicKey> keys;
     private volatile long nextReloadNanos;
 
@@ -307,7 +312,7 @@ public final class HoglakeSharedSessionVerifier
                 refusal = refused.refusal();
             }
             refusals.get(refusal).incrementAndGet();
-            log.warn("Shared Hoglake session refused: user=%s, refusal=%s", identity == null ? null : identity.getUser(), refusal);
+            warnRefusal(refusal, identity == null ? null : identity.getUser());
             throw new TrinoException(PERMISSION_DENIED, "Shared Hoglake session authority is invalid or unavailable");
         }
     }
@@ -578,7 +583,7 @@ public final class HoglakeSharedSessionVerifier
                 keys = reloaded;
                 verifiedCache.invalidateAll();
                 // Key ids are public: they name which keys verify from now on.
-                log.info("Shared Hoglake verification keys reloaded: %s", ImmutableSortedSet.copyOf(reloaded.keySet()));
+                log.info("Shared Hoglake verification keys reloaded: %s", printable(ImmutableSortedSet.copyOf(reloaded.keySet()).toString()));
             }
         }
         catch (Exception _) {
@@ -692,6 +697,51 @@ public final class HoglakeSharedSessionVerifier
         JsonNode value = object.get(field);
         require(value != null && value.isIntegralNumber() && value.canConvertToLong());
         return value.longValue();
+    }
+
+    /**
+     * At most one warning per refusal class each interval: a login in a soft failure
+     * hold refuses every statement. The counters stay exact.
+     */
+    private void warnRefusal(Refusal refusal, String user)
+    {
+        String message = "Shared Hoglake session refused: user=%s, refusal=%s".formatted(printable(user), refusal);
+        long now = ticker.getAsLong();
+        AtomicLong next = nextWarningNanos.get(refusal);
+        long due = next.get();
+        // Long.MIN_VALUE: this class has not warned yet
+        if ((due == Long.MIN_VALUE || now - due >= 0) && next.compareAndSet(due, now + WARNING_INTERVAL_NANOS)) {
+            log.warn("%s, similar suppressed=%s", message, suppressedWarnings.get(refusal).getAndSet(0));
+        }
+        else {
+            suppressedWarnings.get(refusal).incrementAndGet();
+            log.debug(message);
+        }
+    }
+
+    /**
+     * The value with control characters and backslashes escaped, so a log event
+     * stays on one line.
+     */
+    static String printable(String value)
+    {
+        if (value == null) {
+            return "null";
+        }
+        StringBuilder result = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\\') {
+                result.append("\\\\");
+            }
+            else if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
+                result.append("\\u%04x".formatted((int) c));
+            }
+            else {
+                result.append(c);
+            }
+        }
+        return result.toString();
     }
 
     private static void require(boolean condition)
