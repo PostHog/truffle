@@ -160,6 +160,7 @@ public class HoglakeConnectorFactory
                 .put("fs.s3.enabled", "true")
                 .put("s3.tcp-keep-alive", "true")
                 .put("s3.connection-max-idle-time", "60s")
+                .put("s3.max-connections", "1000")
                 .buildOrThrow();
     }
 

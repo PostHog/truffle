@@ -101,36 +101,44 @@ class TestHoglakeFileSystemConfig
     }
 
     @Test
-    void testDefaultsEnableS3TcpKeepAliveAndIdleTimeout()
+    void testDefaultsEnableS3TcpKeepAliveIdleTimeoutAndMaxConnections()
     {
         Map<String, String> defaults = HoglakeFileSystemConfig.defaults(Map.of());
         assertThat(defaults).containsExactlyInAnyOrderEntriesOf(Map.of(
                 "fs.s3.enabled", "true",
                 "s3.region", "us-east-1",
                 "s3.tcp-keep-alive", "true",
-                "s3.connection-max-idle-time", "60s"));
+                "s3.connection-max-idle-time", "60s",
+                "s3.max-connections", "1000"));
         S3FileSystemConfig config = new ConfigurationFactory(defaults).build(S3FileSystemConfig.class);
         assertThat(config.getTcpKeepAlive()).isTrue();
         assertThat(config.getConnectionMaxIdleTime()).isPresent();
         assertThat(config.getConnectionMaxIdleTime().orElseThrow().toJavaTime().toSeconds()).isEqualTo(60);
+        assertThat(config.getMaxConnections()).isEqualTo(1000);
 
-        // Legacy fs.native-s3.enabled suppresses fs.s3.enabled while keeping S3 keep-alive defaults.
+        // Legacy fs.native-s3.enabled suppresses fs.s3.enabled while keeping S3 pool/keep-alive defaults.
         assertThat(HoglakeFileSystemConfig.defaults(Map.of("fs.native-s3.enabled", "true")))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(
                         "s3.region", "us-east-1",
                         "s3.tcp-keep-alive", "true",
-                        "s3.connection-max-idle-time", "60s"));
+                        "s3.connection-max-idle-time", "60s",
+                        "s3.max-connections", "1000"));
 
-        // Shared remote read injects keep-alive internally while keeping external s3.* allowlist strict.
+        // Shared remote read injects keep-alive and max-connections internally while keeping external s3.* allowlist strict.
         Map<String, String> sharedS3 = HoglakeConnectorFactory.sessionOnlyS3Properties(
                 Map.of("s3.region", "us-east-1"),
                 "hoglake.shared.remote-read");
         assertThat(sharedS3)
                 .containsEntry("fs.s3.enabled", "true")
                 .containsEntry("s3.tcp-keep-alive", "true")
-                .containsEntry("s3.connection-max-idle-time", "60s");
+                .containsEntry("s3.connection-max-idle-time", "60s")
+                .containsEntry("s3.max-connections", "1000");
         assertThatThrownBy(() -> HoglakeConnectorFactory.sessionOnlyS3Properties(
                 Map.of("s3.region", "us-east-1", "s3.tcp-keep-alive", "false"),
+                "hoglake.shared.remote-read"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> HoglakeConnectorFactory.sessionOnlyS3Properties(
+                Map.of("s3.region", "us-east-1", "s3.max-connections", "2000"),
                 "hoglake.shared.remote-read"))
                 .isInstanceOf(IllegalArgumentException.class);
     }

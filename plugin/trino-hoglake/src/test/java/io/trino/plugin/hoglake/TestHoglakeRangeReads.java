@@ -57,6 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.LongStream;
 
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.plugin.hoglake.HoglakePageSource.FOOTER_CACHE_HITS;
 import static io.trino.plugin.hoglake.HoglakePageSource.FOOTER_CACHE_MISSES;
@@ -284,7 +285,8 @@ class TestHoglakeRangeReads
     void catalogFooterSizeSizesTheFirstFooterRead()
     {
         long footerSize = ConnectorTestFixtures.footerSize(FILE);
-        ParquetReaderOptions defaults = ParquetReaderOptions.defaultOptions();
+        ParquetReaderOptions defaults = HoglakePageSourceProvider.DEFAULT_READER_OPTIONS;
+        assertThat(defaults.getFooterReadSize()).isEqualTo(DataSize.of(256, KILOBYTE));
 
         assertThat(HoglakePageSourceProvider.withCatalogFooterSize(defaults, OptionalLong.of(footerSize), FILE.length).getFooterReadSize())
                 .isEqualTo(DataSize.ofBytes(footerSize + 8));
@@ -301,6 +303,31 @@ class TestHoglakeRangeReads
             HoglakeSplit split = new HoglakeSplit(0, PATH, FILE.length, ROWS, Optional.empty(), 0, Optional.empty(), 0, FILE.length, SplitWeight.standard(), OptionalLong.of(hint), Optional.empty());
             assertThat(values(read(split, List.of(VALUE), TupleDomain.all()))).containsExactlyElementsOf(allValues());
         }
+    }
+
+    @Test
+    void fallbackFooterReadSizeFetchesLargeFooterInOneTailRead()
+    {
+        // Build a Parquet file whose footer + 8-byte trailer exceeds Parquet's 48 KiB
+        // default but fits inside Hoglake's 256 KiB fallback read size.
+        int rowGroups = 600;
+        List<Long> expected = LongStream.range(0, rowGroups).boxed().toList();
+        byte[] largeFooterFile = ConnectorTestFixtures.writeParquet(
+                List.of(new FileColumn(optional(INT64).id(1).named("value"), BIGINT, new ArrayList<>(expected))),
+                ParquetWriterOptions.builder().setMaxRowGroupRowCount(1).build());
+        long footerPlusTrailer = ConnectorTestFixtures.footerSize(largeFooterFile) + 8L;
+        assertThat(footerPlusTrailer)
+                .isGreaterThan(ParquetReaderOptions.DEFAULT_FOOTER_READ_SIZE.toBytes())
+                .isLessThanOrEqualTo(HoglakePageSourceProvider.DEFAULT_FALLBACK_FOOTER_READ_SIZE.toBytes());
+
+        String path = "memory:///ranges/large-footer.parquet";
+        TailCountingProvider provider = new TailCountingProvider(path, largeFooterFile, HoglakeParquetFooterCache.disabled());
+        // Partial-range split disables small-file whole-buffer read so readFooter exercises readTail(),
+        // while still covering every row group offset in the file, with no catalog footer_size hint.
+        HoglakeSplit split = new HoglakeSplit(0, path, largeFooterFile.length, rowGroups, Optional.empty(), 0, Optional.empty(), 0, largeFooterFile.length - 1, SplitWeight.standard(), OptionalLong.empty(), Optional.empty());
+        assertThat(split.footerSize()).isEmpty();
+        assertThat(values(read(provider, split, List.of(VALUE), TupleDomain.all()))).containsExactlyElementsOf(expected);
+        assertThat(provider.tailReads).isEqualTo(1);
     }
 
     @Test
@@ -570,7 +597,12 @@ class TestHoglakeRangeReads
 
         private TailCountingProvider(HoglakeParquetFooterCache footerCache)
         {
-            super(ConnectorTestFixtures.memoryFileSystem(Map.of(PATH, FILE)), footerCache);
+            this(PATH, FILE, footerCache);
+        }
+
+        private TailCountingProvider(String path, byte[] file, HoglakeParquetFooterCache footerCache)
+        {
+            super(ConnectorTestFixtures.memoryFileSystem(Map.of(path, file)), footerCache);
         }
 
         @Override

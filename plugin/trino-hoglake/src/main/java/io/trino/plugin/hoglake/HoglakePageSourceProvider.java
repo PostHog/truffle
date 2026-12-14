@@ -89,6 +89,7 @@ import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
@@ -136,6 +137,12 @@ public class HoglakePageSourceProvider
     private static final int DOMAIN_COMPACTION_THRESHOLD = 100;
     // Parquet ends with a 4-byte footer length and the 4-byte "PAR1" magic.
     private static final int PARQUET_TRAILER_SIZE = Integer.BYTES + 4;
+    // When the catalog has no footer_size hint, read 256 KiB instead of Parquet's
+    // 48 KiB default so multi-row-group compacted files arrive in one S3 GET.
+    static final DataSize DEFAULT_FALLBACK_FOOTER_READ_SIZE = DataSize.of(256, KILOBYTE);
+    static final ParquetReaderOptions DEFAULT_READER_OPTIONS = ParquetReaderOptions.builder()
+            .withFooterReadSize(DEFAULT_FALLBACK_FOOTER_READ_SIZE)
+            .build();
 
     private final TrinoFileSystemFactory fileSystemFactory;
     private final HoglakeParquetFooterCache footerCache;
@@ -159,12 +166,12 @@ public class HoglakePageSourceProvider
             HoglakeParquetFooterCache footerCache,
             HoglakeParquetPrefetchExecutor prefetchExecutor)
     {
-        this(fileSystemFactory, footerCache, Optional.empty(), false, ParquetReaderOptions.defaultOptions(), prefetchExecutor);
+        this(fileSystemFactory, footerCache, Optional.empty(), false, DEFAULT_READER_OPTIONS, prefetchExecutor);
     }
 
     public HoglakePageSourceProvider(TrinoFileSystemFactory fileSystemFactory, HoglakeParquetFooterCache footerCache, Optional<CacheKey> catalogCacheKey, boolean s3SecurityMappingEnabled)
     {
-        this(fileSystemFactory, footerCache, catalogCacheKey, s3SecurityMappingEnabled, ParquetReaderOptions.defaultOptions(), null);
+        this(fileSystemFactory, footerCache, catalogCacheKey, s3SecurityMappingEnabled, DEFAULT_READER_OPTIONS, null);
     }
 
     HoglakePageSourceProvider(
@@ -174,7 +181,7 @@ public class HoglakePageSourceProvider
             boolean s3SecurityMappingEnabled,
             HoglakeParquetPrefetchExecutor prefetchExecutor)
     {
-        this(fileSystemFactory, footerCache, catalogCacheKey, s3SecurityMappingEnabled, ParquetReaderOptions.defaultOptions(), prefetchExecutor);
+        this(fileSystemFactory, footerCache, catalogCacheKey, s3SecurityMappingEnabled, DEFAULT_READER_OPTIONS, prefetchExecutor);
     }
 
     @VisibleForTesting
