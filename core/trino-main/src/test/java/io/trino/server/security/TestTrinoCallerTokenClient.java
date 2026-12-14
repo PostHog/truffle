@@ -766,13 +766,15 @@ class TestTrinoCallerTokenClient
             throws IOException
     {
         Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        // Tests run concurrently and share the class logger: count only this login's warnings
+        String login = "example-db.warning-budget";
         List<String> warnings = new CopyOnWriteArrayList<>();
         Handler handler = new Handler()
         {
             @Override
             public void publish(LogRecord record)
             {
-                if (record.getLevel() == Level.WARNING) {
+                if (record.getLevel() == Level.WARNING && record.getMessage().contains("login=" + login + ",")) {
                     warnings.add(record.getMessage());
                 }
             }
@@ -789,11 +791,11 @@ class TestTrinoCallerTokenClient
             // No hold, so every soft failure reaches the issuer; the ticker never advances
             var client = new TrinoCallerTokenClient(httpClient, config(file).setSoftFailureHoldPeriod(new Duration(0, SECONDS)), new TestingTicker());
             for (int i = 0; i < 3; i++) {
-                assertThatThrownBy(() -> client.acquireSoft(LOGIN, PASSWORD)).isInstanceOf(AcquisitionException.class);
+                assertThatThrownBy(() -> client.acquireSoft(login, PASSWORD)).isInstanceOf(AcquisitionException.class);
             }
             // Recurring soft failures leave the required path its own warning
             for (int i = 0; i < 2; i++) {
-                assertThatThrownBy(() -> client.acquire(LOGIN, PASSWORD)).isInstanceOf(AcquisitionException.class);
+                assertThatThrownBy(() -> client.acquire(login, PASSWORD)).isInstanceOf(AcquisitionException.class);
             }
             assertThat(client.getFailedUnavailable()).isEqualTo(5);
         }

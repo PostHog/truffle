@@ -812,18 +812,27 @@ final class TestHoglakeSharedRemoteRead
             ObjectName pattern = new ObjectName("io.trino.plugin.hoglake:type=HoglakeSharedSessionVerifier,name=" + catalogName + ",*");
             // A new catalog version is created before the previous one is pruned
             Connector previous = new HoglakeConnectorFactory().create(catalogName, fixture.properties(true), new TestingConnectorContext());
-            Set<ObjectName> previousNames = mbeanServer.queryNames(pattern, null);
-            Connector replacement = new HoglakeConnectorFactory().create(catalogName, fixture.properties(true), new TestingConnectorContext());
+            boolean previousShutDown = false;
             try {
-                assertThat(previousNames).hasSize(1);
-                assertThat(mbeanServer.queryNames(pattern, null)).hasSize(2);
-                previous.shutdown();
-                Set<ObjectName> remaining = mbeanServer.queryNames(pattern, null);
-                assertThat(remaining).hasSize(1).doesNotContainAnyElementsOf(previousNames);
-                assertThat(mbeanServer.getAttribute(getOnlyElement(remaining), "RefusedMissingToken")).isEqualTo(0L);
+                Set<ObjectName> previousNames = mbeanServer.queryNames(pattern, null);
+                Connector replacement = new HoglakeConnectorFactory().create(catalogName, fixture.properties(true), new TestingConnectorContext());
+                try {
+                    assertThat(previousNames).hasSize(1);
+                    assertThat(mbeanServer.queryNames(pattern, null)).hasSize(2);
+                    previousShutDown = true;
+                    previous.shutdown();
+                    Set<ObjectName> remaining = mbeanServer.queryNames(pattern, null);
+                    assertThat(remaining).hasSize(1).doesNotContainAnyElementsOf(previousNames);
+                    assertThat(mbeanServer.getAttribute(getOnlyElement(remaining), "RefusedMissingToken")).isEqualTo(0L);
+                }
+                finally {
+                    replacement.shutdown();
+                }
             }
             finally {
-                replacement.shutdown();
+                if (!previousShutDown) {
+                    previous.shutdown();
+                }
             }
             assertThat(mbeanServer.queryNames(pattern, null)).isEmpty();
         }
