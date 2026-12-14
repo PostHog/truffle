@@ -22,31 +22,31 @@
     - lib/trino-hive-formats
     - plugin/trino-blob-cache-alluxio
     - plugin/trino-blob-cache-memory
-- { modules: core/trino-main, timeout-minutes: 45 }
+- { modules: core/trino-main, shards: 3, timeout-minutes: 45 }
 - { modules: lib/trino-filesystem-s3, profile: cloud-tests, timeout-minutes: 45 }
-- { modules: plugin/trino-bigquery, timeout-minutes: 60 }
-# `when.impacted: false` means this profile isn't run just because trino-bigquery changed, so it only runs on its default triggers (nightly schedule, or manual dispatch), not the merge queue.
+- { modules: plugin/trino-bigquery, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 60 }
+# `when.impacted: false` means this profile isn't run just because trino-bigquery changed, so it only runs on its nightly schedule, not PRs or the merge queue.
 # C07ABNN828M is the #core-dev Slack channel.
-- { modules: plugin/trino-bigquery, profile: cloud-tests-2, when: { impacted: false, scheduled: nightly }, notify-channels: [C07ABNN828M], timeout-minutes: 60 }
-- { modules: plugin/trino-cassandra }
-- { modules: plugin/trino-clickhouse }
-- { modules: plugin/trino-delta-lake, timeout-minutes: 45 }
-- { modules: plugin/trino-delta-lake, profile: cloud-tests, timeout-minutes: 45 }
-- { modules: plugin/trino-delta-lake, profile: fte-tests }
-- { modules: plugin/trino-druid, timeout-minutes: 45 }
-- { modules: plugin/trino-duckdb }
+- { modules: plugin/trino-bigquery, profile: cloud-tests-2, when: { impacted: false, dispatches: false, scheduled: nightly }, notify-channels: [C07ABNN828M], timeout-minutes: 60 }
+- { modules: plugin/trino-cassandra, when: { impacted: false, dispatches: false, scheduled: nightly } }
+- { modules: plugin/trino-clickhouse, when: { impacted: false, dispatches: false, scheduled: nightly } }
+- { modules: plugin/trino-delta-lake, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 45 }
+- { modules: plugin/trino-delta-lake, profile: cloud-tests, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 45 }
+- { modules: plugin/trino-delta-lake, profile: fte-tests, when: { impacted: false, dispatches: false, scheduled: nightly } }
+- { modules: plugin/trino-druid, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 45 }
+- { modules: plugin/trino-duckdb, when: { impacted: false, dispatches: false, scheduled: nightly } }
 - { modules: plugin/trino-ducklake }
-- { modules: plugin/trino-elasticsearch }
+- { modules: plugin/trino-elasticsearch, when: { impacted: false, dispatches: false, scheduled: nightly } }
 - { modules: plugin/trino-exchange-filesystem, profile: cloud-tests, timeout-minutes: 45 }
-- { modules: plugin/trino-exasol }
-- { modules: plugin/trino-google-sheets }
-- { modules: plugin/trino-google-sheets, profile: cloud-tests, timeout-minutes: 45 }
+- { modules: plugin/trino-exasol, when: { impacted: false, dispatches: false, scheduled: nightly } }
+- { modules: plugin/trino-google-sheets, when: { impacted: false, dispatches: false, scheduled: nightly } }
+- { modules: plugin/trino-google-sheets, profile: cloud-tests, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 45 }
 - { modules: plugin/trino-hoglake }
-- { modules: plugin/trino-hive, timeout-minutes: 45 }
-- { modules: plugin/trino-hive, profile: fte-tests }
-- { modules: plugin/trino-hive, profile: test-parquet, timeout-minutes: 60 }
+- { modules: plugin/trino-hive, shards: 2, timeout-minutes: 45 }
+- { modules: plugin/trino-hive, profile: fte-tests, when: { impacted: false, dispatches: false, scheduled: nightly, labeled: [tests:hive-extended] } }
+- { modules: plugin/trino-hive, profile: test-parquet, when: { impacted: false, dispatches: false, scheduled: nightly, labeled: [tests:hive-extended] }, timeout-minutes: 60 }
 - { modules: plugin/trino-posthog-catalogstore }
 - { modules: plugin/trino-posthog-functions }
 - { modules: plugin/trino-resource-group-managers }
 - { modules: testing/trino-faulttolerant-tests, profile: default }
-- { modules: testing/trino-tests, timeout-minutes: 60 }
+- { modules: testing/trino-tests, shards: 4, timeout-minutes: 60 }

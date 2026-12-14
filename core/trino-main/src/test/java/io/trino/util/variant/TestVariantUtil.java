@@ -26,6 +26,7 @@ import io.airlift.slice.Slices;
 import io.trino.operator.scalar.time.TimeOperators;
 import io.trino.spi.variant.Header;
 import io.trino.spi.variant.Metadata;
+import io.trino.spi.variant.ObjectFieldIdValue;
 import io.trino.spi.variant.Variant;
 import io.trino.type.DateOperators;
 import org.junit.jupiter.api.Test;
@@ -39,6 +40,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -413,74 +415,71 @@ class TestVariantUtil
             throws IOException
     {
         switch (variant.basicType()) {
-            case PRIMITIVE -> {
-                switch (variant.primitiveType()) {
-                    case NULL -> generator.writeNull();
-                    case BINARY -> {
-                        Slice binary = variant.getBinary();
-                        generator.writeBinary(binary.byteArray(), binary.byteArrayOffset(), binary.length());
-                    }
-                    case STRING -> generator.writeString(variant.getString().toStringUtf8());
-                    case BOOLEAN_TRUE -> generator.writeBoolean(true);
-                    case BOOLEAN_FALSE -> generator.writeBoolean(false);
-                    case INT8 -> generator.writeNumber(variant.getByte());
-                    case INT16 -> generator.writeNumber(variant.getShort());
-                    case INT32 -> generator.writeNumber(variant.getInt());
-                    case INT64 -> generator.writeNumber(variant.getLong());
-                    case DECIMAL4, DECIMAL8, DECIMAL16 -> generator.writeNumber(variant.getDecimal());
-                    case FLOAT -> generator.writeNumber(variant.getFloat());
-                    case DOUBLE -> generator.writeNumber(variant.getDouble());
-                    case DATE -> generator.writeString(DateOperators.castToVarchar(UNBOUNDED_LENGTH, variant.getDate()).toStringUtf8());
-                    case TIME_NTZ_MICROS -> generator.writeString(TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, variant.getTimeMicros() * PICOSECONDS_PER_MICROSECOND).toStringUtf8());
-                    case TIMESTAMP_UTC_MICROS -> {
-                        long micros = variant.getTimestampMicros();
-                        long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
-                        int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
-                        generator.writeString(formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
-                    }
-                    case TIMESTAMP_NTZ_MICROS -> generator.writeString(formatTimestamp(6, variant.getTimestampMicros(), 0, UTC));
-                    case TIMESTAMP_UTC_NANOS -> {
-                        long nanos = variant.getTimestampNanos();
-                        long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
-                        int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
-                        generator.writeString(formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
-                    }
-                    case TIMESTAMP_NTZ_NANOS -> {
-                        long nanos = variant.getTimestampNanos();
-                        long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
-                        int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
-                        generator.writeString(formatTimestamp(9, epochMicros, picosOfMicros, UTC));
-                    }
-                    case UUID -> generator.writeString(variant.getUuid().toString());
-                }
-            }
+            case PRIMITIVE -> referenceWritePrimitive(generator, variant);
             case SHORT_STRING -> generator.writeString(variant.getString().toStringUtf8());
             case ARRAY -> {
                 generator.writeStartArray();
-                variant.arrayElements().forEach(element -> {
-                    try {
-                        referenceToJsonValue(generator, element);
-                    }
-                    catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                });
+                Iterator<Variant> elements = variant.arrayElements().iterator();
+                while (elements.hasNext()) {
+                    referenceToJsonValue(generator, elements.next());
+                }
                 generator.writeEndArray();
             }
             case OBJECT -> {
                 Metadata metadata = variant.metadata();
                 generator.writeStartObject();
-                variant.objectFields().forEach(fieldIdValue -> {
-                    try {
-                        generator.writeFieldName(metadata.get(fieldIdValue.fieldId()).toStringUtf8());
-                        referenceToJsonValue(generator, fieldIdValue.value());
-                    }
-                    catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                });
+                Iterator<ObjectFieldIdValue> fields = variant.objectFields().iterator();
+                while (fields.hasNext()) {
+                    ObjectFieldIdValue field = fields.next();
+                    generator.writeFieldName(metadata.get(field.fieldId()).toStringUtf8());
+                    referenceToJsonValue(generator, field.value());
+                }
                 generator.writeEndObject();
             }
+        }
+    }
+
+    private static void referenceWritePrimitive(JsonGenerator generator, Variant variant)
+            throws IOException
+    {
+        switch (variant.primitiveType()) {
+            case NULL -> generator.writeNull();
+            case BINARY -> {
+                Slice binary = variant.getBinary();
+                generator.writeBinary(binary.byteArray(), binary.byteArrayOffset(), binary.length());
+            }
+            case STRING -> generator.writeString(variant.getString().toStringUtf8());
+            case BOOLEAN_TRUE -> generator.writeBoolean(true);
+            case BOOLEAN_FALSE -> generator.writeBoolean(false);
+            case INT8 -> generator.writeNumber(variant.getByte());
+            case INT16 -> generator.writeNumber(variant.getShort());
+            case INT32 -> generator.writeNumber(variant.getInt());
+            case INT64 -> generator.writeNumber(variant.getLong());
+            case DECIMAL4, DECIMAL8, DECIMAL16 -> generator.writeNumber(variant.getDecimal());
+            case FLOAT -> generator.writeNumber(variant.getFloat());
+            case DOUBLE -> generator.writeNumber(variant.getDouble());
+            case DATE -> generator.writeString(DateOperators.castToVarchar(UNBOUNDED_LENGTH, variant.getDate()).toStringUtf8());
+            case TIME_NTZ_MICROS -> generator.writeString(TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, variant.getTimeMicros() * PICOSECONDS_PER_MICROSECOND).toStringUtf8());
+            case TIMESTAMP_UTC_MICROS -> {
+                long micros = variant.getTimestampMicros();
+                long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
+                int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
+                generator.writeString(formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
+            }
+            case TIMESTAMP_NTZ_MICROS -> generator.writeString(formatTimestamp(6, variant.getTimestampMicros(), 0, UTC));
+            case TIMESTAMP_UTC_NANOS -> {
+                long nanos = variant.getTimestampNanos();
+                long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
+                int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
+                generator.writeString(formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
+            }
+            case TIMESTAMP_NTZ_NANOS -> {
+                long nanos = variant.getTimestampNanos();
+                long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
+                int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
+                generator.writeString(formatTimestamp(9, epochMicros, picosOfMicros, UTC));
+            }
+            case UUID -> generator.writeString(variant.getUuid().toString());
         }
     }
 
