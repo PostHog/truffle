@@ -664,7 +664,8 @@ final class TestHoglakeDedicatedLocalRead
         // stats, and pushdown ignores it: provided is also what a file registered with client-shipped
         // stats gets, and the catalog never footer-checks its count. These numbers are the writer's
         // claim, and none of them may answer a query.
-        String scan = """
+        String scan =
+                """
                 [
                   {
                     "data_file": {
@@ -684,8 +685,8 @@ final class TestHoglakeDedicatedLocalRead
                 """.formatted(dataPath, parquetBytes.length);
 
         try (DedicatedTestServer server = DedicatedTestServer.start(new CopyOnWriteArrayList<>(), request -> request.rawPath().equals(scanPath) && !request.isLocalOnly()
-                        ? new Response(200, scan)
-                        : routeRemoteTable(request, "catalog-a", "team_4", "events", ALICE_TABLE_UUID, 5L, dataPath, parquetBytes.length, 999L, null));
+                ? new Response(200, scan)
+                : routeRemoteTable(request, "catalog-a", "team_4", "events", ALICE_TABLE_UUID, 5L, dataPath, parquetBytes.length, 999L, null));
                 HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), fileSystems, REMOTE_TARGETS);
                 StandaloneQueryRunner runner = createRunner(readPath)) {
             Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4");
