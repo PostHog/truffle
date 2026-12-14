@@ -1311,124 +1311,7 @@ public final class VariantUtil
         checkFromIndexSize(offset, 1, limit);
         byte header = data.getByte(offset);
         switch (getBasicType(header)) {
-            case PRIMITIVE -> {
-                switch (getPrimitiveType(header)) {
-                    case NULL -> output.writeBytes(NULL_JSON);
-                    case BINARY -> {
-                        checkFromIndexSize(offset, 5, limit);
-                        int length = data.getInt(offset + 1);
-                        checkFromIndexSize(offset + 5, length, limit);
-                        writeBase64String(output, data, offset + 5, length);
-                    }
-                    case STRING -> {
-                        checkFromIndexSize(offset, 5, limit);
-                        int length = data.getInt(offset + 1);
-                        checkFromIndexSize(offset + 5, length, limit);
-                        writeJsonString(output, data, offset + 5, length);
-                    }
-                    case BOOLEAN_TRUE -> output.writeBytes(TRUE_JSON);
-                    case BOOLEAN_FALSE -> output.writeBytes(FALSE_JSON);
-                    case INT8 -> {
-                        checkFromIndexSize(offset, 2, limit);
-                        writeInt(output, data.getByte(offset + 1), numberBuffer);
-                    }
-                    case INT16 -> {
-                        checkFromIndexSize(offset, 3, limit);
-                        writeInt(output, data.getShort(offset + 1), numberBuffer);
-                    }
-                    case INT32 -> {
-                        checkFromIndexSize(offset, 5, limit);
-                        writeInt(output, data.getInt(offset + 1), numberBuffer);
-                    }
-                    case INT64 -> {
-                        checkFromIndexSize(offset, 9, limit);
-                        writeLong(output, data.getLong(offset + 1), numberBuffer);
-                    }
-                    case DECIMAL4 -> {
-                        int scale = readDecimalScale(data, offset, limit);
-                        checkFromIndexSize(offset, 6, limit);
-                        writeAscii(output, BigDecimal.valueOf(data.getInt(offset + 2), scale).toString());
-                    }
-                    case DECIMAL8 -> {
-                        int scale = readDecimalScale(data, offset, limit);
-                        checkFromIndexSize(offset, 10, limit);
-                        writeAscii(output, BigDecimal.valueOf(data.getLong(offset + 2), scale).toString());
-                    }
-                    case DECIMAL16 -> {
-                        int scale = readDecimalScale(data, offset, limit);
-                        checkFromIndexSize(offset, 18, limit);
-                        byte[] bigEndian = new byte[16];
-                        for (int i = 0; i < 16; i++) {
-                            bigEndian[15 - i] = data.getByte(offset + 2 + i);
-                        }
-                        writeAscii(output, new BigDecimal(new BigInteger(bigEndian), scale).toString());
-                    }
-                    case FLOAT -> {
-                        checkFromIndexSize(offset, 5, limit);
-                        float value = data.getFloat(offset + 1);
-                        String formatted = NumberOutput.toString(value, true);
-                        if (NumberOutput.notFinite(value)) {
-                            writeQuotedAscii(output, formatted);
-                        }
-                        else {
-                            writeAscii(output, formatted);
-                        }
-                    }
-                    case DOUBLE -> {
-                        checkFromIndexSize(offset, 9, limit);
-                        double value = data.getDouble(offset + 1);
-                        String formatted = NumberOutput.toString(value, true);
-                        if (NumberOutput.notFinite(value)) {
-                            writeQuotedAscii(output, formatted);
-                        }
-                        else {
-                            writeAscii(output, formatted);
-                        }
-                    }
-                    case DATE -> {
-                        checkFromIndexSize(offset, 5, limit);
-                        output.writeByte('"');
-                        output.writeBytes(DateOperators.castToVarchar(UNBOUNDED_LENGTH, data.getInt(offset + 1)));
-                        output.writeByte('"');
-                    }
-                    case TIME_NTZ_MICROS -> {
-                        checkFromIndexSize(offset, 9, limit);
-                        Slice formatted = TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, data.getLong(offset + 1) * PICOSECONDS_PER_MICROSECOND);
-                        writeJsonString(output, formatted, 0, formatted.length());
-                    }
-                    case TIMESTAMP_UTC_MICROS -> {
-                        checkFromIndexSize(offset, 9, limit);
-                        long micros = data.getLong(offset + 1);
-                        long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
-                        int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
-                        writeQuotedAscii(output, formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
-                    }
-                    case TIMESTAMP_NTZ_MICROS -> {
-                        checkFromIndexSize(offset, 9, limit);
-                        writeQuotedAscii(output, formatTimestamp(6, data.getLong(offset + 1), 0, UTC));
-                    }
-                    case TIMESTAMP_UTC_NANOS -> {
-                        checkFromIndexSize(offset, 9, limit);
-                        long nanos = data.getLong(offset + 1);
-                        long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
-                        int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
-                        writeQuotedAscii(output, formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
-                    }
-                    case TIMESTAMP_NTZ_NANOS -> {
-                        checkFromIndexSize(offset, 9, limit);
-                        long nanos = data.getLong(offset + 1);
-                        long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
-                        int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
-                        writeQuotedAscii(output, formatTimestamp(9, epochMicros, picosOfMicros, UTC));
-                    }
-                    case UUID -> {
-                        checkFromIndexSize(offset, 17, limit);
-                        long mostSigBits = Long.reverseBytes(data.getLong(offset + 1));
-                        long leastSigBits = Long.reverseBytes(data.getLong(offset + 9));
-                        writeQuotedAscii(output, new java.util.UUID(mostSigBits, leastSigBits).toString());
-                    }
-                }
-            }
+            case PRIMITIVE -> writeJsonPrimitive(output, header, data, offset, limit, numberBuffer);
             case SHORT_STRING -> {
                 int length = shortStringLength(header);
                 checkFromIndexSize(offset + 1, length, limit);
@@ -1530,39 +1413,177 @@ public final class VariantUtil
                         }
                     }
                     else {
-                        int[] valueOffsets = new int[count];
-                        long[] sortedOffsetIndexPairs = new long[count];
-                        for (int i = 0; i < count; i++) {
-                            int relOffset = readBoundedOffset(data, offsetsStart + i * offsetSize, offsetSize, limit);
-                            checkFromIndexSize(0, relOffset, totalValuesSize);
-                            valueOffsets[i] = relOffset;
-                            sortedOffsetIndexPairs[i] = (((long) relOffset) << Integer.SIZE) | i;
-                        }
-                        Arrays.sort(sortedOffsetIndexPairs);
-
-                        int[] valueEnds = new int[count];
-                        int nextOffset = totalValuesSize;
-                        for (int i = count - 1; i >= 0; i--) {
-                            long pair = sortedOffsetIndexPairs[i];
-                            int start = (int) (pair >>> Integer.SIZE);
-                            int originalIndex = (int) pair;
-                            valueEnds[originalIndex] = nextOffset;
-                            nextOffset = start;
-                        }
-
-                        for (int i = 0; i < count; i++) {
-                            if (i > 0) {
-                                output.writeByte(',');
-                            }
-                            int fieldId = readBoundedOffset(data, idsStart + i * idSize, idSize, limit);
-                            Slice fieldName = metadata.get(fieldId);
-                            writeJsonString(output, fieldName, 0, fieldName.length());
-                            output.writeByte(':');
-                            writeJsonValue(output, metadata, data, valuesStart + valueOffsets[i], valuesStart + valueEnds[i], nextDepth, numberBuffer);
-                        }
+                        writeJsonObjectOutOfOrder(output, metadata, data, count, idSize, offsetSize, idsStart, offsetsStart, valuesStart, totalValuesSize, limit, nextDepth, numberBuffer);
                     }
                 }
                 output.writeByte('}');
+            }
+        }
+    }
+
+    private static void writeJsonObjectOutOfOrder(
+            DynamicSliceOutput output,
+            Metadata metadata,
+            Slice data,
+            int count,
+            int idSize,
+            int offsetSize,
+            int idsStart,
+            int offsetsStart,
+            int valuesStart,
+            int totalValuesSize,
+            int limit,
+            int nextDepth,
+            byte[] numberBuffer)
+    {
+        int[] valueOffsets = new int[count];
+        long[] sortedOffsetIndexPairs = new long[count];
+        for (int i = 0; i < count; i++) {
+            int relOffset = readBoundedOffset(data, offsetsStart + i * offsetSize, offsetSize, limit);
+            checkFromIndexSize(0, relOffset, totalValuesSize);
+            valueOffsets[i] = relOffset;
+            sortedOffsetIndexPairs[i] = (((long) relOffset) << Integer.SIZE) | i;
+        }
+        Arrays.sort(sortedOffsetIndexPairs);
+
+        int[] valueEnds = new int[count];
+        int nextOffset = totalValuesSize;
+        for (int i = count - 1; i >= 0; i--) {
+            long pair = sortedOffsetIndexPairs[i];
+            int start = (int) (pair >>> Integer.SIZE);
+            int originalIndex = (int) pair;
+            valueEnds[originalIndex] = nextOffset;
+            nextOffset = start;
+        }
+
+        for (int i = 0; i < count; i++) {
+            if (i > 0) {
+                output.writeByte(',');
+            }
+            int fieldId = readBoundedOffset(data, idsStart + i * idSize, idSize, limit);
+            Slice fieldName = metadata.get(fieldId);
+            writeJsonString(output, fieldName, 0, fieldName.length());
+            output.writeByte(':');
+            writeJsonValue(output, metadata, data, valuesStart + valueOffsets[i], valuesStart + valueEnds[i], nextDepth, numberBuffer);
+        }
+    }
+
+    private static void writeJsonPrimitive(DynamicSliceOutput output, byte header, Slice data, int offset, int limit, byte[] numberBuffer)
+    {
+        switch (getPrimitiveType(header)) {
+            case NULL -> output.writeBytes(NULL_JSON);
+            case BINARY -> {
+                checkFromIndexSize(offset, 5, limit);
+                int length = data.getInt(offset + 1);
+                checkFromIndexSize(offset + 5, length, limit);
+                writeBase64String(output, data, offset + 5, length);
+            }
+            case STRING -> {
+                checkFromIndexSize(offset, 5, limit);
+                int length = data.getInt(offset + 1);
+                checkFromIndexSize(offset + 5, length, limit);
+                writeJsonString(output, data, offset + 5, length);
+            }
+            case BOOLEAN_TRUE -> output.writeBytes(TRUE_JSON);
+            case BOOLEAN_FALSE -> output.writeBytes(FALSE_JSON);
+            case INT8 -> {
+                checkFromIndexSize(offset, 2, limit);
+                writeInt(output, data.getByte(offset + 1), numberBuffer);
+            }
+            case INT16 -> {
+                checkFromIndexSize(offset, 3, limit);
+                writeInt(output, data.getShort(offset + 1), numberBuffer);
+            }
+            case INT32 -> {
+                checkFromIndexSize(offset, 5, limit);
+                writeInt(output, data.getInt(offset + 1), numberBuffer);
+            }
+            case INT64 -> {
+                checkFromIndexSize(offset, 9, limit);
+                writeLong(output, data.getLong(offset + 1), numberBuffer);
+            }
+            case DECIMAL4 -> {
+                int scale = readDecimalScale(data, offset, limit);
+                checkFromIndexSize(offset, 6, limit);
+                writeAscii(output, BigDecimal.valueOf(data.getInt(offset + 2), scale).toString());
+            }
+            case DECIMAL8 -> {
+                int scale = readDecimalScale(data, offset, limit);
+                checkFromIndexSize(offset, 10, limit);
+                writeAscii(output, BigDecimal.valueOf(data.getLong(offset + 2), scale).toString());
+            }
+            case DECIMAL16 -> {
+                int scale = readDecimalScale(data, offset, limit);
+                checkFromIndexSize(offset, 18, limit);
+                byte[] bigEndian = new byte[16];
+                for (int i = 0; i < 16; i++) {
+                    bigEndian[15 - i] = data.getByte(offset + 2 + i);
+                }
+                writeAscii(output, new BigDecimal(new BigInteger(bigEndian), scale).toString());
+            }
+            case FLOAT -> {
+                checkFromIndexSize(offset, 5, limit);
+                float value = data.getFloat(offset + 1);
+                String formatted = NumberOutput.toString(value, true);
+                if (NumberOutput.notFinite(value)) {
+                    writeQuotedAscii(output, formatted);
+                }
+                else {
+                    writeAscii(output, formatted);
+                }
+            }
+            case DOUBLE -> {
+                checkFromIndexSize(offset, 9, limit);
+                double value = data.getDouble(offset + 1);
+                String formatted = NumberOutput.toString(value, true);
+                if (NumberOutput.notFinite(value)) {
+                    writeQuotedAscii(output, formatted);
+                }
+                else {
+                    writeAscii(output, formatted);
+                }
+            }
+            case DATE -> {
+                checkFromIndexSize(offset, 5, limit);
+                output.writeByte('"');
+                output.writeBytes(DateOperators.castToVarchar(UNBOUNDED_LENGTH, data.getInt(offset + 1)));
+                output.writeByte('"');
+            }
+            case TIME_NTZ_MICROS -> {
+                checkFromIndexSize(offset, 9, limit);
+                Slice formatted = TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, data.getLong(offset + 1) * PICOSECONDS_PER_MICROSECOND);
+                writeJsonString(output, formatted, 0, formatted.length());
+            }
+            case TIMESTAMP_UTC_MICROS -> {
+                checkFromIndexSize(offset, 9, limit);
+                long micros = data.getLong(offset + 1);
+                long epochMillis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
+                int picosOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
+                writeQuotedAscii(output, formatTimestampWithTimeZone(6, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
+            }
+            case TIMESTAMP_NTZ_MICROS -> {
+                checkFromIndexSize(offset, 9, limit);
+                writeQuotedAscii(output, formatTimestamp(6, data.getLong(offset + 1), 0, UTC));
+            }
+            case TIMESTAMP_UTC_NANOS -> {
+                checkFromIndexSize(offset, 9, limit);
+                long nanos = data.getLong(offset + 1);
+                long epochMillis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
+                int picosOfMilli = floorMod(nanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
+                writeQuotedAscii(output, formatTimestampWithTimeZone(9, epochMillis, picosOfMilli, UTC_KEY.getZoneId()));
+            }
+            case TIMESTAMP_NTZ_NANOS -> {
+                checkFromIndexSize(offset, 9, limit);
+                long nanos = data.getLong(offset + 1);
+                long epochMicros = floorDiv(nanos, NANOSECONDS_PER_MICROSECOND);
+                int picosOfMicros = floorMod(nanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
+                writeQuotedAscii(output, formatTimestamp(9, epochMicros, picosOfMicros, UTC));
+            }
+            case UUID -> {
+                checkFromIndexSize(offset, 17, limit);
+                long mostSigBits = Long.reverseBytes(data.getLong(offset + 1));
+                long leastSigBits = Long.reverseBytes(data.getLong(offset + 9));
+                writeQuotedAscii(output, new java.util.UUID(mostSigBits, leastSigBits).toString());
             }
         }
     }
