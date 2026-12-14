@@ -659,9 +659,10 @@ final class TestHoglakeDedicatedLocalRead
         CredentialCheckingFileSystemFactory fileSystems = new CredentialCheckingFileSystemFactory(
                 Map.of(alice.credentials(), Map.of(dataPath, parquetBytes)));
         String scanPath = "/v1/catalogs/catalog-a/namespaces/team_4/tables/events/scan";
-        // The file passes every check of metadata aggregation pushdown: stats_state provided, no
-        // deletion vector, and column stats whose value_count equals record_count. Hoglake does not
-        // footer-check a count registered with client-shipped stats, so these numbers are the writer's
+        // The file passes every check of metadata aggregation pushdown: no deletion vector, and column
+        // stats whose value_count equals record_count. stats_state only says how the catalog got the
+        // stats, and pushdown ignores it: provided is also what a file registered with client-shipped
+        // stats gets, and the catalog never footer-checks its count. These numbers are the writer's
         // claim, and none of them may answer a query.
         String scan = """
                 [
