@@ -17,13 +17,13 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.SliceUtf8;
 import io.airlift.slice.Slices;
 import io.trino.plugin.posthog.functions.HyperscanPatternTranslator.Branch;
+import io.trino.re2j.Matcher;
+import io.trino.re2j.Pattern;
 import io.trino.spi.TrinoException;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -118,20 +118,6 @@ final class ClickHouseMultiMatch
      */
     long find(Slice haystack)
     {
-        try {
-            return findUnguarded(haystack);
-        }
-        catch (StackOverflowError e) {
-            // Java's regex engine recurses once per repetition of a group that has an alternative inside
-            // it, such as (?:a|b)+, which overflows a default 1 MB stack after about 2,000 characters.
-            // Hyperscan matches in constant stack, so the pattern is fine for ClickHouse.
-            throw new TrinoException(NOT_SUPPORTED, ("ch_multimatchanyindex ran out of stack matching a value of %s bytes: a repeated group with an alternative, "
-                    + "such as (?:a|b)+, makes Java's regex engine use stack for every repetition, and ClickHouse does not have this limit").formatted(haystack.length()));
-        }
-    }
-
-    private long findUnguarded(Slice haystack)
-    {
         Slice bytes = haystack;
         boolean ascii = SliceUtf8.isAscii(bytes);
         if (!ascii && !SliceUtf8.isUtf8(bytes)) {
@@ -191,7 +177,7 @@ final class ClickHouseMultiMatch
             if (regex.index() > bestIndex) {
                 break;
             }
-            if (regex.endOfData().matcher("").find()) {
+            if (regex.endOfData().find(Slices.EMPTY_SLICE)) {
                 return regex.index();
             }
         }
@@ -199,72 +185,70 @@ final class ClickHouseMultiMatch
     }
 
     /**
-     * The haystack as Java text, with the UTF-8 byte offset of each char index.
+     * The haystack as UTF-8 bytes, with the byte offset of each Unicode code point boundary.
      */
     private static final class Haystack
     {
-        private final String text;
-        private final int byteLength;
-        // null when the haystack is ASCII and char indexes are byte offsets
-        private final int[] byteOffsets;
+        private final Slice bytes;
+        private final int codePointCount;
+        // null when the haystack is ASCII and code point indexes are byte offsets
+        private final int[] codePointOffsets;
 
         Haystack(Slice bytes, boolean ascii)
         {
-            this.text = bytes.toStringUtf8();
-            this.byteLength = bytes.length();
+            this.bytes = bytes;
+            int length = bytes.length();
             if (ascii) {
-                byteOffsets = null;
+                this.codePointCount = length;
+                this.codePointOffsets = null;
                 return;
             }
-            int[] offsets = new int[text.length() + 1];
+            int[] offsets = new int[length + 1];
+            int count = 0;
             int offset = 0;
-            for (int i = 0; i < text.length(); i++) {
-                offsets[i] = offset;
-                char character = text.charAt(i);
-                if (Character.isHighSurrogate(character) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) {
-                    // the middle of a surrogate pair maps to the start of the code point
-                    offsets[i + 1] = offset;
-                    offset += 4;
-                    i++;
-                }
-                else if (character < 0x80) {
-                    offset++;
-                }
-                else if (character < 0x800) {
-                    offset += 2;
-                }
-                else {
-                    offset += 3;
-                }
+            while (offset < length) {
+                offsets[count++] = offset;
+                offset += SliceUtf8.lengthOfCodePoint(bytes, offset);
             }
-            offsets[text.length()] = offset;
-            this.byteOffsets = offsets;
+            offsets[count] = length;
+            this.codePointCount = count;
+            this.codePointOffsets = offsets;
         }
 
-        int charLength()
+        int byteLength()
         {
-            return text.length();
+            return bytes.length();
         }
 
-        int byteOffset(int charIndex)
+        int codePointCount()
         {
-            if (byteOffsets == null) {
-                return charIndex;
+            return codePointCount;
+        }
+
+        int byteOffset(int codePointIndex)
+        {
+            if (codePointOffsets == null) {
+                return codePointIndex;
             }
-            return byteOffsets[charIndex];
+            return codePointOffsets[codePointIndex];
         }
 
-        // the smallest char index whose byte offset is at least byteOffset
-        int charIndexAtOrAfter(int byteOffset)
+        Slice prefix(int codePointIndex)
         {
-            if (byteOffsets == null) {
-                return Math.min(byteOffset, text.length());
+            return bytes.slice(0, byteOffset(codePointIndex));
+        }
+
+        // the smallest code point index whose byte offset is at least byteOffset
+        int codePointIndexAtOrAfter(int byteOffset)
+        {
+            if (codePointOffsets == null) {
+                return Math.min(byteOffset, codePointCount);
             }
             int low = 0;
-            int high = text.length();
+            int high = codePointCount;
             while (low < high) {
                 int middle = (low + high) >>> 1;
-                if (byteOffsets[middle] < byteOffset) {
+                if (codePointOffsets[middle] < byteOffset) {
                     low = middle + 1;
                 }
                 else {
@@ -272,15 +256,6 @@ final class ClickHouseMultiMatch
                 }
             }
             return low;
-        }
-
-        // the start of the code point that ends at char index end
-        int codePointStartBefore(int end)
-        {
-            if (end >= 2 && Character.isLowSurrogate(text.charAt(end - 1)) && Character.isHighSurrogate(text.charAt(end - 2))) {
-                return end - 2;
-            }
-            return end - 1;
         }
     }
 
@@ -290,8 +265,11 @@ final class ClickHouseMultiMatch
         private final Pattern scan;
         private final Pattern scanFollowed;
         private final Pattern endOfData;
+        private final Pattern endOfDataWithoutLineStart;
         private final Slice requiredLiteral;
         private final boolean anchoredAtStart;
+        private final boolean startsWithLineStart;
+        private final boolean endsWithWordBoundaryOnly;
         private final boolean endOfDataOnly;
         private final int maxLength;
 
@@ -301,8 +279,11 @@ final class ClickHouseMultiMatch
             this.scan = branch.scan();
             this.scanFollowed = branch.scanFollowed();
             this.endOfData = branch.endOfData();
+            this.endOfDataWithoutLineStart = branch.endOfDataWithoutLineStart();
             this.requiredLiteral = branch.requiredLiteral();
             this.anchoredAtStart = branch.anchoredAtStart();
+            this.startsWithLineStart = branch.startsWithLineStart();
+            this.endsWithWordBoundaryOnly = branch.endsWithWordBoundaryOnly();
             this.endOfDataOnly = branch.endOfDataOnly();
             this.maxLength = branch.maxLength();
         }
@@ -328,21 +309,19 @@ final class ClickHouseMultiMatch
          */
         int confirmationTime(Haystack haystack, int limit)
         {
-            int byteLength = haystack.byteLength;
+            int byteLength = haystack.byteLength();
             if (!endOfDataOnly) {
                 int scanLimit = Math.min(limit, byteLength);
-                int charLimit = haystack.charIndexAtOrAfter(scanLimit);
-                Matcher matcher = scan.matcher(haystack.text);
-                matcher.useTransparentBounds(false);
-                matcher.useAnchoringBounds(false);
-                if (find(matcher.region(0, charLimit))) {
-                    // every match in a smaller region starts at or after this leftmost one
-                    int low = matcher.start();
-                    // this match is confirmed by the end of the code point after it
-                    int high = Math.min(charLimit, matcher.end() + 2);
+                int cpLimit = haystack.codePointIndexAtOrAfter(scanLimit);
+                Matcher matcher = scan.matcher(haystack.prefix(cpLimit));
+                if (find(matcher)) {
+                    // every match in a smaller prefix starts at or after this leftmost one
+                    int low = haystack.codePointIndexAtOrAfter(matcher.start());
+                    int high = haystack.codePointIndexAtOrAfter(matcher.end());
                     while (low < high) {
                         int middle = (low + high) >>> 1;
-                        if (find(matcher.region(0, middle))) {
+                        matcher.reset(haystack.prefix(middle));
+                        if (find(matcher)) {
                             high = middle;
                         }
                         else {
@@ -352,7 +331,7 @@ final class ClickHouseMultiMatch
                     int time = byteTime(haystack, low);
                     return time <= scanLimit ? time : -1;
                 }
-                if (charLimit < haystack.charLength()) {
+                if (cpLimit < haystack.codePointCount()) {
                     return -1;
                 }
             }
@@ -360,13 +339,25 @@ final class ClickHouseMultiMatch
                 return -1;
             }
             // Only a match that ends at the end, or before a final newline, needs the end of the data
-            Matcher matcher = endOfData.matcher(haystack.text);
-            matcher.useTransparentBounds(true);
-            matcher.useAnchoringBounds(false);
+            Matcher matcher = endOfData.matcher(haystack.bytes);
+            boolean matched;
             if (maxLength >= 0 && !anchoredAtStart) {
-                matcher.region(Math.max(0, haystack.charLength() - maxLength - 1), haystack.charLength());
+                int start = haystack.byteOffset(Math.max(0, haystack.codePointCount() - maxLength - 1));
+                matched = matcher.find(start);
             }
-            if (find(matcher)) {
+            else {
+                matched = find(matcher);
+            }
+            if (matched) {
+                // RE2J's multi-line ^ matches after a trailing \n at end of input, whereas Hyperscan does not
+                if (matcher.start() == byteLength) {
+                    if (startsWithLineStart) {
+                        return -1;
+                    }
+                    if (endOfDataWithoutLineStart != null && !endOfDataWithoutLineStart.matcher(haystack.bytes).find(byteLength)) {
+                        return -1;
+                    }
+                }
                 return byteLength + 1;
             }
             return -1;
@@ -381,25 +372,29 @@ final class ClickHouseMultiMatch
         }
 
         /**
-         * Converts the smallest region end with a match to bytes. A match that ends just before a
+         * Converts the smallest prefix end with a match to bytes. A match that ends just before a
          * multi-byte code point and needs to see it is confirmed by that code point's first
          * byte, which is earlier than the end of the code point.
          */
-        private int byteTime(Haystack haystack, int charEnd)
+        private int byteTime(Haystack haystack, int cpEnd)
         {
-            if (charEnd == 0 || haystack.byteOffsets == null) {
-                return haystack.byteOffset(charEnd);
+            if (cpEnd == 0 || haystack.codePointOffsets == null) {
+                return haystack.byteOffset(cpEnd);
             }
-            int previous = haystack.codePointStartBefore(charEnd);
-            if (haystack.text.charAt(previous) >= 0x80) {
-                Matcher followed = scanFollowed.matcher(haystack.text);
-                followed.useTransparentBounds(false);
-                followed.useAnchoringBounds(false);
-                if (find(followed.region(0, charEnd))) {
-                    return haystack.byteOffset(previous) + 1;
+            int prevByte = haystack.byteOffset(cpEnd - 1);
+            int endByte = haystack.byteOffset(cpEnd);
+            if (endByte - prevByte > 1) {
+                if (endsWithWordBoundaryOnly) {
+                    return prevByte + 1;
+                }
+                if (scanFollowed != null) {
+                    Matcher followed = scanFollowed.matcher(haystack.bytes.slice(0, endByte));
+                    if (find(followed)) {
+                        return prevByte + 1;
+                    }
                 }
             }
-            return haystack.byteOffset(charEnd);
+            return endByte;
         }
     }
 

@@ -16,6 +16,9 @@ package io.trino.plugin.posthog.functions;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceUtf8;
 import io.airlift.slice.Slices;
+import io.trino.re2j.Options;
+import io.trino.re2j.Pattern;
+import io.trino.re2j.PatternSyntaxException;
 import io.trino.spi.TrinoException;
 
 import java.util.ArrayList;
@@ -24,8 +27,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
+import static io.trino.re2j.Options.Algorithm.DFA_FALLBACK_TO_NFA;
+import static io.trino.re2j.Options.Algorithm.NFA;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.util.Objects.requireNonNull;
@@ -108,37 +112,59 @@ final class HyperscanPatternTranslator
             "Zl",
             "Zp",
             "Zs");
-    private static final Pattern SCRIPT_NAME = Pattern.compile("[A-Z][a-z]*(?:_[A-Z][a-z]*)*");
+    // RE2J has no lookahead; an empty negated range matches nothing
+    private static final String NEVER_MATCH = "[^\\x{0}-\\x{10ffff}]";
+    // Bound DFA states so patterns with huge DFAs fall back cleanly to linear-time Thompson NFA
+    private static final Options RE2J_OPTIONS = Options.builder()
+            .setAlgorithm(DFA_FALLBACK_TO_NFA)
+            .setMaximumNumberOfDFAStates(10_000)
+            .build();
+    // trino-re2j's byte-oriented DFA evaluates \B between bytes of a multi-byte UTF-8 code point;
+    // its Thompson NFA steps by code point and is still linear-time and constant-stack.
+    private static final Options RE2J_NFA_OPTIONS = Options.builder()
+            .setAlgorithm(NFA)
+            .build();
+
+    private static final java.util.regex.Pattern SCRIPT_NAME = java.util.regex.Pattern.compile("[A-Z][a-z]*(?:_[A-Z][a-z]*)*");
 
     // ClickHouse's SlowWithHyperscanChecker, which uses RE2, where \s is [\t\n\f\r ]
-    private static final Pattern ONE_REPEAT = Pattern.compile("\\{[\\t\\n\\f\\r ]*([0-9]+)[\\t\\n\\f\\r ]*,?[\\t\\n\\f\\r ]*}");
-    private static final Pattern TWO_REPEATS = Pattern.compile("\\{[\\t\\n\\f\\r ]*([0-9]+)[\\t\\n\\f\\r ]*,[\\t\\n\\f\\r ]*([0-9]+)[\\t\\n\\f\\r ]*}");
+    private static final java.util.regex.Pattern ONE_REPEAT = java.util.regex.Pattern.compile("\\{[\\t\\n\\f\\r ]*([0-9]+)[\\t\\n\\f\\r ]*,?[\\t\\n\\f\\r ]*}");
+    private static final java.util.regex.Pattern TWO_REPEATS = java.util.regex.Pattern.compile("\\{[\\t\\n\\f\\r ]*([0-9]+)[\\t\\n\\f\\r ]*,[\\t\\n\\f\\r ]*([0-9]+)[\\t\\n\\f\\r ]*}");
 
     private HyperscanPatternTranslator() {}
 
     /**
-     * One branch of a translated pattern: a byte literal, or Java patterns for the two phases in
+     * One branch of a translated pattern: a byte literal, or RE2J patterns for the two phases in
      * which Hyperscan reports a match (see {@link ClickHouseMultiMatch}). A pattern's earliest
      * match is the earliest match of any of its top-level alternatives, so each is a branch.
      *
      * @param literal the UTF-8 bytes of a case-sensitive literal, or null
      * @param scan the pattern for matches confirmed while scanning: end anchors never match, and
-     *         a word boundary or multi-line end anchor must see the code point after it
-     * @param scanFollowed {@code scan} followed by one more code point of lookahead
+     *         a trailing word boundary or multi-line end anchor consumes the following code point or newline;
+     *         null when {@code endOfDataOnly} is true
+     * @param scanFollowed only the paths of {@code scan} that end with a trailing word boundary (with one
+     *         following code point), or null when not needed
      * @param endOfData the pattern with the usual meaning of every anchor
+     * @param endOfDataWithoutLineStart {@code endOfData} with {@code START_OF_LINE} disabled, used when a
+     *         branch mixes start-of-line and non-start-of-line paths and matches at the end of a non-empty haystack
      * @param requiredLiteral UTF-8 bytes that every match contains, or null; a haystack without
      *         them cannot match, so the regular expression need not run
      * @param anchoredAtStart every match starts at the start of the haystack
+     * @param startsWithLineStart every match starts with a start-of-line (or start-of-input) anchor
+     * @param endsWithWordBoundaryOnly every non-empty match ends with a word boundary
      * @param endOfDataOnly every match ends with an end anchor, so is never confirmed while scanning
-     * @param maxLength the most chars a match spans, or -1 if unbounded
+     * @param maxLength the most code points a match spans, or -1 if unbounded
      */
     record Branch(
             Slice literal,
             Pattern scan,
             Pattern scanFollowed,
             Pattern endOfData,
+            Pattern endOfDataWithoutLineStart,
             Slice requiredLiteral,
             boolean anchoredAtStart,
+            boolean startsWithLineStart,
+            boolean endsWithWordBoundaryOnly,
             boolean endOfDataOnly,
             int maxLength)
     {
@@ -217,19 +243,39 @@ final class HyperscanPatternTranslator
     {
         List<Integer> literal = literalCodePoints(node);
         if (literal != null) {
-            return new Branch(utf8(literal), null, null, null, null, false, false, -1);
+            return new Branch(utf8(literal), null, null, null, null, null, false, false, false, false, -1);
         }
-        String scan = render(node, true);
         List<Integer> required = requiredLiteral(node);
         Shape shape = shape(node);
+        boolean anchoredAtStart = !shape.empty() && shape.first() == Token.START_ANCHOR.bit();
+        boolean canStartWithLineStart = (shape.first() & Token.LINE_START_ANCHOR.bit()) != 0;
+        boolean startsWithLineStart = !shape.empty()
+                && canStartWithLineStart
+                && (shape.first() & ~(Token.START_ANCHOR.bit() | Token.LINE_START_ANCHOR.bit())) == 0;
+        boolean endOfDataOnly = !shape.empty() && shape.last() == Token.END_ANCHOR.bit();
+        boolean canEndWithWordBoundary = (shape.last() & Token.WORD_BOUNDARY.bit()) != 0;
+        boolean endsWithWordBoundaryOnly = shape.last() == Token.WORD_BOUNDARY.bit();
+
+        Options options = containsNotWordBoundary(node) ? RE2J_NFA_OPTIONS : RE2J_OPTIONS;
+        Pattern scan = endOfDataOnly ? null : Pattern.compile(renderScan(node), options);
+        Pattern scanFollowed = (!endOfDataOnly && canEndWithWordBoundary && !endsWithWordBoundaryOnly)
+                ? Pattern.compile(renderScanEndingWithWordBoundary(node), options)
+                : null;
+        Pattern endOfData = Pattern.compile(renderEndOfData(node, false), options);
+        Pattern endOfDataWithoutLineStart = (canStartWithLineStart && !startsWithLineStart)
+                ? Pattern.compile(renderEndOfData(node, true), options)
+                : null;
         return new Branch(
                 null,
-                Pattern.compile(scan, Pattern.UNIX_LINES),
-                Pattern.compile("(?:" + scan + ")(?=(?s:.))", Pattern.UNIX_LINES),
-                Pattern.compile(render(node, false), Pattern.UNIX_LINES),
+                scan,
+                scanFollowed,
+                endOfData,
+                endOfDataWithoutLineStart,
                 required.isEmpty() ? null : utf8(required),
-                !shape.empty() && shape.first() == Token.START_ANCHOR.bit(),
-                !shape.empty() && shape.last() == Token.END_ANCHOR.bit(),
+                anchoredAtStart,
+                startsWithLineStart,
+                endsWithWordBoundaryOnly,
+                endOfDataOnly,
                 maxLength(node));
     }
 
@@ -240,12 +286,11 @@ final class HyperscanPatternTranslator
         return Slices.utf8Slice(builder.toString());
     }
 
-    // the most chars a match of the node spans, or -1 if unbounded
+    // the most code points a match of the node spans, or -1 if unbounded
     private static int maxLength(Node node)
     {
         long length = switch (node) {
-            case Literal literal -> Character.charCount(literal.codePoint());
-            case CharacterClass _ -> 2;
+            case Literal _, CharacterClass _ -> 1;
             case Anchor _ -> 0;
             case Sequence sequence -> {
                 long sum = 0;
@@ -560,45 +605,318 @@ final class HyperscanPatternTranslator
         };
     }
 
-    private static String render(Node node, boolean scan)
+    private static String renderScan(Node node)
     {
         StringBuilder builder = new StringBuilder();
-        render(node, scan, builder);
+        renderScan(node, true, builder);
         return builder.toString();
     }
 
-    private static void render(Node node, boolean scan, StringBuilder builder)
+    private static void renderScan(Node node, boolean atEnd, StringBuilder builder)
     {
         switch (node) {
             case Literal literal -> CodePointSet.appendCodePoint(builder, literal.codePoint());
             case CharacterClass characterClass -> renderClass(characterClass, builder);
-            case Anchor anchor -> builder.append(renderAnchor(anchor.kind(), scan));
-            case Sequence sequence -> sequence.items().forEach(item -> render(item, scan, builder));
+            case Anchor anchor -> builder.append(renderScanAnchor(anchor.kind(), atEnd));
+            case Sequence sequence -> renderScanSequence(sequence.items(), atEnd, builder);
             case Alternation alternation -> {
                 builder.append("(?:");
                 for (int i = 0; i < alternation.branches().size(); i++) {
                     if (i > 0) {
                         builder.append('|');
                     }
-                    render(alternation.branches().get(i), scan, builder);
+                    renderScan(alternation.branches().get(i), atEnd, builder);
                 }
                 builder.append(')');
             }
-            case Repeat repeat -> {
+            case Repeat repeat -> renderScanRepeat(repeat, atEnd, builder);
+        }
+    }
+
+    private static boolean needsScanTrailing(Node node)
+    {
+        return (shape(node).last() & (Token.WORD_BOUNDARY.bit() | Token.LINE_END_ANCHOR.bit())) != 0;
+    }
+
+    private static void renderScanSequence(List<Node> items, boolean atEnd, StringBuilder builder)
+    {
+        if (items.isEmpty()) {
+            return;
+        }
+        if (!atEnd) {
+            items.forEach(item -> renderScan(item, false, builder));
+            return;
+        }
+        int split = -1;
+        for (int i = items.size() - 2; i >= 0; i--) {
+            if (!shape(items.get(i + 1)).empty()) {
+                break;
+            }
+            if (needsScanTrailing(items.get(i))) {
+                split = i;
+                break;
+            }
+        }
+        if (split < 0) {
+            for (int i = 0; i < items.size() - 1; i++) {
+                renderScan(items.get(i), false, builder);
+            }
+            renderScan(items.getLast(), true, builder);
+            return;
+        }
+        // Items after split are all nullable: either they all match empty (so items[0..split] is at the end)
+        // or at least one of them matches non-empty (so items[0..split] is not at the end).
+        Sequence tail = new Sequence(items.subList(split + 1, items.size()));
+        if (isAlwaysEmpty(tail)) {
+            renderScanSequence(items.subList(0, split + 1), true, builder);
+            return;
+        }
+        builder.append("(?:");
+        renderScanSequence(items.subList(0, split + 1), true, builder);
+        builder.append('|');
+        renderScanSequence(items.subList(0, split + 1), false, builder);
+        renderScan(makeNonEmpty(tail), true, builder);
+        builder.append(')');
+    }
+
+    private static void renderScanRepeat(Repeat repeat, boolean atEnd, StringBuilder builder)
+    {
+        if (!atEnd || !needsScanTrailing(repeat.body())) {
+            appendRepeat(repeat, builder, () -> renderScan(repeat.body(), false, builder));
+            return;
+        }
+        if (repeat.max() == 1) {
+            if (repeat.min() == 1) {
+                renderScan(repeat.body(), true, builder);
+            }
+            else {
                 builder.append("(?:");
-                render(repeat.body(), scan, builder);
-                builder.append("){").append(repeat.min());
-                if (repeat.max() != repeat.min()) {
-                    builder.append(',');
-                    if (repeat.max() != UNBOUNDED) {
-                        builder.append(repeat.max());
-                    }
-                }
-                builder.append('}');
+                renderScan(repeat.body(), true, builder);
+                builder.append(")?");
                 if (repeat.lazy()) {
                     builder.append('?');
                 }
             }
+            return;
+        }
+        int prefixMin = Math.max(0, repeat.min() - 1);
+        int prefixMax = repeat.max() == UNBOUNDED ? UNBOUNDED : repeat.max() - 1;
+        if (repeat.min() == 0) {
+            builder.append("(?:");
+        }
+        appendRepeatBounds(prefixMin, prefixMax, repeat.lazy(), builder, () -> renderScan(repeat.body(), false, builder));
+        builder.append("(?:");
+        renderScan(repeat.body(), true, builder);
+        builder.append(')');
+        if (repeat.min() == 0) {
+            builder.append(")?");
+            if (repeat.lazy()) {
+                builder.append('?');
+            }
+        }
+    }
+
+    private static Node makeNonEmpty(Node node)
+    {
+        return switch (node) {
+            case Literal _, CharacterClass _, Anchor _ -> node;
+            case Repeat repeat -> shape(repeat.body()).empty()
+                    ? new Repeat(makeNonEmpty(repeat.body()), 1, repeat.max(), repeat.lazy())
+                    : new Repeat(repeat.body(), Math.max(1, repeat.min()), repeat.max(), repeat.lazy());
+            case Alternation alternation -> {
+                List<Node> nonEmptyBranches = new ArrayList<>();
+                for (Node branch : alternation.branches()) {
+                    if (!isAlwaysEmpty(branch)) {
+                        nonEmptyBranches.add(makeNonEmpty(branch));
+                    }
+                }
+                yield nonEmptyBranches.size() == 1 ? nonEmptyBranches.getFirst() : new Alternation(nonEmptyBranches);
+            }
+            case Sequence sequence -> {
+                List<Node> items = sequence.items();
+                List<Node> branches = new ArrayList<>();
+                for (int i = 0; i < items.size(); i++) {
+                    if (isAlwaysEmpty(items.get(i))) {
+                        continue;
+                    }
+                    List<Node> branchItems = new ArrayList<>(items.size() - i);
+                    branchItems.add(makeNonEmpty(items.get(i)));
+                    branchItems.addAll(items.subList(i + 1, items.size()));
+                    branches.add(new Sequence(branchItems));
+                    if (!shape(items.get(i)).empty()) {
+                        break;
+                    }
+                }
+                yield branches.size() == 1 ? branches.getFirst() : new Alternation(branches);
+            }
+        };
+    }
+
+    private static boolean isAlwaysEmpty(Node node)
+    {
+        Shape shape = shape(node);
+        return shape.empty() && shape.first() == 0;
+    }
+
+    private static String renderScanEndingWithWordBoundary(Node node)
+    {
+        StringBuilder builder = new StringBuilder();
+        renderScanEndingWithWordBoundary(node, builder);
+        return builder.toString();
+    }
+
+    private static void renderScanEndingWithWordBoundary(Node node, StringBuilder builder)
+    {
+        if ((shape(node).last() & Token.WORD_BOUNDARY.bit()) == 0) {
+            builder.append(NEVER_MATCH);
+            return;
+        }
+        switch (node) {
+            case Literal _, CharacterClass _ -> builder.append(NEVER_MATCH);
+            case Anchor anchor -> builder.append(switch (anchor.kind()) {
+                case WORD_BOUNDARY -> "\\b(?s:.)";
+                case NOT_WORD_BOUNDARY -> "\\B(?s:.)";
+                default -> NEVER_MATCH;
+            });
+            case Alternation alternation -> {
+                List<Node> matching = alternation.branches().stream()
+                        .filter(branch -> (shape(branch).last() & Token.WORD_BOUNDARY.bit()) != 0)
+                        .toList();
+                builder.append("(?:");
+                for (int i = 0; i < matching.size(); i++) {
+                    if (i > 0) {
+                        builder.append('|');
+                    }
+                    renderScanEndingWithWordBoundary(matching.get(i), builder);
+                }
+                builder.append(')');
+            }
+            case Sequence sequence -> {
+                List<Node> items = sequence.items();
+                List<Integer> endingIndexes = new ArrayList<>();
+                for (int i = items.size() - 1; i >= 0; i--) {
+                    if ((shape(items.get(i)).last() & Token.WORD_BOUNDARY.bit()) != 0) {
+                        endingIndexes.add(i);
+                    }
+                    if (!shape(items.get(i)).empty()) {
+                        break;
+                    }
+                }
+                if (endingIndexes.size() == 1) {
+                    int end = endingIndexes.getFirst();
+                    for (int i = 0; i < end; i++) {
+                        renderScan(items.get(i), false, builder);
+                    }
+                    renderScanEndingWithWordBoundary(items.get(end), builder);
+                    return;
+                }
+                builder.append("(?:");
+                for (int idx = 0; idx < endingIndexes.size(); idx++) {
+                    if (idx > 0) {
+                        builder.append('|');
+                    }
+                    int end = endingIndexes.get(idx);
+                    for (int i = 0; i < end; i++) {
+                        renderScan(items.get(i), false, builder);
+                    }
+                    renderScanEndingWithWordBoundary(items.get(end), builder);
+                }
+                builder.append(')');
+            }
+            case Repeat repeat -> {
+                int prefixMin = Math.max(0, repeat.min() - 1);
+                int prefixMax = repeat.max() == UNBOUNDED ? UNBOUNDED : repeat.max() - 1;
+                if (prefixMax != 0) {
+                    appendRepeatBounds(prefixMin, prefixMax, repeat.lazy(), builder, () -> renderScan(repeat.body(), false, builder));
+                }
+                builder.append("(?:");
+                renderScanEndingWithWordBoundary(repeat.body(), builder);
+                builder.append(')');
+            }
+        }
+    }
+
+    private static String renderEndOfData(Node node, boolean disableLineStart)
+    {
+        StringBuilder builder = new StringBuilder();
+        renderEndOfData(node, false, disableLineStart, builder);
+        return builder.toString();
+    }
+
+    private static void renderEndOfData(Node node, boolean followedByEndOfInput, boolean disableLineStart, StringBuilder builder)
+    {
+        switch (node) {
+            case Literal literal -> CodePointSet.appendCodePoint(builder, literal.codePoint());
+            case CharacterClass characterClass -> renderClass(characterClass, builder);
+            case Anchor anchor -> builder.append(renderEndOfDataAnchor(anchor.kind(), followedByEndOfInput, disableLineStart));
+            case Sequence sequence -> {
+                List<Node> items = sequence.items();
+                boolean[] afterEndOfInput = new boolean[items.size()];
+                boolean after = followedByEndOfInput;
+                for (int i = items.size() - 1; i >= 0; i--) {
+                    afterEndOfInput[i] = after;
+                    after |= mustContainEndOfInput(items.get(i));
+                }
+                for (int i = 0; i < items.size(); i++) {
+                    renderEndOfData(items.get(i), afterEndOfInput[i], disableLineStart, builder);
+                }
+            }
+            case Alternation alternation -> {
+                builder.append("(?:");
+                for (int i = 0; i < alternation.branches().size(); i++) {
+                    if (i > 0) {
+                        builder.append('|');
+                    }
+                    renderEndOfData(alternation.branches().get(i), followedByEndOfInput, disableLineStart, builder);
+                }
+                builder.append(')');
+            }
+            case Repeat repeat -> appendRepeat(repeat, builder, () -> renderEndOfData(repeat.body(), followedByEndOfInput, disableLineStart, builder));
+        }
+    }
+
+    private static boolean containsNotWordBoundary(Node node)
+    {
+        return switch (node) {
+            case Anchor anchor -> anchor.kind() == AnchorKind.NOT_WORD_BOUNDARY;
+            case Sequence sequence -> sequence.items().stream().anyMatch(HyperscanPatternTranslator::containsNotWordBoundary);
+            case Alternation alternation -> alternation.branches().stream().anyMatch(HyperscanPatternTranslator::containsNotWordBoundary);
+            case Repeat repeat -> containsNotWordBoundary(repeat.body());
+            case Literal _, CharacterClass _ -> false;
+        };
+    }
+
+    private static boolean mustContainEndOfInput(Node node)
+    {
+        return switch (node) {
+            case Anchor anchor -> anchor.kind() == AnchorKind.END_OF_INPUT;
+            case Sequence sequence -> sequence.items().stream().anyMatch(HyperscanPatternTranslator::mustContainEndOfInput);
+            case Alternation alternation -> !alternation.branches().isEmpty()
+                    && alternation.branches().stream().allMatch(HyperscanPatternTranslator::mustContainEndOfInput);
+            case Repeat repeat -> repeat.min() > 0 && mustContainEndOfInput(repeat.body());
+            case Literal _, CharacterClass _ -> false;
+        };
+    }
+
+    private static void appendRepeat(Repeat repeat, StringBuilder builder, Runnable bodyRenderer)
+    {
+        appendRepeatBounds(repeat.min(), repeat.max(), repeat.lazy(), builder, bodyRenderer);
+    }
+
+    private static void appendRepeatBounds(int min, int max, boolean lazy, StringBuilder builder, Runnable bodyRenderer)
+    {
+        builder.append("(?:");
+        bodyRenderer.run();
+        builder.append("){").append(min);
+        if (max != min) {
+            builder.append(',');
+            if (max != UNBOUNDED) {
+                builder.append(max);
+            }
+        }
+        builder.append('}');
+        if (lazy) {
+            builder.append('?');
         }
     }
 
@@ -615,7 +933,7 @@ final class HyperscanPatternTranslator
                 return;
             }
             if (codePoints.isEmpty()) {
-                builder.append("(?!)");
+                builder.append(NEVER_MATCH);
                 return;
             }
             builder.append('[').append(codePoints.toJavaClassBody()).append(']');
@@ -631,17 +949,28 @@ final class HyperscanPatternTranslator
     }
 
     // In the scan phase an anchor must be decided by the code points read so far, see ClickHouseMultiMatch
-    private static String renderAnchor(AnchorKind kind, boolean scan)
+    private static String renderScanAnchor(AnchorKind kind, boolean atEnd)
     {
         return switch (kind) {
             case START -> "\\A";
-            // Java's multi-line ^ never matches at the end of the input, so not in an empty one either
-            case START_OF_LINE -> "(?:\\A|(?m:^))";
-            case END -> scan ? "(?!)" : "(?-m:$)";
-            case END_OF_INPUT -> scan ? "(?!)" : "\\z";
-            case END_OF_LINE -> scan ? "(?=\\x{a})" : "(?m:$)";
-            case WORD_BOUNDARY -> scan ? "\\b(?=(?s:.))" : "\\b";
-            case NOT_WORD_BOUNDARY -> scan ? "\\B(?=(?s:.))" : "\\B";
+            case START_OF_LINE -> "(?m:^)";
+            case END, END_OF_INPUT -> NEVER_MATCH;
+            case END_OF_LINE -> atEnd ? "\\x{a}" : "";
+            case WORD_BOUNDARY -> atEnd ? "\\b(?s:.)" : "\\b";
+            case NOT_WORD_BOUNDARY -> atEnd ? "\\B(?s:.)" : "\\B";
+        };
+    }
+
+    private static String renderEndOfDataAnchor(AnchorKind kind, boolean followedByEndOfInput, boolean disableLineStart)
+    {
+        return switch (kind) {
+            case START -> "\\A";
+            case START_OF_LINE -> disableLineStart ? NEVER_MATCH : "(?m:^)";
+            case END -> followedByEndOfInput ? "\\z" : "(?:\\x{a}?\\z)";
+            case END_OF_INPUT -> "\\z";
+            case END_OF_LINE -> "(?m:$)";
+            case WORD_BOUNDARY -> "\\b";
+            case NOT_WORD_BOUNDARY -> "\\B";
         };
     }
 
@@ -1279,10 +1608,13 @@ final class HyperscanPatternTranslator
             }
             String escape = negated ? "\\P" : "\\p";
             if (GENERAL_CATEGORIES.contains(name)) {
+                if (name.equals("Cn")) {
+                    throw notSupported("the Unicode property Cn");
+                }
                 return new Property(CodePointSet.EMPTY, List.of(escape + "{" + name + "}"), false);
             }
             return switch (name) {
-                case "L&" -> new Property(CodePointSet.EMPTY, List.of(escape + "{LC}"), false);
+                case "L&" -> new Property(CodePointSet.EMPTY, List.of("\\p{Lu}", "\\p{Ll}", "\\p{Lt}"), negated);
                 case "Any" -> new Property(negated ? CodePointSet.EMPTY : CodePointSet.ALL, List.of(), false);
                 case "Xan" -> new Property(CodePointSet.EMPTY, List.of("\\p{L}", "\\p{N}"), negated);
                 case "Xwd" -> new Property(CodePointSet.of('_'), List.of("\\p{L}", "\\p{N}"), negated);
@@ -1297,7 +1629,16 @@ final class HyperscanPatternTranslator
             if (SCRIPT_NAME.matcher(name).matches()) {
                 try {
                     Character.UnicodeScript.valueOf(name.toUpperCase(Locale.ROOT));
-                    return new Property(CodePointSet.EMPTY, List.of(escape + "{sc=" + name + "}"), false);
+                    String re2jProperty = escape + "{" + name + "}";
+                    if (escape.equals("\\p")) {
+                        try {
+                            Pattern.compile(re2jProperty, RE2J_OPTIONS);
+                        }
+                        catch (PatternSyntaxException _) {
+                            throw notSupported("the Unicode script " + name);
+                        }
+                    }
+                    return new Property(CodePointSet.EMPTY, List.of(re2jProperty), false);
                 }
                 catch (IllegalArgumentException _) {
                     // not a script
