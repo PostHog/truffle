@@ -79,4 +79,18 @@ final class TestOpaAccessControlFactory
         assertThat(opaAuthorizer).isInstanceOf(OpaAccessControl.class);
         assertThat(opaAuthorizer).isNotInstanceOf(OpaBatchAccessControl.class);
     }
+
+    @Test
+    void testMaxConcurrentRequestsMustBePositive()
+    {
+        OpaAccessControlFactory factory = new OpaAccessControlFactory();
+
+        assertThatThrownBy(() -> factory.create(
+                ImmutableMap.<String, String>builder()
+                        .put("opa.policy.uri", "foo")
+                        .put("opa.max-concurrent-requests", "0")
+                        .buildOrThrow(),
+                new TestingSystemAccessControlContext()))
+                .isInstanceOf(ApplicationConfigurationException.class);
+    }
 }
