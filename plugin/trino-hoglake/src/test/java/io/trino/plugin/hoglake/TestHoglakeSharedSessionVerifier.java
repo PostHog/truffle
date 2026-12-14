@@ -41,9 +41,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.BACKEND_ID;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.claims;
@@ -555,8 +560,50 @@ class TestHoglakeSharedSessionVerifier
     @Test
     void testLoggedTextStaysOnOneLine()
     {
-        assertThat(HoglakeSharedSessionVerifier.printable("synthetic-db.alice\nforged\\")).isEqualTo("synthetic-db.alice\\u000aforged\\\\");
+        assertThat(HoglakeSharedSessionVerifier.printable("synthetic-db.alice\nforged\\")).isEqualTo("\"synthetic-db.alice\\u000aforged\\\\\"");
+        // A comma, equals sign or quote stays inside the field
+        assertThat(HoglakeSharedSessionVerifier.printable("a\", refusal=EXPIRED")).isEqualTo("\"a\\\", refusal=EXPIRED\"");
         assertThat(HoglakeSharedSessionVerifier.printable(null)).isEqualTo("null");
+    }
+
+    @Test
+    void testRefusalWarningsResumeAfterTheInterval()
+    {
+        // Tests share the class logger: count only this user's warnings
+        String user = "synthetic-db.warning-budget";
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord record)
+            {
+                if (record.getLevel() == Level.WARNING && record.getMessage().contains("user=\"" + user + "\",")) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        Logger logger = Logger.getLogger(HoglakeSharedSessionVerifier.class.getName());
+        logger.addHandler(handler);
+        try {
+            for (int i = 0; i < 3; i++) {
+                assertDenied(() -> verifier.verify(session(user, user, null)));
+            }
+            ticker.addAndGet(SECONDS.toNanos(10));
+            assertDenied(() -> verifier.verify(session(user, user, null)));
+        }
+        finally {
+            logger.removeHandler(handler);
+        }
+        assertThat(verifier.getRefusedMissingToken()).isEqualTo(4);
+        assertThat(warnings).hasSize(2);
+        assertThat(warnings.get(0)).contains("catalog=\"hoglake\"", "refusal=MISSING_TOKEN", "similar suppressed=0");
+        assertThat(warnings.get(1)).contains("refusal=MISSING_TOKEN", "similar suppressed=2");
     }
 
     private void assertRefusedAs(Refusal expected, Runnable request)

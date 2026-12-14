@@ -633,8 +633,10 @@ class TestTrinoCallerTokenClient
     @Test
     void testLoggedTextStaysOnOneLine()
     {
-        assertThat(TrinoCallerTokenClient.printable("db.alice\nforged=1\r\u2028\\x")).isEqualTo("db.alice\\u000aforged=1\\u000d\\u2028\\\\x");
-        assertThat(TrinoCallerTokenClient.printable("example-db.alice+ ü&=name")).isEqualTo("example-db.alice+ ü&=name");
+        assertThat(TrinoCallerTokenClient.printable("db.alice\nforged=1\r\u2028\\x")).isEqualTo("\"db.alice\\u000aforged=1\\u000d\\u2028\\\\x\"");
+        assertThat(TrinoCallerTokenClient.printable("example-db.alice+ ü&=name")).isEqualTo("\"example-db.alice+ ü&=name\"");
+        // A quote cannot end the field early
+        assertThat(TrinoCallerTokenClient.printable("a\", failure=REFUSED")).isEqualTo("\"a\\\", failure=REFUSED\"");
         assertThat(TrinoCallerTokenClient.printable(null)).isEqualTo("null");
     }
 
@@ -774,7 +776,7 @@ class TestTrinoCallerTokenClient
             @Override
             public void publish(LogRecord record)
             {
-                if (record.getLevel() == Level.WARNING && record.getMessage().contains("login=" + login + ",")) {
+                if (record.getLevel() == Level.WARNING && record.getMessage().contains("login=\"" + login + "\",")) {
                     warnings.add(record.getMessage());
                 }
             }
@@ -787,9 +789,10 @@ class TestTrinoCallerTokenClient
         };
         Logger logger = Logger.getLogger(TrinoCallerTokenClient.class.getName());
         logger.addHandler(handler);
+        var ticker = new TestingTicker();
         try (var httpClient = new TestingHttpClient(_ -> mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{}"))) {
-            // No hold, so every soft failure reaches the issuer; the ticker never advances
-            var client = new TrinoCallerTokenClient(httpClient, config(file).setSoftFailureHoldPeriod(new Duration(0, SECONDS)), new TestingTicker());
+            // No hold, so every soft failure reaches the issuer
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setSoftFailureHoldPeriod(new Duration(0, SECONDS)), ticker);
             for (int i = 0; i < 3; i++) {
                 assertThatThrownBy(() -> client.acquireSoft(login, PASSWORD)).isInstanceOf(AcquisitionException.class);
             }
@@ -797,14 +800,18 @@ class TestTrinoCallerTokenClient
             for (int i = 0; i < 2; i++) {
                 assertThatThrownBy(() -> client.acquire(login, PASSWORD)).isInstanceOf(AcquisitionException.class);
             }
-            assertThat(client.getFailedUnavailable()).isEqualTo(5);
+            // After the interval, the next warning reports the two soft failures suppressed meanwhile
+            ticker.increment(10, SECONDS);
+            assertThatThrownBy(() -> client.acquireSoft(login, PASSWORD)).isInstanceOf(AcquisitionException.class);
+            assertThat(client.getFailedUnavailable()).isEqualTo(6);
         }
         finally {
             logger.removeHandler(handler);
         }
-        assertThat(warnings).hasSize(2);
+        assertThat(warnings).hasSize(3);
         assertThat(warnings.get(0)).contains("mode=soft", "failure=UNAVAILABLE", "similar suppressed=0");
         assertThat(warnings.get(1)).contains("mode=required", "failure=UNAVAILABLE", "similar suppressed=0");
+        assertThat(warnings.get(2)).contains("mode=soft", "failure=UNAVAILABLE", "similar suppressed=2");
     }
 
     @Test

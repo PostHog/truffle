@@ -735,19 +735,19 @@ public final class HoglakeSharedSessionVerifier
     }
 
     /**
-     * The value with control characters and backslashes escaped, so a log event
-     * stays on one line.
+     * The value quoted, with quotes, backslashes and control characters escaped, so a
+     * log event stays on one line and a comma or equals sign in it cannot start a field.
      */
     static String printable(String value)
     {
         if (value == null) {
             return "null";
         }
-        StringBuilder result = new StringBuilder(value.length());
+        StringBuilder result = new StringBuilder(value.length() + 2).append('"');
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
-            if (c == '\\') {
-                result.append("\\\\");
+            if (c == '\\' || c == '"') {
+                result.append('\\').append(c);
             }
             else if (Character.isISOControl(c) || c == '\u2028' || c == '\u2029') {
                 result.append("\\u%04x".formatted((int) c));
@@ -756,7 +756,7 @@ public final class HoglakeSharedSessionVerifier
                 result.append(c);
             }
         }
-        return result.toString();
+        return result.append('"').toString();
     }
 
     private static void require(boolean condition)
