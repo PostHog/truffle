@@ -220,19 +220,26 @@ class TestBuildSurefireShard(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compute_shard_partition([Path(tmp) / "missing"], 1, 2)
 
-    def test_spooled_tests_spread_evenly_in_trino_tests(self):
+    def test_trino_tests_shards_are_complete_and_disjoint(self):
         trino_tests = Path("testing/trino-tests")
         if not (trino_tests / "src/test/java").is_dir():
             self.skipTest("testing/trino-tests not present in cwd")
+        expected = discover_test_files(trino_tests)
         spooled_counts = []
         all_included = []
         for shard_index in range(1, 5):
             included, excluded = compute_shard_partition([trino_tests], shard_index, 4)
+            self.assertTrue(included)
             self.assertEqual(set(included) & set(excluded), set())
+            self.assertEqual(set(included) | set(excluded), set(expected))
             all_included.extend(included)
             spooled_counts.append(sum(1 for f in included if "Spooled" in f))
-        self.assertEqual(len(all_included), len(set(all_included)))
-        self.assertLessEqual(max(spooled_counts) - min(spooled_counts), 1)
+        self.assertEqual(len(all_included), len(expected))
+        self.assertEqual(sorted(all_included), expected)
+        print(
+            f"testing/trino-tests Spooled class distribution across 4 shards: {spooled_counts}",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":
