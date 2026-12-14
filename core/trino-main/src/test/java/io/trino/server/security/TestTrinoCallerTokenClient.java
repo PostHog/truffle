@@ -30,6 +30,7 @@ import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.server.security.TrinoCallerTokenClient.AcquisitionException;
+import io.trino.server.security.TrinoCallerTokenClient.Failure;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -795,6 +796,100 @@ class TestTrinoCallerTokenClient
             assertSoftFailure(client, LOGIN, "");
             assertSoftFailure(client, "", PASSWORD);
             assertThat(client.softFailureEntries()).isEmpty();
+        }
+    }
+
+    @Test
+    void testFailuresAreClassifiedThroughTheReuseCache(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        // Without reuse the request fails directly; with it, the failure crosses the cache
+        // loader, which must not turn every class into an internal failure.
+        for (Duration reusePeriod : ImmutableList.of(new Duration(0, SECONDS), new Duration(60, SECONDS))) {
+            assertRequiredFailure(file, reusePeriod, mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\"}"), Failure.REFUSED, 400);
+            assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.UNAUTHORIZED, JSON_UTF_8, "{\"error\":\"invalid_client\"}"), Failure.INVALID_CLIENT, 401);
+            assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.TOO_MANY_REQUESTS, JSON_UTF_8, "{\"error\":\"slow_down\"}"), Failure.THROTTLED, 429);
+            assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{\"error\":\"temporarily_unavailable\"}"), Failure.UNAVAILABLE, 503);
+            assertRequiredFailure(file, reusePeriod, mockResponse(OK, JSON_UTF_8, "{\"access_token\":\"synthetic-opaque-token\"}"), Failure.MALFORMED, 200);
+            assertRequiredFailure(file, reusePeriod, null, Failure.TRANSPORT, 0);
+        }
+        try (var httpClient = new TestingHttpClient(_ -> {
+            throw new AssertionError("No request without a cell token");
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file), new TestingTicker());
+            Files.delete(file);
+            assertThatThrownBy(() -> client.acquire(LOGIN, PASSWORD))
+                    .isInstanceOfSatisfying(AcquisitionException.class, failure -> assertThat(failure.failure()).isEqualTo(Failure.CELL_TOKEN));
+            assertThat(client.getFailedCellToken()).isEqualTo(1);
+            assertThat(client.getRequiredFailures()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void testOutcomesAreCountedByMode(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        var requests = new AtomicInteger();
+        var ticker = new TestingTicker();
+        try (var httpClient = new TestingHttpClient(_ -> {
+            if (requests.incrementAndGet() == 1) {
+                return mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\"}");
+            }
+            return mockResponse(OK, JSON_UTF_8, SUCCESS);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setReusePeriod(new Duration(60, SECONDS)), ticker);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            // Each statement in the hold is a login without a token, counted as held
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertThat(client.getFailedRefused()).isEqualTo(1);
+            assertThat(client.getFailedHeld()).isEqualTo(2);
+            assertThat(client.getSoftFailures()).isEqualTo(3);
+            assertThat(client.getRequiredFailures()).isZero();
+            assertThat(requests.get()).isEqualTo(1);
+
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            ticker.increment(30, SECONDS);
+            assertThat(client.acquireSoft(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(client.getGrantsIssued()).isEqualTo(1);
+            assertThat(client.getTokensReused()).isEqualTo(2);
+            assertThat(client.getSoftFailures()).isEqualTo(3);
+            assertThat(client.getRequiredFailures()).isZero();
+        }
+    }
+
+    private static void assertRequiredFailure(Path file, Duration reusePeriod, Response response, Failure expected, int status)
+    {
+        try (var httpClient = new TestingHttpClient(_ -> {
+            if (response == null) {
+                throw new IOException("synthetic connection reset");
+            }
+            return response;
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setReusePeriod(reusePeriod), new TestingTicker());
+            assertThatThrownBy(() -> client.acquire(LOGIN, PASSWORD))
+                    .isInstanceOfSatisfying(AcquisitionException.class, failure -> {
+                        assertThat(failure.failure()).isEqualTo(expected);
+                        assertThat(failure.status()).isEqualTo(status);
+                    });
+            Map<Failure, Long> counted = ImmutableMap.<Failure, Long>builder()
+                    .put(Failure.CELL_TOKEN, client.getFailedCellToken())
+                    .put(Failure.HELD, client.getFailedHeld())
+                    .put(Failure.INVALID_CLIENT, client.getFailedInvalidClient())
+                    .put(Failure.INTERNAL, client.getFailedInternal())
+                    .put(Failure.MALFORMED, client.getFailedMalformed())
+                    .put(Failure.REFUSED, client.getFailedRefused())
+                    .put(Failure.THROTTLED, client.getFailedThrottled())
+                    .put(Failure.TRANSPORT, client.getFailedTransport())
+                    .put(Failure.UNAVAILABLE, client.getFailedUnavailable())
+                    .buildOrThrow();
+            assertThat(counted).allSatisfy((failure, count) -> assertThat(count).as(failure.name()).isEqualTo(failure == expected ? 1 : 0));
+            assertThat(client.getRequiredFailures()).isEqualTo(1);
+            assertThat(client.getSoftFailures()).isZero();
+            assertThat(client.getGrantsIssued()).isZero();
         }
     }
 

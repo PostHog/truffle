@@ -53,6 +53,7 @@ import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.trino.plugin.base.Versions.checkStrictSpiVersionMatch;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
 public class HoglakeConnectorFactory
         implements ConnectorFactory
@@ -81,6 +82,9 @@ public class HoglakeConnectorFactory
                             new MBeanModule(),
                             new MBeanServerModule(),
                             new SharedModule(Optional.of(properties.get("s3.region")), context.getNodeManager().getCurrentNode().getVersion(), context.getPageSorter()),
+                            // Refusal counters, by class, for the catalog's session verifier
+                            binder -> newExporter(binder).export(HoglakeSharedSessionVerifier.class)
+                                    .as(generator -> generator.generatedNameOf(HoglakeSharedSessionVerifier.class, catalogName)),
                             new FileSystemModule(catalogName, context, false),
                             new ConnectorContextModule(catalogName, context))
                             .doNotInitializeLogging()

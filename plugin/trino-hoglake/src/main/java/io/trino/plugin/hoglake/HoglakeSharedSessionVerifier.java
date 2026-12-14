@@ -23,7 +23,9 @@ import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.cache.EvictableCacheBuilder;
 import io.trino.plugin.hoglake.HoglakeSharedSessionContext.Placement;
@@ -32,6 +34,7 @@ import io.trino.plugin.hoglake.HoglakeSharedSessionContext.StorageSession;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.security.ConnectorIdentity;
+import org.weakref.jmx.Managed;
 
 import java.io.IOException;
 import java.math.BigInteger;
@@ -61,6 +64,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
+import static com.google.common.collect.Maps.toImmutableEnumMap;
 import static io.trino.plugin.hoglake.HoglakeSharedConfig.MAX_HEADER_BYTES;
 import static io.trino.plugin.hoglake.HoglakeSharedConfig.MAX_SIGNING_KEYS;
 import static io.trino.plugin.hoglake.HoglakeSharedConfig.MAX_TOKEN_BYTES;
@@ -70,8 +74,9 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
-final class HoglakeSharedSessionVerifier
+public final class HoglakeSharedSessionVerifier
 {
+    private static final Logger log = Logger.get(HoglakeSharedSessionVerifier.class);
     static final String SESSION_TOKEN = "internal$hoglake_session_jwt";
     private static final long RELOAD_NANOS = SECONDS.toNanos(30);
     private static final long MAX_VERIFIED_CACHE_SIZE = 4_096;
@@ -99,6 +104,9 @@ final class HoglakeSharedSessionVerifier
     private final LongSupplier ticker;
     private final Cache<TokenDigest, VerifiedToken> verifiedCache;
     private final AtomicLong signatureVerifications = new AtomicLong();
+    private final Map<Refusal, AtomicLong> refusals = Arrays.stream(Refusal.values())
+            .collect(toImmutableEnumMap(refusal -> refusal, _ -> new AtomicLong()));
+    private final AtomicLong keyReloadFailures = new AtomicLong();
     private volatile Map<String, PublicKey> keys;
     private volatile long nextReloadNanos;
 
@@ -186,7 +194,8 @@ final class HoglakeSharedSessionVerifier
     {
         try {
             String token = identity.getExtraCredentials().get(SESSION_TOKEN);
-            require(token != null && token.length() <= MAX_TOKEN_BYTES);
+            require(token != null, Refusal.MISSING_TOKEN);
+            require(token.length() <= MAX_TOKEN_BYTES);
 
             reloadIfDue();
             Map<String, PublicKey> currentKeys = keys;
@@ -198,10 +207,10 @@ final class HoglakeSharedSessionVerifier
                         && now >= cached.issuedAt()
                         && now >= cached.notBefore()
                         && now < cached.validUntil()) {
-                    require(identity.getPrincipal().isPresent());
-                    require(cached.principal().equals(identity.getPrincipal().orElseThrow().getName()));
+                    require(identity.getPrincipal().isPresent(), Refusal.PRINCIPAL_MISMATCH);
+                    require(cached.principal().equals(identity.getPrincipal().orElseThrow().getName()), Refusal.PRINCIPAL_MISMATCH);
                     String user = identity.getUser();
-                    require(sameDatabase(cached.principal(), user));
+                    require(sameDatabase(cached.principal(), user), Refusal.PRINCIPAL_MISMATCH);
                     return cached.toContext(token, user);
                 }
                 verifiedCache.invalidate(digest);
@@ -222,14 +231,15 @@ final class HoglakeSharedSessionVerifier
             // These headers cannot supply keys or change the compact payload encoding.
             require(!header.has("jku") && !header.has("jwk") && !header.has("x5u") && !header.has("b64"));
             PublicKey key = currentKeys.get(keyId);
-            require(key != null);
+            // A key the mounted set lacks: a rotation the coordinator has not loaded yet, or a foreign issuer.
+            require(key != null, Refusal.UNKNOWN_KEY);
             byte[] signature = decode(segments[2], 64);
             require(signature.length == 64);
             signatureVerifications.incrementAndGet();
             Signature verifier = Signature.getInstance("SHA256withECDSAinP1363Format");
             verifier.initVerify(key);
             verifier.update((segments[0] + "." + segments[1]).getBytes(US_ASCII));
-            require(verifier.verify(signature));
+            require(verifier.verify(signature), Refusal.BAD_SIGNATURE);
 
             // No claim is parsed or trusted before signature verification.
             JsonNode claims = object(decode(segments[1], MAX_TOKEN_BYTES));
@@ -253,10 +263,10 @@ final class HoglakeSharedSessionVerifier
             }
             String principal = text(claims, "usr");
             require(!principal.isBlank() && principal.length() <= 200);
-            require(identity.getPrincipal().isPresent());
-            require(principal.equals(identity.getPrincipal().orElseThrow().getName()));
+            require(identity.getPrincipal().isPresent(), Refusal.PRINCIPAL_MISMATCH);
+            require(principal.equals(identity.getPrincipal().orElseThrow().getName()), Refusal.PRINCIPAL_MISMATCH);
             String user = identity.getUser();
-            require(sameDatabase(principal, user));
+            require(sameDatabase(principal, user), Refusal.PRINCIPAL_MISMATCH);
 
             JsonNode catalogs = claims.get("cat");
             require(catalogs != null && catalogs.isObject() && catalogs.size() == 1);
@@ -288,10 +298,66 @@ final class HoglakeSharedSessionVerifier
             }
             return verified.toContext(token, user);
         }
-        catch (Exception _) {
-            // A refusal carries no token, claim value, parser cause, or suppressed exception.
+        catch (Exception exception) {
+            // The refusal is counted and logged by its fixed class only. The answer is the
+            // same for every class, and carries no token, claim value, parser cause, or
+            // suppressed exception.
+            Refusal refusal = Refusal.INVALID;
+            if (exception instanceof Refused refused) {
+                refusal = refused.refusal();
+            }
+            refusals.get(refusal).incrementAndGet();
+            log.warn("Shared Hoglake session refused: user=%s, refusal=%s", identity == null ? null : identity.getUser(), refusal);
             throw new TrinoException(PERMISSION_DENIED, "Shared Hoglake session authority is invalid or unavailable");
         }
+    }
+
+    @Managed(description = "Refused sessions: the query carried no session token")
+    public long getRefusedMissingToken()
+    {
+        return refusals.get(Refusal.MISSING_TOKEN).get();
+    }
+
+    @Managed(description = "Refused sessions: the token names a signing key the mounted key set lacks")
+    public long getRefusedUnknownKey()
+    {
+        return refusals.get(Refusal.UNKNOWN_KEY).get();
+    }
+
+    @Managed(description = "Refused sessions: the signature does not verify")
+    public long getRefusedBadSignature()
+    {
+        return refusals.get(Refusal.BAD_SIGNATURE).get();
+    }
+
+    @Managed(description = "Refused sessions: the token expired")
+    public long getRefusedExpired()
+    {
+        return refusals.get(Refusal.EXPIRED).get();
+    }
+
+    @Managed(description = "Refused sessions: the token is not valid yet")
+    public long getRefusedNotYetValid()
+    {
+        return refusals.get(Refusal.NOT_YET_VALID).get();
+    }
+
+    @Managed(description = "Refused sessions: the token names another login")
+    public long getRefusedPrincipalMismatch()
+    {
+        return refusals.get(Refusal.PRINCIPAL_MISMATCH).get();
+    }
+
+    @Managed(description = "Refused sessions: any other invalid token")
+    public long getRefusedInvalid()
+    {
+        return refusals.get(Refusal.INVALID).get();
+    }
+
+    @Managed(description = "Reloads of the mounted key set that failed and kept the previous keys")
+    public long getKeyReloadFailures()
+    {
+        return keyReloadFailures.get();
     }
 
     @VisibleForTesting
@@ -343,14 +409,14 @@ final class HoglakeSharedSessionVerifier
         long expiry = integer(claims, "exp");
         long issued = integer(claims, "iat");
         long now = clock.instant().getEpochSecond();
-        require(now <= Math.addExact(expiry, skewSeconds));
-        require(issued <= Math.addExact(now, skewSeconds));
+        require(now <= Math.addExact(expiry, skewSeconds), Refusal.EXPIRED);
+        require(issued <= Math.addExact(now, skewSeconds), Refusal.NOT_YET_VALID);
         long lifetime = Math.subtractExact(expiry, issued);
         require(lifetime > 0 && lifetime <= maxLifetimeSeconds);
         long notBefore = Long.MIN_VALUE;
         if (claims.has("nbf")) {
             notBefore = integer(claims, "nbf");
-            require(notBefore <= Math.addExact(now, skewSeconds));
+            require(notBefore <= Math.addExact(now, skewSeconds), Refusal.NOT_YET_VALID);
         }
         return new TokenTimes(now, issued, notBefore, expiry);
     }
@@ -511,10 +577,14 @@ final class HoglakeSharedSessionVerifier
             if (!reloaded.equals(keys)) {
                 keys = reloaded;
                 verifiedCache.invalidateAll();
+                // Key ids are public: they name which keys verify from now on.
+                log.info("Shared Hoglake verification keys reloaded: %s", ImmutableSortedSet.copyOf(reloaded.keySet()));
             }
         }
         catch (Exception _) {
             // A failed mounted-file reload retains the previous public keys.
+            keyReloadFailures.incrementAndGet();
+            log.warn("Shared Hoglake verification key reload failed; keeping the previous keys");
         }
         finally {
             // Publish the next deadline only after updated keys and cache invalidation are visible
@@ -626,8 +696,52 @@ final class HoglakeSharedSessionVerifier
 
     private static void require(boolean condition)
     {
+        require(condition, Refusal.INVALID);
+    }
+
+    private static void require(boolean condition, Refusal refusal)
+    {
         if (!condition) {
-            throw new IllegalArgumentException("Invalid shared Hoglake authority");
+            throw new Refused(refusal);
+        }
+    }
+
+    /**
+     * Why a session was refused, for counters and logs only. A refused caller sees the
+     * same answer for every class.
+     */
+    enum Refusal
+    {
+        BAD_SIGNATURE,
+        EXPIRED,
+        INVALID,
+        MISSING_TOKEN,
+        NOT_YET_VALID,
+        PRINCIPAL_MISMATCH,
+        UNKNOWN_KEY,
+    }
+
+    private static final class Refused
+            extends IllegalArgumentException
+    {
+        private final Refusal refusal;
+
+        private Refused(Refusal refusal)
+        {
+            super("Invalid shared Hoglake authority", null);
+            this.refusal = refusal;
+        }
+
+        public Refusal refusal()
+        {
+            return refusal;
+        }
+
+        @Override
+        public synchronized Throwable fillInStackTrace()
+        {
+            // Refusals are expected; the class is the whole diagnosis.
+            return this;
         }
     }
 

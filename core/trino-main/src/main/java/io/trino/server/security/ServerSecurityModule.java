@@ -54,6 +54,7 @@ import static io.airlift.http.server.HttpServerConfig.ProcessForwardedMode.ACCEP
 import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
 import static io.trino.server.security.ResourceSecurityBinder.resourceSecurityBinder;
 import static java.util.Locale.ENGLISH;
+import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
 public class ServerSecurityModule
         extends AbstractConfigurationAwareModule
@@ -94,6 +95,7 @@ public class ServerSecurityModule
                 var callerTokenBinding = newOptionalBinder(passwordBinder, TrinoCallerTokenClient.class);
                 if (callerTokenConfig.isEnabled()) {
                     callerTokenBinding.setBinding().toProvider(CallerTokenClientProvider.class).in(Scopes.SINGLETON);
+                    newExporter(passwordBinder).export(TrinoCallerTokenClient.class).withGeneratedName();
                     httpClientBinder(passwordBinder)
                             .bindHttpClient("trino-caller-tokens", ForTrinoCallerTokens.class)
                             .withConfigDefaults(client -> client

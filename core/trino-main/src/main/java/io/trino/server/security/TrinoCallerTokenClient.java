@@ -29,9 +29,11 @@ import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.Response;
 import io.airlift.http.client.ResponseHandler;
+import io.airlift.log.Logger;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.cache.EvictableCacheBuilder;
+import org.weakref.jmx.Managed;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -45,12 +47,15 @@ import java.nio.file.attribute.FileTime;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 import static com.fasterxml.jackson.core.JsonFactory.Feature.CANONICALIZE_FIELD_NAMES;
+import static com.google.common.collect.Maps.toImmutableEnumMap;
 import static com.google.common.hash.Hashing.hmacSha256;
 import static io.airlift.http.client.HeaderNames.ACCEPT;
 import static io.airlift.http.client.HeaderNames.ACCEPT_ENCODING;
@@ -70,6 +75,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 public final class TrinoCallerTokenClient
 {
+    private static final Logger log = Logger.get(TrinoCallerTokenClient.class);
     private static final String GRANT_TYPE = "urn:posthog:params:oauth:grant-type:trino-login";
     private static final int MAX_CELL_TOKEN_FILE_SIZE = 16 * 1024;
     private static final int MAX_GRANT_REQUEST_SIZE = 16 * 1024;
@@ -100,6 +106,13 @@ public final class TrinoCallerTokenClient
     private final Object cellTokenLock = new Object();
     private volatile CachedCellToken cachedCellToken;
     private final AtomicInteger cellTokenReads = new AtomicInteger();
+    // Counters hold no login, password or token: only how many, and why.
+    private final AtomicLong grantsIssued = new AtomicLong();
+    private final AtomicLong tokensReused = new AtomicLong();
+    private final AtomicLong softAcquisitionFailures = new AtomicLong();
+    private final AtomicLong requiredAcquisitionFailures = new AtomicLong();
+    private final Map<Failure, AtomicLong> failures = Arrays.stream(Failure.values())
+            .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong()));
 
     @Inject
     public TrinoCallerTokenClient(@ForTrinoCallerTokens HttpClient httpClient, TrinoCallerTokenConfig config)
@@ -171,7 +184,13 @@ public final class TrinoCallerTokenClient
      */
     public String acquire(String verifiedQualifiedLogin, String requestPassword)
     {
-        return acquire(verifiedQualifiedLogin, requestPassword, timeout);
+        try {
+            return acquire(verifiedQualifiedLogin, requestPassword, timeout);
+        }
+        catch (AcquisitionException e) {
+            recordFailure(false, verifiedQualifiedLogin, e);
+            throw e;
+        }
     }
 
     /**
@@ -183,17 +202,22 @@ public final class TrinoCallerTokenClient
     public String acquireSoft(String verifiedQualifiedLogin, String requestPassword)
     {
         if (!enabled || verifiedQualifiedLogin == null || verifiedQualifiedLogin.isEmpty() || requestPassword == null || requestPassword.isEmpty()) {
-            throw new AcquisitionException();
+            AcquisitionException failure = new AcquisitionException();
+            recordFailure(true, verifiedQualifiedLogin, failure);
+            throw failure;
         }
         Optional<Evidence> evidence = softFailures.map(_ -> evidence(verifiedQualifiedLogin, requestPassword));
         if (evidence.isPresent() && softFailures.orElseThrow().getIfPresent(evidence.get()) != null) {
-            throw new AcquisitionException();
+            AcquisitionException failure = new AcquisitionException(Failure.HELD);
+            recordFailure(true, verifiedQualifiedLogin, failure);
+            throw failure;
         }
         try {
             return acquire(verifiedQualifiedLogin, requestPassword, softTimeout);
         }
         catch (AcquisitionException e) {
             evidence.ifPresent(failed -> uncheckedCacheGet(softFailures.orElseThrow(), failed, () -> true));
+            recordFailure(true, verifiedQualifiedLogin, e);
             throw e;
         }
     }
@@ -212,6 +236,7 @@ public final class TrinoCallerTokenClient
             ReusableToken held = tokens.getIfPresent(evidence);
             if (held != null) {
                 if (ticker.read() - held.reusableUntilNanos() < 0) {
+                    tokensReused.incrementAndGet();
                     return held.token();
                 }
                 // Only the entry this call saw: a concurrent call may already hold or
@@ -222,9 +247,52 @@ public final class TrinoCallerTokenClient
             // this call or a concurrent one was just granted is returned as it is.
             return uncheckedCacheGet(tokens, evidence, () -> request(verifiedQualifiedLogin, requestPassword, requestTimeout)).token();
         }
-        catch (RuntimeException _) {
-            // Do not retain the loader's failure.
-            throw new AcquisitionException();
+        catch (RuntimeException e) {
+            // Do not retain the loader's failure, only why it failed.
+            AcquisitionException failure = failureOf(e, Failure.INTERNAL);
+            throw new AcquisitionException(failure.failure(), failure.status());
+        }
+    }
+
+    /**
+     * The acquisition failure that caused this exception, through any wrapping by the
+     * cache loader or the HTTP client. Any other exception is the fallback failure.
+     */
+    private static AcquisitionException failureOf(Throwable exception, Failure fallback)
+    {
+        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+            if (cause instanceof AcquisitionException failure) {
+                return failure;
+            }
+        }
+        return new AcquisitionException(fallback);
+    }
+
+    /**
+     * Counts a failed acquisition and logs why. The line holds the verified login, the
+     * mode, the fixed failure and the issuer's status: never the password, the cell
+     * token, a token or a response body. A held failure only repeats one already
+     * logged, so it is logged at debug.
+     */
+    private void recordFailure(boolean soft, String login, AcquisitionException exception)
+    {
+        failures.get(exception.failure()).incrementAndGet();
+        if (soft) {
+            softAcquisitionFailures.incrementAndGet();
+        }
+        else {
+            requiredAcquisitionFailures.incrementAndGet();
+        }
+        String message = "Caller token acquisition failed: login=%s, mode=%s, failure=%s, status=%s".formatted(
+                login,
+                soft ? "soft" : "required",
+                exception.failure(),
+                exception.status());
+        if (exception.failure() == Failure.HELD) {
+            log.debug(message);
+        }
+        else {
+            log.warn(message);
         }
     }
 
@@ -249,6 +317,84 @@ public final class TrinoCallerTokenClient
     int cellTokenReads()
     {
         return cellTokenReads.get();
+    }
+
+    @Managed(description = "Grant requests the issuer answered with a token")
+    public long getGrantsIssued()
+    {
+        return grantsIssued.get();
+    }
+
+    @Managed(description = "Requests answered with a token held for the same login and password")
+    public long getTokensReused()
+    {
+        return tokensReused.get();
+    }
+
+    @Managed(description = "Soft acquisitions that failed: the login authenticated without a token")
+    public long getSoftFailures()
+    {
+        return softAcquisitionFailures.get();
+    }
+
+    @Managed(description = "Required acquisitions that failed: the login was refused")
+    public long getRequiredFailures()
+    {
+        return requiredAcquisitionFailures.get();
+    }
+
+    @Managed(description = "Failed acquisitions: unusable cell token file")
+    public long getFailedCellToken()
+    {
+        return failures.get(Failure.CELL_TOKEN).get();
+    }
+
+    @Managed(description = "Failed soft acquisitions: within the hold period of an earlier failure")
+    public long getFailedHeld()
+    {
+        return failures.get(Failure.HELD).get();
+    }
+
+    @Managed(description = "Failed acquisitions: the issuer did not accept the cell token")
+    public long getFailedInvalidClient()
+    {
+        return failures.get(Failure.INVALID_CLIENT).get();
+    }
+
+    @Managed(description = "Failed acquisitions: refused before sending")
+    public long getFailedInternal()
+    {
+        return failures.get(Failure.INTERNAL).get();
+    }
+
+    @Managed(description = "Failed acquisitions: unaccepted issuer response")
+    public long getFailedMalformed()
+    {
+        return failures.get(Failure.MALFORMED).get();
+    }
+
+    @Managed(description = "Failed acquisitions: the issuer refused the grant")
+    public long getFailedRefused()
+    {
+        return failures.get(Failure.REFUSED).get();
+    }
+
+    @Managed(description = "Failed acquisitions: the issuer throttled the request")
+    public long getFailedThrottled()
+    {
+        return failures.get(Failure.THROTTLED).get();
+    }
+
+    @Managed(description = "Failed acquisitions: connection failure or timeout")
+    public long getFailedTransport()
+    {
+        return failures.get(Failure.TRANSPORT).get();
+    }
+
+    @Managed(description = "Failed acquisitions: the issuer was unavailable")
+    public long getFailedUnavailable()
+    {
+        return failures.get(Failure.UNAVAILABLE).get();
     }
 
     private Evidence evidence(String login, String password)
@@ -285,7 +431,13 @@ public final class TrinoCallerTokenClient
             if (formBytes.length > MAX_GRANT_REQUEST_SIZE) {
                 throw new AcquisitionException();
             }
-            String cellToken = readCellToken();
+            String cellToken;
+            try {
+                cellToken = readCellToken();
+            }
+            catch (IOException _) {
+                throw new AcquisitionException(Failure.CELL_TOKEN);
+            }
             // Reuse is counted from before the request: the issuer's checks are no later
             long requestedNanos = ticker.read();
             // Streaming content cannot rewind. The transport must not replay password evidence.
@@ -304,14 +456,16 @@ public final class TrinoCallerTokenClient
                         .setBodyGenerator(streamingBodyGenerator(FORM, body))
                         .build();
                 Grant grant = httpClient.execute(request, new GrantResponseHandler(toIntExact(maxResponseSize.toBytes())));
+                grantsIssued.incrementAndGet();
                 // Never past half of the lifetime the issuer stated
                 long reusableNanos = Math.min(reusePeriodNanos, SECONDS.toNanos(grant.expiresInSeconds()) / 2);
                 return new ReusableToken(grant.token(), requestedNanos + reusableNanos);
             }
         }
-        catch (IOException | RuntimeException _) {
-            // Do not retain transport exceptions or issuer response contents.
-            throw new AcquisitionException();
+        catch (IOException | RuntimeException e) {
+            // Do not retain transport exceptions or issuer response contents, only the class.
+            AcquisitionException failure = failureOf(e, Failure.TRANSPORT);
+            throw new AcquisitionException(failure.failure(), failure.status());
         }
     }
 
@@ -338,12 +492,12 @@ public final class TrinoCallerTokenClient
                 byte[] bytes = input.readNBytes(MAX_CELL_TOKEN_FILE_SIZE + 1);
                 if (bytes.length > MAX_CELL_TOKEN_FILE_SIZE) {
                     cachedCellToken = null;
-                    throw new AcquisitionException();
+                    throw new AcquisitionException(Failure.CELL_TOKEN);
                 }
                 String token = new String(bytes, UTF_8).strip();
                 if (!BEARER_CREDENTIAL.matcher(token).matches()) {
                     cachedCellToken = null;
-                    throw new AcquisitionException();
+                    throw new AcquisitionException(Failure.CELL_TOKEN);
                 }
                 cachedCellToken = new CachedCellToken(lastModifiedTime, size, token);
                 return token;
@@ -356,7 +510,7 @@ public final class TrinoCallerTokenClient
     {
         if (!Files.isRegularFile(cellTokenFile) || !Files.isReadable(cellTokenFile)) {
             cachedCellToken = null;
-            throw new AcquisitionException();
+            throw new AcquisitionException(Failure.CELL_TOKEN);
         }
         BasicFileAttributes attributes;
         try {
@@ -368,7 +522,7 @@ public final class TrinoCallerTokenClient
         }
         if (!attributes.isRegularFile() || attributes.size() > MAX_CELL_TOKEN_FILE_SIZE) {
             cachedCellToken = null;
-            throw new AcquisitionException();
+            throw new AcquisitionException(Failure.CELL_TOKEN);
         }
         return attributes;
     }
@@ -391,38 +545,53 @@ public final class TrinoCallerTokenClient
         @Override
         public Grant handleException(Request request, Exception exception)
         {
-            throw new AcquisitionException();
+            throw new AcquisitionException(Failure.TRANSPORT);
         }
 
         @Override
         public Grant handle(Request request, Response response)
         {
-            if (response.getStatusCode() != 200) {
-                throw new AcquisitionException();
+            int status = response.getStatusCode();
+            if (status != 200) {
+                throw new AcquisitionException(failureOf(status), status);
             }
             List<String> encodings = response.getHeaders(CONTENT_ENCODING);
             if (!encodings.isEmpty() && (encodings.size() != 1 || !"identity".equalsIgnoreCase(encodings.getFirst()))) {
-                throw new AcquisitionException();
+                throw new AcquisitionException(Failure.MALFORMED, 200);
             }
             List<String> contentTypes = response.getHeaders(CONTENT_TYPE);
             if (contentTypes.size() != 1) {
-                throw new AcquisitionException();
+                throw new AcquisitionException(Failure.MALFORMED, 200);
             }
             MediaType contentType = MediaType.parse(contentTypes.getFirst());
             if (!contentType.is(JSON) || !contentType.charset().toJavaUtil().orElse(UTF_8).equals(UTF_8)) {
-                throw new AcquisitionException();
+                throw new AcquisitionException(Failure.MALFORMED, 200);
             }
             try (var input = response.getInputStream()) {
                 byte[] bytes = input.readNBytes(maxResponseBytes + 1);
                 if (bytes.length > maxResponseBytes) {
-                    throw new AcquisitionException();
+                    throw new AcquisitionException(Failure.MALFORMED, 200);
                 }
                 return parseToken(bytes);
             }
             catch (IOException _) {
-                throw new AcquisitionException();
+                throw new AcquisitionException(Failure.MALFORMED, 200);
             }
         }
+    }
+
+    private static Failure failureOf(int status)
+    {
+        if (status == 401) {
+            return Failure.INVALID_CLIENT;
+        }
+        if (status == 429) {
+            return Failure.THROTTLED;
+        }
+        if (status >= 500) {
+            return Failure.UNAVAILABLE;
+        }
+        return Failure.REFUSED;
     }
 
     private static Grant parseToken(byte[] bytes)
@@ -430,41 +599,41 @@ public final class TrinoCallerTokenClient
     {
         try (JsonParser parser = JSON_FACTORY.createParser(bytes)) {
             if (parser.nextToken() != JsonToken.START_OBJECT) {
-                throw new AcquisitionException();
+                throw new AcquisitionException(Failure.MALFORMED, 200);
             }
             String accessToken = null;
             boolean bearer = false;
             int expiresInSeconds = 0;
             while (parser.nextToken() != JsonToken.END_OBJECT) {
                 if (parser.currentToken() != JsonToken.FIELD_NAME) {
-                    throw new AcquisitionException();
+                    throw new AcquisitionException(Failure.MALFORMED, 200);
                 }
                 String field = parser.currentName();
                 JsonToken value = parser.nextToken();
                 switch (field) {
                     case "access_token" -> {
                         if (value != JsonToken.VALUE_STRING) {
-                            throw new AcquisitionException();
+                            throw new AcquisitionException(Failure.MALFORMED, 200);
                         }
                         accessToken = parser.getText();
                     }
                     case "token_type" -> {
                         if (value != JsonToken.VALUE_STRING || !"Bearer".equalsIgnoreCase(parser.getText())) {
-                            throw new AcquisitionException();
+                            throw new AcquisitionException(Failure.MALFORMED, 200);
                         }
                         bearer = true;
                     }
                     case "expires_in" -> {
                         if (value != JsonToken.VALUE_NUMBER_INT || parser.getBigIntegerValue().signum() <= 0) {
-                            throw new AcquisitionException();
+                            throw new AcquisitionException(Failure.MALFORMED, 200);
                         }
                         expiresInSeconds = parser.getBigIntegerValue().min(MAX_EXPIRES_IN).intValueExact();
                     }
-                    default -> throw new AcquisitionException();
+                    default -> throw new AcquisitionException(Failure.MALFORMED, 200);
                 }
             }
             if (accessToken == null || !BEARER_CREDENTIAL.matcher(accessToken).matches() || !bearer || expiresInSeconds <= 0 || parser.nextToken() != null) {
-                throw new AcquisitionException();
+                throw new AcquisitionException(Failure.MALFORMED, 200);
             }
             return new Grant(accessToken, expiresInSeconds);
         }
@@ -510,12 +679,84 @@ public final class TrinoCallerTokenClient
         }
     }
 
+    /**
+     * Why an acquisition failed. Each value is fixed by this client and holds no caller
+     * evidence or issuer response content, so it may be logged and counted.
+     */
+    public enum Failure
+    {
+        /**
+         * The cell token file is missing, unreadable or not a bearer credential.
+         */
+        CELL_TOKEN,
+        /**
+         * A soft acquisition for the same login and password failed within the hold period.
+         */
+        HELD,
+        /**
+         * The issuer did not accept the cell token (401).
+         */
+        INVALID_CLIENT,
+        /**
+         * The client refused the request before sending it.
+         */
+        INTERNAL,
+        /**
+         * The issuer answered 200 with a response this client does not accept.
+         */
+        MALFORMED,
+        /**
+         * The issuer refused the grant (a 4xx other than 401 and 429).
+         */
+        REFUSED,
+        /**
+         * The issuer throttled the request (429).
+         */
+        THROTTLED,
+        /**
+         * No answer: the connection failed or the request timed out.
+         */
+        TRANSPORT,
+        /**
+         * The issuer answered 5xx.
+         */
+        UNAVAILABLE,
+    }
+
     public static final class AcquisitionException
             extends RuntimeException
     {
+        private final Failure failure;
+        private final int status;
+
         public AcquisitionException()
         {
+            this(Failure.INTERNAL);
+        }
+
+        AcquisitionException(Failure failure)
+        {
+            this(failure, 0);
+        }
+
+        AcquisitionException(Failure failure, int status)
+        {
             super("Caller token acquisition failed", null, false, false);
+            this.failure = requireNonNull(failure, "failure is null");
+            this.status = status;
+        }
+
+        public Failure failure()
+        {
+            return failure;
+        }
+
+        /**
+         * The issuer's HTTP status, or 0 when there was no answer.
+         */
+        public int status()
+        {
+            return status;
         }
     }
 }
