@@ -56,6 +56,7 @@ import java.time.Clock;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -74,7 +75,6 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
-import static java.util.stream.Collectors.joining;
 
 public final class HoglakeSharedSessionVerifier
 {
@@ -82,6 +82,8 @@ public final class HoglakeSharedSessionVerifier
     static final String SESSION_TOKEN = "internal$hoglake_session_jwt";
     private static final long RELOAD_NANOS = SECONDS.toNanos(30);
     private static final long WARNING_INTERVAL_NANOS = SECONDS.toNanos(10);
+    private static final int MAX_LOGGED_KEY_IDS = 16;
+    private static final int MAX_LOGGED_KEY_ID_LENGTH = 64;
     private static final long MAX_VERIFIED_CACHE_SIZE = 4_096;
     private static final java.time.Duration VERIFIED_CACHE_TTL = java.time.Duration.ofSeconds(60);
     private static final Pattern BASE64URL = Pattern.compile("[A-Za-z0-9_-]+");
@@ -598,7 +600,7 @@ public final class HoglakeSharedSessionVerifier
                 keys = reloaded;
                 verifiedCache.invalidateAll();
                 // Key ids are public: they name which keys verify from now on.
-                log.info("Shared Hoglake verification keys reloaded: catalog=%s, keys=%s", printable(catalog), ImmutableSortedSet.copyOf(reloaded.keySet()).stream().map(HoglakeSharedSessionVerifier::printable).collect(joining(", ", "[", "]")));
+                log.info("Shared Hoglake verification keys reloaded: catalog=%s, keys=%s", printable(catalog), keyIds(reloaded.keySet()));
             }
         }
         catch (Exception _) {
@@ -733,6 +735,27 @@ public final class HoglakeSharedSessionVerifier
                 log.debug("Shared Hoglake session refused: catalog=%s, user=%s, refusal=%s", printable(catalog), printable(user), refusal);
             }
         }
+    }
+
+    /**
+     * The key ids, each quoted, bounded in length and number so a misconfigured key
+     * set cannot make a large log event while verifications wait on the reload lock.
+     */
+    static String keyIds(Set<String> ids)
+    {
+        List<String> sorted = ImmutableSortedSet.copyOf(ids).asList();
+        StringBuilder result = new StringBuilder("[");
+        for (int i = 0; i < Math.min(sorted.size(), MAX_LOGGED_KEY_IDS); i++) {
+            String id = sorted.get(i);
+            if (i > 0) {
+                result.append(", ");
+            }
+            result.append(id.length() > MAX_LOGGED_KEY_ID_LENGTH ? printable(id.substring(0, MAX_LOGGED_KEY_ID_LENGTH)) + "..." : printable(id));
+        }
+        if (sorted.size() > MAX_LOGGED_KEY_IDS) {
+            result.append(", ... %s more".formatted(sorted.size() - MAX_LOGGED_KEY_IDS));
+        }
+        return result.append(']').toString();
     }
 
     /**

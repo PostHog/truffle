@@ -37,9 +37,11 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -602,6 +604,17 @@ class TestHoglakeSharedSessionVerifier
             logger.removeHandler(handler);
         }
         assertThat(reloads).singleElement().asString().endsWith("keys=[\"synthetic-reload, log\"]");
+    }
+
+    @Test
+    void testLoggedKeyIdsAreBounded()
+    {
+        Set<String> ids = new HashSet<>();
+        for (int i = 0; i < 20; i++) {
+            ids.add("k%02d".formatted(i));
+        }
+        assertThat(HoglakeSharedSessionVerifier.keyIds(ids)).startsWith("[\"k00\", ").endsWith("\"k15\", ... 4 more]");
+        assertThat(HoglakeSharedSessionVerifier.keyIds(Set.of("x".repeat(100_000)))).isEqualTo("[\"" + "x".repeat(64) + "\"...]");
     }
 
     @Test
