@@ -21,9 +21,11 @@ import io.trino.plugin.base.security.AllowAllSystemAccessControl;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.security.SystemSecurityContext;
+import io.trino.spi.type.TypeId;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.AfterAll;
@@ -32,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -154,13 +157,14 @@ final class TestInformationSchemaPageSource
     void testColumnsListingFailsWhenTableFilterFails()
     {
         SchemaTableName failing = new SchemaTableName("s", "t_fail");
+        SchemaTableName failingView = new SchemaTableName("s", "v_fail");
         SchemaTableName denied = new SchemaTableName("s", "t_denied");
         AllowAllSystemAccessControl accessControl = new AllowAllSystemAccessControl()
         {
             @Override
             public Set<SchemaTableName> filterTables(SystemSecurityContext context, String catalogName, Set<SchemaTableName> tableNames)
             {
-                if (tableNames.contains(failing)) {
+                if (tableNames.contains(failing) || tableNames.contains(failingView)) {
                     throw new RuntimeException("Failed to query authorization backend");
                 }
                 return tableNames.stream()
@@ -172,6 +176,16 @@ final class TestInformationSchemaPageSource
             runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
                     .withListSchemaNames(_ -> ImmutableList.of("s"))
                     .withListTables((_, _) -> ImmutableList.of("t_ok", "t_denied", "t_fail"))
+                    // the persisted column type cannot be resolved, so converting the view's columns fails
+                    .withGetViews((_, _) -> ImmutableMap.of(failingView, new ConnectorViewDefinition(
+                            "SELECT 1",
+                            Optional.empty(),
+                            Optional.empty(),
+                            ImmutableList.of(new ConnectorViewDefinition.ViewColumn("c", TypeId.of("no_such_type"), Optional.empty())),
+                            Optional.empty(),
+                            Optional.empty(),
+                            true,
+                            ImmutableList.of())))
                     .build()));
             runner.createCatalog("test_catalog", "mock", ImmutableMap.of());
 
@@ -182,6 +196,11 @@ final class TestInformationSchemaPageSource
 
             assertThatThrownBy(() -> runner.execute("SELECT DISTINCT table_name FROM test_catalog.information_schema.columns " +
                     "WHERE table_schema = 's' AND table_name IN ('t_ok', 't_fail')"))
+                    .hasMessageContaining("Failed to query authorization backend");
+
+            // The access check runs before the view's columns are converted, so a conversion error cannot hide its failure
+            assertThatThrownBy(() -> runner.execute("SELECT DISTINCT table_name FROM test_catalog.information_schema.columns " +
+                    "WHERE table_schema = 's' AND table_name IN ('t_ok', 'v_fail')"))
                     .hasMessageContaining("Failed to query authorization backend");
         }
     }
