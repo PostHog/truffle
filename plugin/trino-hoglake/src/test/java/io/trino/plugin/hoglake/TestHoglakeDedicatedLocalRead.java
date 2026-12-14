@@ -646,6 +646,61 @@ final class TestHoglakeDedicatedLocalRead
     }
 
     @Test
+    void testAggregatesIgnoreRegisteredCountsAndStatsOfProvidedFiles()
+            throws Exception
+    {
+        KeyPair key = keyPair();
+        Path jwksFile = directory.resolve("aggregate-fallback-jwks.json");
+        writeJwks(jwksFile, key, KID);
+
+        CallerFixture alice = caller(key, "catalog-a", "tenant_1", "ad", "example.alice", "example.mapped_alice", 4, "ACCESSA", "SECRETA", "TOKENA");
+        byte[] parquetBytes = writeMetricsParquet(List.of(101L, 202L, 303L), List.of("alpha", "beta", "gamma"));
+        String dataPath = "s3://example-remote/events/team_id=4/part-0.parquet";
+        CredentialCheckingFileSystemFactory fileSystems = new CredentialCheckingFileSystemFactory(
+                Map.of(alice.credentials(), Map.of(dataPath, parquetBytes)));
+        String scanPath = "/v1/catalogs/catalog-a/namespaces/team_4/tables/events/scan";
+        // The file passes every check of metadata aggregation pushdown: stats_state provided, no
+        // deletion vector, and column stats whose value_count equals record_count. Hoglake does not
+        // footer-check a count registered with client-shipped stats, so these numbers are the writer's
+        // claim, and none of them may answer a query.
+        String scan = """
+                [
+                  {
+                    "data_file": {
+                      "data_file_id": 1,
+                      "path": "%s",
+                      "record_count": 999,
+                      "file_size_bytes": %d,
+                      "file_format": "parquet",
+                      "stats_state": "provided",
+                      "begin_snapshot": 5,
+                      "column_stats": [
+                        {"field_id": 1, "value_count": 999, "null_count": 0, "lower_bound": 1, "upper_bound": 999}
+                      ]
+                    }
+                  }
+                ]
+                """.formatted(dataPath, parquetBytes.length);
+
+        try (DedicatedTestServer server = DedicatedTestServer.start(new CopyOnWriteArrayList<>(), request -> request.rawPath().equals(scanPath) && !request.isLocalOnly()
+                        ? new Response(200, scan)
+                        : routeRemoteTable(request, "catalog-a", "team_4", "events", ALICE_TABLE_UUID, 5L, dataPath, parquetBytes.length, 999L, null));
+                HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), fileSystems, REMOTE_TARGETS);
+                StandaloneQueryRunner runner = createRunner(readPath)) {
+            Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4");
+            Map<String, List<Object>> expected = ImmutableMap.of(
+                    "SELECT count(*) FROM hoglake.team_4.events", List.of(3L),
+                    "SELECT count(*), count(id), min(id), max(id) FROM hoglake.team_4.events", List.of(3L, 3L, 101L, 303L),
+                    "SELECT count(*) FROM hoglake.team_4.events WHERE id > 150", List.of(2L));
+            for (Map.Entry<String, List<Object>> query : expected.entrySet()) {
+                int readsBefore = fileSystems.reads().size();
+                assertThat(runner.execute(session, query.getKey()).getMaterializedRows().getFirst().getFields()).as(query.getKey()).isEqualTo(query.getValue());
+                assertThat(fileSystems.reads().size()).as(query.getKey()).isGreaterThan(readsBefore);
+            }
+        }
+    }
+
+    @Test
     void testIsValidPinnedScanQueryCanonicalValidation()
     {
         String base = "snapshot=5&table_uuid=" + ALICE_TABLE_UUID;
