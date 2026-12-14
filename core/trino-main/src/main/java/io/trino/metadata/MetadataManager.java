@@ -723,8 +723,9 @@ public final class MetadataManager
             QualifiedObjectName objectName = new QualifiedObjectName(catalogName, schemaName.orElseThrow(), relationName.get());
             SchemaTableName schemaTableName = objectName.asSchemaTableName();
 
+            Optional<RelationColumnsMetadata> relationColumns;
             try {
-                return Optional.<RelationColumnsMetadata>empty()
+                relationColumns = Optional.<RelationColumnsMetadata>empty()
                         .or(() -> getMaterializedViewInternal(session, objectName)
                                 .map(materializedView -> RelationColumnsMetadata.forMaterializedView(schemaTableName, materializedView.getColumns())))
                         .or(() -> getViewInternal(session, objectName)
@@ -740,10 +741,20 @@ public final class MetadataManager
                             }
                             // Not found
                             return Optional.empty();
-                        })
-                        .filter(relationColumnsMetadata -> relationFilter.apply(ImmutableSet.of(relationColumnsMetadata.name())).contains(relationColumnsMetadata.name()))
-                        .map(relationColumnsMetadata -> ImmutableList.of(tableColumnsMetadata(catalogName, relationColumnsMetadata)))
-                        .orElse(ImmutableList.of());
+                        });
+            }
+            catch (RuntimeException e) {
+                handleListingError(e, prefix);
+                // Empty in case of metadata error.
+                return ImmutableList.of();
+            }
+            // Outside the metadata error handling: a failure of the access control must fail the
+            // listing, not silently drop the relation from it
+            if (relationColumns.isEmpty() || !relationFilter.apply(ImmutableSet.of(schemaTableName)).contains(schemaTableName)) {
+                return ImmutableList.of();
+            }
+            try {
+                return ImmutableList.of(tableColumnsMetadata(catalogName, relationColumns.get()));
             }
             catch (RuntimeException e) {
                 handleListingError(e, prefix);
