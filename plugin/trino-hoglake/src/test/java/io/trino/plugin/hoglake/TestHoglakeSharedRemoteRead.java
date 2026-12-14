@@ -26,6 +26,7 @@ import io.trino.plugin.hoglake.HoglakeSharedSessionContext.StorageSession;
 import io.trino.plugin.hoglake.rest.HoglakeClient;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.Connector;
 import io.trino.spi.security.BasicPrincipal;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.security.Identity;
@@ -34,6 +35,9 @@ import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingConnectorContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+
+import javax.management.MBeanServer;
+import javax.management.ObjectName;
 
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -50,6 +54,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -58,6 +63,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.claims;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.config;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.keyPair;
@@ -70,8 +76,10 @@ import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static io.trino.spi.StandardErrorCode.SCHEMA_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
+import static java.lang.management.ManagementFactory.getPlatformMBeanServer;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -791,6 +799,42 @@ final class TestHoglakeSharedRemoteRead
                     .isInstanceOf(QueryFailedException.class)
                     .hasMessageContaining(DISCOVERY_ONLY);
             assertThat(fixture.requests).isEmpty();
+        }
+    }
+
+    @Test
+    void testReplacementCatalogKeepsVerifierMetricsAfterPruning()
+            throws Exception
+    {
+        try (Fixture fixture = new Fixture(directory)) {
+            String catalogName = "hoglake_jmx_" + randomNameSuffix();
+            MBeanServer mbeanServer = getPlatformMBeanServer();
+            ObjectName pattern = new ObjectName("io.trino.plugin.hoglake:type=HoglakeSharedSessionVerifier,name=" + catalogName + ",*");
+            // A new catalog version is created before the previous one is pruned
+            Connector previous = new HoglakeConnectorFactory().create(catalogName, fixture.properties(true), new TestingConnectorContext());
+            boolean previousShutDown = false;
+            try {
+                Set<ObjectName> previousNames = mbeanServer.queryNames(pattern, null);
+                Connector replacement = new HoglakeConnectorFactory().create(catalogName, fixture.properties(true), new TestingConnectorContext());
+                try {
+                    assertThat(previousNames).hasSize(1);
+                    assertThat(mbeanServer.queryNames(pattern, null)).hasSize(2);
+                    previousShutDown = true;
+                    previous.shutdown();
+                    Set<ObjectName> remaining = mbeanServer.queryNames(pattern, null);
+                    assertThat(remaining).hasSize(1).doesNotContainAnyElementsOf(previousNames);
+                    assertThat(mbeanServer.getAttribute(getOnlyElement(remaining), "RefusedMissingToken")).isEqualTo(0L);
+                }
+                finally {
+                    replacement.shutdown();
+                }
+            }
+            finally {
+                if (!previousShutDown) {
+                    previous.shutdown();
+                }
+            }
+            assertThat(mbeanServer.queryNames(pattern, null)).isEmpty();
         }
     }
 

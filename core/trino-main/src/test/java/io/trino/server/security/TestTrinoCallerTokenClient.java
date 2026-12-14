@@ -30,11 +30,13 @@ import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.server.security.TrinoCallerTokenClient.AcquisitionException;
+import io.trino.server.security.TrinoCallerTokenClient.Failure;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.RecordComponent;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -48,11 +50,16 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.zip.GZIPOutputStream;
 
 import static com.google.common.net.MediaType.JSON_UTF_8;
@@ -408,6 +415,37 @@ class TestTrinoCallerTokenClient
     }
 
     @Test
+    void testRealIssuerOversizedResponseIsMalformed(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        byte[] body = SUCCESS.replace("synthetic-opaque-token", "x".repeat(4096)).getBytes(UTF_8);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/oauth/token", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        });
+        server.start();
+        try (var httpClient = new JettyHttpClient(httpConfig())) {
+            var client = new TrinoCallerTokenClient(httpClient, localConfig(file, server).setMaxResponseSize(DataSize.ofBytes(1024)));
+            assertThatThrownBy(() -> client.acquire(LOGIN, PASSWORD))
+                    .isInstanceOfSatisfying(AcquisitionException.class, failure -> {
+                        assertThat(failure.failure()).isEqualTo(Failure.MALFORMED);
+                        assertThat(failure.status()).isEqualTo(200);
+                    });
+            assertThat(client.getFailedMalformed()).isEqualTo(1);
+            assertThat(client.getFailedTransport()).isZero();
+        }
+        finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void testRealIssuerCompressedResponseIsRejected(@TempDir Path directory)
             throws IOException
     {
@@ -582,11 +620,24 @@ class TestTrinoCallerTokenClient
                 assertThat(token.get(10, SECONDS)).isEqualTo("token-1");
             }
             assertThat(requests.get()).isEqualTo(1);
+            // The callers that shared the grant in flight count as reuse
+            assertThat(client.getGrantsIssued()).isEqualTo(1);
+            assertThat(client.getTokensReused()).isEqualTo(7);
         }
         finally {
             release.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void testLoggedTextStaysOnOneLine()
+    {
+        assertThat(TrinoCallerTokenClient.printable("db.alice\nforged=1\r\u2028\\x")).isEqualTo("\"db.alice\\u000aforged=1\\u000d\\u2028\\\\x\"");
+        assertThat(TrinoCallerTokenClient.printable("example-db.alice+ ü&=name")).isEqualTo("\"example-db.alice+ ü&=name\"");
+        // A quote cannot end the field early
+        assertThat(TrinoCallerTokenClient.printable("a\", failure=REFUSED")).isEqualTo("\"a\\\", failure=REFUSED\"");
+        assertThat(TrinoCallerTokenClient.printable(null)).isEqualTo("null");
     }
 
     @Test
@@ -713,6 +764,57 @@ class TestTrinoCallerTokenClient
     }
 
     @Test
+    void testSoftAndRequiredFailuresHaveSeparateWarningBudgets(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        // Tests run concurrently and share the class logger: count only this login's warnings
+        String login = "example-db.warning-budget";
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord record)
+            {
+                if (record.getLevel() == Level.WARNING && record.getMessage().contains("login=\"" + login + "\",")) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        Logger logger = Logger.getLogger(TrinoCallerTokenClient.class.getName());
+        logger.addHandler(handler);
+        var ticker = new TestingTicker();
+        try (var httpClient = new TestingHttpClient(_ -> mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{}"))) {
+            // No hold, so every soft failure reaches the issuer
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setSoftFailureHoldPeriod(new Duration(0, SECONDS)), ticker);
+            for (int i = 0; i < 3; i++) {
+                assertThatThrownBy(() -> client.acquireSoft(login, PASSWORD)).isInstanceOf(AcquisitionException.class);
+            }
+            // Recurring soft failures leave the required path its own warning
+            for (int i = 0; i < 2; i++) {
+                assertThatThrownBy(() -> client.acquire(login, PASSWORD)).isInstanceOf(AcquisitionException.class);
+            }
+            // After the interval, the next warning reports the two soft failures suppressed meanwhile
+            ticker.increment(10, SECONDS);
+            assertThatThrownBy(() -> client.acquireSoft(login, PASSWORD)).isInstanceOf(AcquisitionException.class);
+            assertThat(client.getFailedUnavailable()).isEqualTo(6);
+        }
+        finally {
+            logger.removeHandler(handler);
+        }
+        assertThat(warnings).hasSize(3);
+        assertThat(warnings.get(0)).contains("mode=soft", "failure=UNAVAILABLE", "similar suppressed=0");
+        assertThat(warnings.get(1)).contains("mode=required", "failure=UNAVAILABLE", "similar suppressed=0");
+        assertThat(warnings.get(2)).contains("mode=soft", "failure=UNAVAILABLE", "similar suppressed=2");
+    }
+
+    @Test
     void testSoftFailureHoldSuppressesRepeatedRequests(@TempDir Path directory)
             throws IOException
     {
@@ -795,6 +897,117 @@ class TestTrinoCallerTokenClient
             assertSoftFailure(client, LOGIN, "");
             assertSoftFailure(client, "", PASSWORD);
             assertThat(client.softFailureEntries()).isEmpty();
+        }
+    }
+
+    @Test
+    void testFailuresAreClassifiedThroughTheReuseCache(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        // Without reuse the request fails directly; with it, the failure crosses the cache
+        // loader, which must not turn every class into an internal failure.
+        for (Duration reusePeriod : ImmutableList.of(new Duration(0, SECONDS), new Duration(60, SECONDS))) {
+            assertRequiredFailure(file, reusePeriod, mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\"}"), Failure.REFUSED, 400);
+            assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.UNAUTHORIZED, JSON_UTF_8, "{\"error\":\"invalid_client\"}"), Failure.INVALID_CLIENT, 401);
+            assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.TOO_MANY_REQUESTS, JSON_UTF_8, "{\"error\":\"slow_down\"}"), Failure.THROTTLED, 429);
+            assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{\"error\":\"temporarily_unavailable\"}"), Failure.UNAVAILABLE, 503);
+            assertRequiredFailure(file, reusePeriod, mockResponse(OK, JSON_UTF_8, "{\"access_token\":\"synthetic-opaque-token\"}"), Failure.MALFORMED, 200);
+            assertRequiredFailure(file, reusePeriod, null, Failure.TRANSPORT, 0);
+            // A redirect is not a grant refusal
+            assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.FOUND, JSON_UTF_8, SUCCESS), Failure.UNEXPECTED_STATUS, 302);
+            // A 200 whose charset is unknown keeps its status
+            assertRequiredFailure(file, reusePeriod, new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json; charset=no-such-charset"), SUCCESS.getBytes(UTF_8)), Failure.MALFORMED, 200);
+            // Conflicting charset parameters in one header
+            assertRequiredFailure(file, reusePeriod, new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json; charset=utf-8; charset=us-ascii"), SUCCESS.getBytes(UTF_8)), Failure.MALFORMED, 200);
+            // A 200 whose body does not arrive is a transport failure
+            assertRequiredFailure(file, reusePeriod, new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json"), new InputStream()
+            {
+                @Override
+                public int read()
+                        throws IOException
+                {
+                    throw new IOException("synthetic connection reset");
+                }
+            }), Failure.TRANSPORT, 200);
+        }
+        try (var httpClient = new TestingHttpClient(_ -> {
+            throw new AssertionError("No request without a cell token");
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file), new TestingTicker());
+            Files.delete(file);
+            assertThatThrownBy(() -> client.acquire(LOGIN, PASSWORD))
+                    .isInstanceOfSatisfying(AcquisitionException.class, failure -> assertThat(failure.failure()).isEqualTo(Failure.CELL_TOKEN));
+            assertThat(client.getFailedCellToken()).isEqualTo(1);
+            assertThat(client.getRequiredFailures()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void testOutcomesAreCountedByMode(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        var requests = new AtomicInteger();
+        var ticker = new TestingTicker();
+        try (var httpClient = new TestingHttpClient(_ -> {
+            if (requests.incrementAndGet() == 1) {
+                return mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\"}");
+            }
+            return mockResponse(OK, JSON_UTF_8, SUCCESS);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setReusePeriod(new Duration(60, SECONDS)), ticker);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            // Each statement in the hold is a login without a token, counted as held
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertThat(client.getFailedRefused()).isEqualTo(1);
+            assertThat(client.getFailedHeld()).isEqualTo(2);
+            assertThat(client.getSoftFailures()).isEqualTo(3);
+            assertThat(client.getRequiredFailures()).isZero();
+            assertThat(requests.get()).isEqualTo(1);
+
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            ticker.increment(30, SECONDS);
+            assertThat(client.acquireSoft(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(client.getGrantsIssued()).isEqualTo(1);
+            assertThat(client.getTokensReused()).isEqualTo(2);
+            assertThat(client.getSoftFailures()).isEqualTo(3);
+            assertThat(client.getRequiredFailures()).isZero();
+        }
+    }
+
+    private static void assertRequiredFailure(Path file, Duration reusePeriod, Response response, Failure expected, int status)
+    {
+        try (var httpClient = new TestingHttpClient(_ -> {
+            if (response == null) {
+                throw new IOException("synthetic connection reset");
+            }
+            return response;
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setReusePeriod(reusePeriod), new TestingTicker());
+            assertThatThrownBy(() -> client.acquire(LOGIN, PASSWORD))
+                    .isInstanceOfSatisfying(AcquisitionException.class, failure -> {
+                        assertThat(failure.failure()).isEqualTo(expected);
+                        assertThat(failure.status()).isEqualTo(status);
+                    });
+            Map<Failure, Long> counted = ImmutableMap.<Failure, Long>builder()
+                    .put(Failure.CELL_TOKEN, client.getFailedCellToken())
+                    .put(Failure.HELD, client.getFailedHeld())
+                    .put(Failure.INVALID_CLIENT, client.getFailedInvalidClient())
+                    .put(Failure.INTERNAL, client.getFailedInternal())
+                    .put(Failure.MALFORMED, client.getFailedMalformed())
+                    .put(Failure.REFUSED, client.getFailedRefused())
+                    .put(Failure.THROTTLED, client.getFailedThrottled())
+                    .put(Failure.TRANSPORT, client.getFailedTransport())
+                    .put(Failure.UNEXPECTED_STATUS, client.getFailedUnexpectedStatus())
+                    .put(Failure.UNAVAILABLE, client.getFailedUnavailable())
+                    .buildOrThrow();
+            assertThat(counted).allSatisfy((failure, count) -> assertThat(count).as(failure.name()).isEqualTo(failure == expected ? 1 : 0));
+            assertThat(client.getRequiredFailures()).isEqualTo(1);
+            assertThat(client.getSoftFailures()).isZero();
+            assertThat(client.getGrantsIssued()).isZero();
         }
     }
 

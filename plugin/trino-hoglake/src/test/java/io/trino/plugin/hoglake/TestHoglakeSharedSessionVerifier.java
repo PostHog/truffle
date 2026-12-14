@@ -14,11 +14,18 @@
 package io.trino.plugin.hoglake;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.units.Duration;
+import io.trino.plugin.hoglake.HoglakeSharedSessionVerifier.Refusal;
 import io.trino.spi.TrinoException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.weakref.jmx.MBeanExporter;
+
+import javax.management.MBeanServer;
+import javax.management.MBeanServerFactory;
+import javax.management.ObjectName;
 
 import java.math.BigInteger;
 import java.net.URI;
@@ -30,13 +37,20 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.BACKEND_ID;
 import static io.trino.plugin.hoglake.HoglakeSharedSessionTestSupport.claims;
@@ -504,6 +518,169 @@ class TestHoglakeSharedSessionVerifier
         assertThat(verifier.verify(session(PRINCIPAL, PRINCIPAL, jwt)).token()).isEqualTo(jwt);
         currentSeconds.addAndGet(361);
         assertDenied(() -> verifier.verify(session(PRINCIPAL, PRINCIPAL, jwt)));
+    }
+
+    @Test
+    void testRefusalsAreCountedByClass()
+            throws Exception
+    {
+        String jwt = token(key, KID, validClaims());
+        KeyPair other = keyPair();
+        assertRefusedAs(Refusal.MISSING_TOKEN, () -> verifier.verify(session(PRINCIPAL, PRINCIPAL, null)));
+        assertRefusedAs(Refusal.UNKNOWN_KEY, () -> verifier.verify(session(PRINCIPAL, PRINCIPAL, token(other, "rotated", validClaims()))));
+        assertRefusedAs(Refusal.BAD_SIGNATURE, () -> verifier.verify(session(PRINCIPAL, PRINCIPAL, token(other, KID, validClaims()))));
+        Map<String, Object> expired = validClaims();
+        expired.put("exp", NOW.minusSeconds(61).getEpochSecond());
+        assertRefusedAs(Refusal.EXPIRED, () -> verify(expired));
+        Map<String, Object> early = validClaims();
+        early.put("nbf", NOW.plusSeconds(61).getEpochSecond());
+        assertRefusedAs(Refusal.NOT_YET_VALID, () -> verify(early));
+        Map<String, Object> malformed = validClaims();
+        malformed.remove("org");
+        assertRefusedAs(Refusal.INVALID, () -> verify(malformed));
+        assertRefusedAs(Refusal.PRINCIPAL_MISMATCH, () -> verifier.verify(session("other-db.alice", PRINCIPAL, jwt)));
+        // The same refusal from the verified-token cache, after one successful verification
+        assertThat(verifier.verify(session(PRINCIPAL, PRINCIPAL, jwt)).token()).isEqualTo(jwt);
+        long signatures = verifier.signatureVerificationCount();
+        assertRefusedAs(Refusal.PRINCIPAL_MISMATCH, () -> verifier.verify(session(PRINCIPAL, "synthetic-db.other", jwt)));
+        assertThat(verifier.signatureVerificationCount()).isEqualTo(signatures);
+
+        // A failed reload keeps the previous keys and is counted
+        Files.writeString(file, "synthetic-invalid-file", UTF_8);
+        ticker.set(SECONDS.toNanos(30));
+        assertThat(verifier.verify(session(PRINCIPAL, PRINCIPAL, jwt)).token()).isEqualTo(jwt);
+        assertThat(verifier.getKeyReloadFailures()).isEqualTo(1);
+
+        // The counters are readable through JMX
+        MBeanServer server = MBeanServerFactory.newMBeanServer();
+        ObjectName name = new ObjectName("trino.plugin.hoglake:type=HoglakeSharedSessionVerifier,name=hoglake");
+        new MBeanExporter(server).export(name.toString(), verifier);
+        assertThat(server.getAttribute(name, "RefusedMissingToken")).isEqualTo(1L);
+        assertThat(server.getAttribute(name, "RefusedPrincipalMismatch")).isEqualTo(2L);
+    }
+
+    @Test
+    void testLoggedTextStaysOnOneLine()
+    {
+        assertThat(HoglakeSharedSessionVerifier.printable("synthetic-db.alice\nforged\\")).isEqualTo("\"synthetic-db.alice\\u000aforged\\\\\"");
+        // A comma, equals sign or quote stays inside the field
+        assertThat(HoglakeSharedSessionVerifier.printable("a\", refusal=EXPIRED")).isEqualTo("\"a\\\", refusal=EXPIRED\"");
+        assertThat(HoglakeSharedSessionVerifier.printable(null)).isEqualTo("null");
+    }
+
+    @Test
+    void testReloadLogKeepsEachKeyIdDistinct()
+    {
+        // A comma in a key id must not read as two ids. Tests share the class logger:
+        // count only this test's key id.
+        String kid = "synthetic-reload, log";
+        List<String> reloads = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord record)
+            {
+                if (record.getMessage().contains("keys reloaded") && record.getMessage().contains("synthetic-reload")) {
+                    reloads.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        Logger logger = Logger.getLogger(HoglakeSharedSessionVerifier.class.getName());
+        logger.addHandler(handler);
+        try {
+            KeyPair rotated = keyPair();
+            String current = token(rotated, kid, validClaims());
+            writeJwks(file, rotated, kid);
+            ticker.set(SECONDS.toNanos(30));
+            assertThat(verifier.verify(session(PRINCIPAL, PRINCIPAL, current)).token()).isEqualTo(current);
+        }
+        finally {
+            logger.removeHandler(handler);
+        }
+        assertThat(reloads).singleElement().asString().endsWith("keys=[\"synthetic-reload, log\"]");
+    }
+
+    @Test
+    void testLoggedKeyIdsAreBounded()
+    {
+        Set<String> ids = new HashSet<>();
+        for (int i = 0; i < 20; i++) {
+            ids.add("k%02d".formatted(i));
+        }
+        assertThat(HoglakeSharedSessionVerifier.keyIds(ids)).startsWith("[\"k00\", ").endsWith("\"k15\", ... 4 more]");
+        assertThat(HoglakeSharedSessionVerifier.keyIds(Set.of("x".repeat(100_000)))).isEqualTo("[\"" + "x".repeat(64) + "\"...]");
+        // A supplementary character across the cutoff is dropped whole, not split
+        assertThat(HoglakeSharedSessionVerifier.keyIds(Set.of("x".repeat(63) + "\uD83D\uDD11" + "y"))).isEqualTo("[\"" + "x".repeat(63) + "\"...]");
+    }
+
+    @Test
+    void testRefusalWarningsResumeAfterTheInterval()
+    {
+        // Tests share the class logger: count only this user's warnings
+        String user = "synthetic-db.warning-budget";
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord record)
+            {
+                if (record.getLevel() == Level.WARNING && record.getMessage().contains("user=\"" + user + "\",")) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        Logger logger = Logger.getLogger(HoglakeSharedSessionVerifier.class.getName());
+        logger.addHandler(handler);
+        try {
+            for (int i = 0; i < 3; i++) {
+                assertDenied(() -> verifier.verify(session(user, user, null)));
+            }
+            ticker.addAndGet(SECONDS.toNanos(10));
+            assertDenied(() -> verifier.verify(session(user, user, null)));
+        }
+        finally {
+            logger.removeHandler(handler);
+        }
+        assertThat(verifier.getRefusedMissingToken()).isEqualTo(4);
+        assertThat(warnings).hasSize(2);
+        assertThat(warnings.get(0)).contains("catalog=\"hoglake\"", "refusal=MISSING_TOKEN", "similar suppressed=0");
+        assertThat(warnings.get(1)).contains("refusal=MISSING_TOKEN", "similar suppressed=2");
+    }
+
+    private void assertRefusedAs(Refusal expected, Runnable request)
+    {
+        Map<Refusal, Long> before = refusalCounts();
+        assertDenied(request);
+        Map<Refusal, Long> after = refusalCounts();
+        for (Refusal refusal : Refusal.values()) {
+            long counted = after.get(refusal) - before.get(refusal);
+            assertThat(counted).as(refusal.name()).isEqualTo(refusal == expected ? 1 : 0);
+        }
+    }
+
+    private Map<Refusal, Long> refusalCounts()
+    {
+        return ImmutableMap.<Refusal, Long>builder()
+                .put(Refusal.BAD_SIGNATURE, verifier.getRefusedBadSignature())
+                .put(Refusal.EXPIRED, verifier.getRefusedExpired())
+                .put(Refusal.INVALID, verifier.getRefusedInvalid())
+                .put(Refusal.MISSING_TOKEN, verifier.getRefusedMissingToken())
+                .put(Refusal.NOT_YET_VALID, verifier.getRefusedNotYetValid())
+                .put(Refusal.PRINCIPAL_MISMATCH, verifier.getRefusedPrincipalMismatch())
+                .put(Refusal.UNKNOWN_KEY, verifier.getRefusedUnknownKey())
+                .buildOrThrow();
     }
 
     private Map<String, Object> validClaims()

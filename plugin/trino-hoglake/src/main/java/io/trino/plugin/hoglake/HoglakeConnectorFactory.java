@@ -33,6 +33,7 @@ import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorSplitManager;
 import io.trino.plugin.base.jmx.MBeanServerModule;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
 import io.trino.spi.PageSorter;
+import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.classloader.ThreadContextClassLoader;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorContext;
@@ -47,12 +48,14 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.airlift.bootstrap.ClosingBinder.closingBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.trino.plugin.base.Versions.checkStrictSpiVersionMatch;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
 public class HoglakeConnectorFactory
         implements ConnectorFactory
@@ -60,6 +63,8 @@ public class HoglakeConnectorFactory
     private static final String MULTI_TENANT_PROPERTY = "hoglake.multi-tenant";
     private static final String SHARED_REMOTE_READ_PROPERTY = "hoglake.shared.remote-read";
     private static final Set<String> SESSION_ONLY_S3_PROPERTIES = ImmutableSet.of("s3.region", "s3.endpoint", "s3.path-style-access");
+    // A replacement catalog version starts before the previous one is pruned
+    private static final AtomicLong GENERATIONS = new AtomicLong();
 
     @Override
     public String getName()
@@ -76,11 +81,19 @@ public class HoglakeConnectorFactory
             if (booleanProperty(config, MULTI_TENANT_PROPERTY)) {
                 if (booleanProperty(config, SHARED_REMOTE_READ_PROPERTY)) {
                     Map<String, String> properties = sessionOnlyS3Properties(config, SHARED_REMOTE_READ_PROPERTY);
+                    long generation = GENERATIONS.incrementAndGet();
                     Injector injector = new Bootstrap(
                             "io.trino.bootstrap.catalog." + catalogName,
                             new MBeanModule(),
                             new MBeanServerModule(),
                             new SharedModule(Optional.of(properties.get("s3.region")), context.getNodeManager().getCurrentNode().getVersion(), context.getPageSorter()),
+                            // Refusal counters, by class, for the catalog's session verifier. With a read session
+                            // profile, tokens naming the dedicated audience are verified by HoglakeReadSessionVerifier
+                            // and are not counted here; missing tokens and every other token are. Each connector
+                            // instance has its own name, so a replacement's counters are exported while the
+                            // previous version is still loaded, and pruning that version does not remove them.
+                            binder -> newExporter(binder).export(HoglakeSharedSessionVerifier.class)
+                                    .as(generator -> generator.generatedNameOf(HoglakeSharedSessionVerifier.class, catalogName) + ",generation=" + generation),
                             new FileSystemModule(catalogName, context, false),
                             new ConnectorContextModule(catalogName, context))
                             .doNotInitializeLogging()
@@ -195,9 +208,9 @@ public class HoglakeConnectorFactory
 
         @Provides
         @Singleton
-        public HoglakeSharedSessionVerifier verifier(HoglakeSharedConfig config)
+        public HoglakeSharedSessionVerifier verifier(HoglakeSharedConfig config, CatalogName catalogName)
         {
-            return new HoglakeSharedSessionVerifier(config, storageRegion);
+            return new HoglakeSharedSessionVerifier(config, storageRegion, catalogName.toString());
         }
 
         @Provides
