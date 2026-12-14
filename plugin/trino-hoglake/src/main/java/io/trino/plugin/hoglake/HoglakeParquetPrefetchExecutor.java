@@ -36,6 +36,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -54,6 +55,8 @@ final class HoglakeParquetPrefetchExecutor
     static final int MIN_CONCURRENCY = 16;
     static final int MAX_CONCURRENCY = 192;
     static final long DEFAULT_MAX_IN_FLIGHT_BYTES = DataSize.of(256, MEGABYTE).toBytes();
+    static final long MAX_IN_FLIGHT_BYTES_CEILING = DataSize.of(1, GIGABYTE).toBytes();
+    private static final long IN_FLIGHT_HEAP_DIVISOR = 256;
 
     private final int maxConcurrency;
     private final long maxInFlightBytes;
@@ -65,7 +68,7 @@ final class HoglakeParquetPrefetchExecutor
 
     HoglakeParquetPrefetchExecutor()
     {
-        this(defaultMaxConcurrency(), DEFAULT_MAX_IN_FLIGHT_BYTES);
+        this(defaultMaxConcurrency(), defaultMaxInFlightBytes());
     }
 
     @VisibleForTesting
@@ -99,6 +102,26 @@ final class HoglakeParquetPrefetchExecutor
     static int defaultMaxConcurrency(int availableProcessors)
     {
         return (int) Math.clamp((long) availableProcessors * 4L, MIN_CONCURRENCY, MAX_CONCURRENCY);
+    }
+
+    /**
+     * Scales the connector-wide speculative prefetch byte cap with the JVM heap
+     * so high-heap workers (e.g. -Xmx288G) do not saturate at 256 MiB under
+     * concurrent wide scans while smaller JVMs keep the 256 MiB floor.
+     */
+    static long defaultMaxInFlightBytes()
+    {
+        return defaultMaxInFlightBytes(Runtime.getRuntime().maxMemory());
+    }
+
+    @VisibleForTesting
+    static long defaultMaxInFlightBytes(long maxHeapBytes)
+    {
+        if (maxHeapBytes <= 0 || maxHeapBytes == Long.MAX_VALUE) {
+            return DEFAULT_MAX_IN_FLIGHT_BYTES;
+        }
+        long scaledBytes = maxHeapBytes / IN_FLIGHT_HEAP_DIVISOR;
+        return Math.clamp(scaledBytes, DEFAULT_MAX_IN_FLIGHT_BYTES, MAX_IN_FLIGHT_BYTES_CEILING);
     }
 
     Optional<PrefetchHandle> trySubmit(long rangeBytes, RangeReadTask task)

@@ -62,7 +62,8 @@ final class HoglakeFileSystemConfig
         ImmutableMap.Builder<String, String> defaults = ImmutableMap.<String, String>builder()
                 .put("s3.region", "us-east-1")
                 .put("s3.tcp-keep-alive", "true")
-                .put("s3.connection-max-idle-time", "60s");
+                .put("s3.connection-max-idle-time", "60s")
+                .put("s3.max-connections", "1000");
         // Do not make the default modern spelling conflict with an explicit legacy alias.
         if (!properties.containsKey("fs.s3.enabled") && !properties.containsKey("fs.native-s3.enabled")) {
             defaults.put("fs.s3.enabled", "true");

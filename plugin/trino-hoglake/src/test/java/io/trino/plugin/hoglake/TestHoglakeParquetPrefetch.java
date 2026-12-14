@@ -73,6 +73,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -102,6 +103,23 @@ final class TestHoglakeParquetPrefetch
         assertThat(HoglakeParquetPrefetchExecutor.defaultMaxConcurrency(8)).isEqualTo(32);
         assertThat(HoglakeParquetPrefetchExecutor.defaultMaxConcurrency(32)).isEqualTo(128);
         assertThat(HoglakeParquetPrefetchExecutor.defaultMaxConcurrency(64)).isEqualTo(192);
+    }
+
+    @Test
+    void defaultMaxInFlightBytesScalesWithHeapAndClamps()
+    {
+        long mib = DataSize.of(1, MEGABYTE).toBytes();
+        long gib = DataSize.of(1, GIGABYTE).toBytes();
+
+        assertThat(HoglakeParquetPrefetchExecutor.defaultMaxInFlightBytes(0)).isEqualTo(256 * mib);
+        assertThat(HoglakeParquetPrefetchExecutor.defaultMaxInFlightBytes(-1)).isEqualTo(256 * mib);
+        assertThat(HoglakeParquetPrefetchExecutor.defaultMaxInFlightBytes(Long.MAX_VALUE)).isEqualTo(256 * mib);
+        // -Xmx20G -> 80 MiB raw, clamped up to the 256 MiB floor
+        assertThat(HoglakeParquetPrefetchExecutor.defaultMaxInFlightBytes(20 * gib)).isEqualTo(256 * mib);
+        // -Xmx88G -> 352 MiB
+        assertThat(HoglakeParquetPrefetchExecutor.defaultMaxInFlightBytes(88 * gib)).isEqualTo(352 * mib);
+        // -Xmx288G -> 1.125 GiB raw, clamped down to the 1 GiB ceiling
+        assertThat(HoglakeParquetPrefetchExecutor.defaultMaxInFlightBytes(288 * gib)).isEqualTo(gib);
     }
 
     @Test
