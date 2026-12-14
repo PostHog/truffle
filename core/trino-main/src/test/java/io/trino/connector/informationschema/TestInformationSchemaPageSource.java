@@ -17,10 +17,13 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
+import io.trino.plugin.base.security.AllowAllSystemAccessControl;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.security.SystemSecurityContext;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.AfterAll;
@@ -30,15 +33,18 @@ import org.junit.jupiter.api.TestInstance;
 
 import java.util.List;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.connector.informationschema.InformationSchemaMetadata.defaultPrefixes;
 import static io.trino.connector.informationschema.InformationSchemaTable.SCHEMATA;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
 @TestInstance(PER_CLASS)
@@ -139,5 +145,44 @@ final class TestInformationSchemaPageSource
                     assertThat(reportedBytes).hasValue(EMPTY_BUILDER_BYTES);
                     assertThat(pageSource.isFinished()).isTrue();
                 });
+    }
+
+    // Each named table is listed and checked on its own. When the access control fails for one of
+    // them, the query fails, so a client can retry, instead of returning the other tables as if
+    // the failing one did not exist.
+    @Test
+    void testColumnsListingFailsWhenTableFilterFails()
+    {
+        SchemaTableName failing = new SchemaTableName("s", "t_fail");
+        SchemaTableName denied = new SchemaTableName("s", "t_denied");
+        AllowAllSystemAccessControl accessControl = new AllowAllSystemAccessControl()
+        {
+            @Override
+            public Set<SchemaTableName> filterTables(SystemSecurityContext context, String catalogName, Set<SchemaTableName> tableNames)
+            {
+                if (tableNames.contains(failing)) {
+                    throw new RuntimeException("Failed to query authorization backend");
+                }
+                return tableNames.stream()
+                        .filter(name -> !name.equals(denied))
+                        .collect(toImmutableSet());
+            }
+        };
+        try (QueryRunner runner = new StandaloneQueryRunner(TEST_SESSION, builder -> builder.setSystemAccessControl(accessControl))) {
+            runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
+                    .withListSchemaNames(_ -> ImmutableList.of("s"))
+                    .withListTables((_, _) -> ImmutableList.of("t_ok", "t_denied", "t_fail"))
+                    .build()));
+            runner.createCatalog("test_catalog", "mock", ImmutableMap.of());
+
+            // A denied table stays hidden and the query succeeds
+            assertThat(runner.execute("SELECT DISTINCT table_name FROM test_catalog.information_schema.columns " +
+                    "WHERE table_schema = 's' AND table_name IN ('t_ok', 't_denied')").getOnlyColumnAsSet())
+                    .containsExactly("t_ok");
+
+            assertThatThrownBy(() -> runner.execute("SELECT DISTINCT table_name FROM test_catalog.information_schema.columns " +
+                    "WHERE table_schema = 's' AND table_name IN ('t_ok', 't_fail')"))
+                    .hasMessageContaining("Failed to query authorization backend");
+        }
     }
 }

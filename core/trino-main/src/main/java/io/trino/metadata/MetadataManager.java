@@ -723,8 +723,9 @@ public final class MetadataManager
             QualifiedObjectName objectName = new QualifiedObjectName(catalogName, schemaName.orElseThrow(), relationName.get());
             SchemaTableName schemaTableName = objectName.asSchemaTableName();
 
+            Optional<List<TableColumnsMetadata>> relationColumns;
             try {
-                return Optional.<RelationColumnsMetadata>empty()
+                relationColumns = Optional.<RelationColumnsMetadata>empty()
                         .or(() -> getMaterializedViewInternal(session, objectName)
                                 .map(materializedView -> RelationColumnsMetadata.forMaterializedView(schemaTableName, materializedView.getColumns())))
                         .or(() -> getViewInternal(session, objectName)
@@ -741,15 +742,18 @@ public final class MetadataManager
                             // Not found
                             return Optional.empty();
                         })
-                        .filter(relationColumnsMetadata -> relationFilter.apply(ImmutableSet.of(relationColumnsMetadata.name())).contains(relationColumnsMetadata.name()))
-                        .map(relationColumnsMetadata -> ImmutableList.of(tableColumnsMetadata(catalogName, relationColumnsMetadata)))
-                        .orElse(ImmutableList.of());
+                        .map(relationColumnsMetadata -> ImmutableList.of(tableColumnsMetadata(catalogName, relationColumnsMetadata)));
             }
             catch (RuntimeException e) {
                 handleListingError(e, prefix);
                 // Empty in case of metadata error.
                 return ImmutableList.of();
             }
+            // Outside the metadata error handling: a failure of the access control must fail the
+            // listing, not silently drop the relation from it
+            return relationColumns
+                    .filter(_ -> relationFilter.apply(ImmutableSet.of(schemaTableName)).contains(schemaTableName))
+                    .orElse(ImmutableList.of());
         }
 
         Optional<CatalogMetadata> catalog = getOptionalCatalogMetadata(session, catalogName);
