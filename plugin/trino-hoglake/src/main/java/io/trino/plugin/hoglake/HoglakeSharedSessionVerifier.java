@@ -705,17 +705,18 @@ public final class HoglakeSharedSessionVerifier
      */
     private void warnRefusal(Refusal refusal, String user)
     {
-        String message = "Shared Hoglake session refused: user=%s, refusal=%s".formatted(printable(user), refusal);
         long now = ticker.getAsLong();
         AtomicLong next = nextWarningNanos.get(refusal);
         long due = next.get();
         // Long.MIN_VALUE: this class has not warned yet
         if ((due == Long.MIN_VALUE || now - due >= 0) && next.compareAndSet(due, now + WARNING_INTERVAL_NANOS)) {
-            log.warn("%s, similar suppressed=%s", message, suppressedWarnings.get(refusal).getAndSet(0));
+            log.warn("Shared Hoglake session refused: user=%s, refusal=%s, similar suppressed=%s", printable(user), refusal, suppressedWarnings.get(refusal).getAndSet(0));
         }
         else {
             suppressedWarnings.get(refusal).incrementAndGet();
-            log.debug(message);
+            if (log.isDebugEnabled()) {
+                log.debug("Shared Hoglake session refused: user=%s, refusal=%s", printable(user), refusal);
+            }
         }
     }
 

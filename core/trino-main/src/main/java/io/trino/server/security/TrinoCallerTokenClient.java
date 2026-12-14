@@ -29,6 +29,7 @@ import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.Response;
 import io.airlift.http.client.ResponseHandler;
+import io.airlift.http.client.ResponseTooLargeException;
 import io.airlift.log.Logger;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
@@ -299,13 +300,10 @@ public final class TrinoCallerTokenClient
         else {
             requiredAcquisitionFailures.incrementAndGet();
         }
-        String message = "Caller token acquisition failed: login=%s, mode=%s, failure=%s, status=%s".formatted(
-                printable(login),
-                soft ? "soft" : "required",
-                exception.failure(),
-                exception.status());
         if (exception.failure() == Failure.HELD) {
-            log.debug(message);
+            if (log.isDebugEnabled()) {
+                log.debug(failureMessage(soft, login, exception));
+            }
             return;
         }
         // At most one warning per class each interval; the counters stay exact.
@@ -313,12 +311,23 @@ public final class TrinoCallerTokenClient
         AtomicLong next = nextWarningNanos.get(exception.failure());
         long due = next.get();
         if (now - due >= 0 && next.compareAndSet(due, now + WARNING_INTERVAL_NANOS)) {
-            log.warn("%s, similar suppressed=%s", message, suppressedWarnings.get(exception.failure()).getAndSet(0));
+            log.warn("%s, similar suppressed=%s", failureMessage(soft, login, exception), suppressedWarnings.get(exception.failure()).getAndSet(0));
         }
         else {
             suppressedWarnings.get(exception.failure()).incrementAndGet();
-            log.debug(message);
+            if (log.isDebugEnabled()) {
+                log.debug(failureMessage(soft, login, exception));
+            }
         }
+    }
+
+    private static String failureMessage(boolean soft, String login, AcquisitionException exception)
+    {
+        return "Caller token acquisition failed: login=%s, mode=%s, failure=%s, status=%s".formatted(
+                printable(login),
+                soft ? "soft" : "required",
+                exception.failure(),
+                exception.status());
     }
 
     /**
@@ -626,12 +635,17 @@ public final class TrinoCallerTokenClient
                     throw new AcquisitionException(Failure.MALFORMED, 200);
                 }
             }
-            catch (IllegalArgumentException _) {
+            catch (IllegalArgumentException | IllegalStateException _) {
+                // An unknown charset, or conflicting charset parameters
                 throw new AcquisitionException(Failure.MALFORMED, 200);
             }
             byte[] bytes;
             try (var input = response.getInputStream()) {
                 bytes = input.readNBytes(maxResponseBytes + 1);
+            }
+            catch (ResponseTooLargeException _) {
+                // The HTTP client enforces the same bound while streaming the body
+                throw new AcquisitionException(Failure.MALFORMED, 200);
             }
             catch (IOException _) {
                 // The issuer answered, but the body did not arrive

@@ -410,6 +410,37 @@ class TestTrinoCallerTokenClient
     }
 
     @Test
+    void testRealIssuerOversizedResponseIsMalformed(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        byte[] body = SUCCESS.replace("synthetic-opaque-token", "x".repeat(4096)).getBytes(UTF_8);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/oauth/token", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        });
+        server.start();
+        try (var httpClient = new JettyHttpClient(httpConfig())) {
+            var client = new TrinoCallerTokenClient(httpClient, localConfig(file, server).setMaxResponseSize(DataSize.ofBytes(1024)));
+            assertThatThrownBy(() -> client.acquire(LOGIN, PASSWORD))
+                    .isInstanceOfSatisfying(AcquisitionException.class, failure -> {
+                        assertThat(failure.failure()).isEqualTo(Failure.MALFORMED);
+                        assertThat(failure.status()).isEqualTo(200);
+                    });
+            assertThat(client.getFailedMalformed()).isEqualTo(1);
+            assertThat(client.getFailedTransport()).isZero();
+        }
+        finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void testRealIssuerCompressedResponseIsRejected(@TempDir Path directory)
             throws IOException
     {
@@ -829,6 +860,8 @@ class TestTrinoCallerTokenClient
             assertRequiredFailure(file, reusePeriod, mockResponse(HttpStatus.FOUND, JSON_UTF_8, SUCCESS), Failure.UNEXPECTED_STATUS, 302);
             // A 200 whose charset is unknown keeps its status
             assertRequiredFailure(file, reusePeriod, new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json; charset=no-such-charset"), SUCCESS.getBytes(UTF_8)), Failure.MALFORMED, 200);
+            // Conflicting charset parameters in one header
+            assertRequiredFailure(file, reusePeriod, new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json; charset=utf-8; charset=us-ascii"), SUCCESS.getBytes(UTF_8)), Failure.MALFORMED, 200);
             // A 200 whose body does not arrive is a transport failure
             assertRequiredFailure(file, reusePeriod, new TestingResponse(OK, ImmutableListMultimap.of(CONTENT_TYPE, "application/json"), new InputStream()
             {
