@@ -506,6 +506,49 @@ class TestHoglakeSharedSessionVerifier
         assertDenied(() -> verifier.verify(session(PRINCIPAL, PRINCIPAL, jwt)));
     }
 
+    @Test
+    void testRefusalCountersAndSanitizedExceptions()
+            throws Exception
+    {
+        // missingToken
+        assertDenied(() -> verifier.verify(session(PRINCIPAL, PRINCIPAL, null)));
+        assertDenied(() -> verifier.verify(session(PRINCIPAL, PRINCIPAL, "")));
+        assertThat(verifier.getMissingTokenCount()).isEqualTo(2);
+
+        // unknownKid
+        String unknownKid = token(key, "unknown-kid", validClaims());
+        assertDenied(() -> verifier.verify(session(PRINCIPAL, PRINCIPAL, unknownKid)));
+        assertThat(verifier.getUnknownKidCount()).isEqualTo(1);
+
+        // badSignature
+        String wrongSignature = token(keyPair(), KID, validClaims());
+        assertDenied(() -> verifier.verify(session(PRINCIPAL, PRINCIPAL, wrongSignature)));
+        assertThat(verifier.getBadSignatureCount()).isEqualTo(1);
+
+        // expired
+        Map<String, Object> expiredClaims = validClaims();
+        expiredClaims.put("exp", NOW.minusSeconds(61).getEpochSecond());
+        assertDenied(() -> verify(expiredClaims));
+        assertThat(verifier.getExpiredCount()).isEqualTo(1);
+
+        // invalidClaims
+        Map<String, Object> badIssuer = validClaims();
+        badIssuer.put("iss", "https://other.example.test");
+        assertDenied(() -> verify(badIssuer));
+        assertThat(verifier.getInvalidClaimsCount()).isEqualTo(1);
+
+        // other (malformed JWT structure / unsupported header)
+        assertDenied(() -> verifier.verify(session(PRINCIPAL, PRINCIPAL, "not-a-jwt")));
+        assertThat(verifier.getOtherRefusalCount()).isEqualTo(1);
+
+        // jwksReloadError (retains previous keys while incrementing reload error counter)
+        String validToken = token(key, KID, validClaims());
+        Files.writeString(file, "not-valid-jwks", UTF_8);
+        ticker.set(SECONDS.toNanos(30));
+        assertThat(verifier.verify(session(PRINCIPAL, PRINCIPAL, validToken)).token()).isEqualTo(validToken);
+        assertThat(verifier.getJwksReloadErrorCount()).isEqualTo(1);
+    }
+
     private Map<String, Object> validClaims()
     {
         return claims(CATALOG, PRINCIPAL, "opaque-tenant", NOW);

@@ -20,6 +20,7 @@ import com.google.inject.Binder;
 import com.google.inject.Injector;
 import com.google.inject.Key;
 import com.google.inject.Module;
+import com.google.inject.Provider;
 import com.google.inject.Provides;
 import com.google.inject.Singleton;
 import io.airlift.bootstrap.Bootstrap;
@@ -33,6 +34,7 @@ import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorSplitManager;
 import io.trino.plugin.base.jmx.MBeanServerModule;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
 import io.trino.spi.PageSorter;
+import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.classloader.ThreadContextClassLoader;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorContext;
@@ -53,6 +55,7 @@ import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.trino.plugin.base.Versions.checkStrictSpiVersionMatch;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
 public class HoglakeConnectorFactory
         implements ConnectorFactory
@@ -91,6 +94,8 @@ public class HoglakeConnectorFactory
                 }
                 Injector injector = new Bootstrap(
                         "io.trino.bootstrap.catalog." + catalogName,
+                        new MBeanModule(),
+                        new MBeanServerModule(),
                         new SharedModule(Optional.empty(), context.getNodeManager().getCurrentNode().getVersion(), context.getPageSorter()),
                         new ConnectorContextModule(catalogName, context))
                         .doNotInitializeLogging()
@@ -183,6 +188,9 @@ public class HoglakeConnectorFactory
         {
             configBinder(binder).bindConfig(HoglakeSharedConfig.class);
             closingBinder(binder).registerCloseable(HoglakeParquetPrefetchExecutor.class);
+            Provider<CatalogName> catalogName = binder.getProvider(CatalogName.class);
+            newExporter(binder).export(HoglakeSharedSessionVerifier.class)
+                    .as(generator -> generator.generatedNameOf(HoglakeSharedSessionVerifier.class, catalogName.get().toString()));
         }
 
         @Provides

@@ -206,7 +206,7 @@ class TestTrinoCallerTokenClient
     }
 
     @Test
-    void testRefusedStatusDoesNotRetry(@TempDir Path directory)
+    void testRefusedStatusRetryClassification(@TempDir Path directory)
             throws IOException
     {
         Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
@@ -220,7 +220,17 @@ class TestTrinoCallerTokenClient
                 HttpStatus.BAD_REQUEST,
                 HttpStatus.UNAUTHORIZED,
                 HttpStatus.FORBIDDEN,
-                HttpStatus.NOT_FOUND,
+                HttpStatus.NOT_FOUND)) {
+            var attempts = new AtomicInteger();
+            try (var httpClient = new TestingHttpClient(_ -> {
+                attempts.incrementAndGet();
+                return mockResponse(status, JSON_UTF_8, SUCCESS);
+            })) {
+                assertSanitizedFailure(new TrinoCallerTokenClient(httpClient, config(file)));
+                assertThat(attempts.get()).isEqualTo(1);
+            }
+        }
+        for (HttpStatus status : ImmutableList.of(
                 HttpStatus.TOO_MANY_REQUESTS,
                 HttpStatus.INTERNAL_SERVER_ERROR,
                 HttpStatus.SERVICE_UNAVAILABLE)) {
@@ -229,8 +239,10 @@ class TestTrinoCallerTokenClient
                 attempts.incrementAndGet();
                 return mockResponse(status, JSON_UTF_8, SUCCESS);
             })) {
-                assertSanitizedFailure(new TrinoCallerTokenClient(httpClient, config(file)));
-                assertThat(attempts.get()).isEqualTo(1);
+                var client = new TrinoCallerTokenClient(httpClient, config(file));
+                assertSanitizedFailure(client);
+                assertThat(attempts.get()).isEqualTo(2);
+                assertThat(client.getTransientFailureCount()).isEqualTo(1);
             }
         }
     }
@@ -350,11 +362,18 @@ class TestTrinoCallerTokenClient
         server.start();
         try (var httpClient = new JettyHttpClient(httpConfig())) {
             var client = new TrinoCallerTokenClient(httpClient, localConfig(file, server));
-            for (int responseStatus : new int[] {301, 302, 303, 307, 308, 400, 401, 429, 500, 503}) {
+            for (int responseStatus : new int[] {301, 302, 303, 307, 308, 400, 401}) {
                 status.set(responseStatus);
                 int before = requests.get();
                 assertSanitizedFailure(client);
                 assertThat(requests.get()).isEqualTo(before + 1);
+                assertThat(redirectedRequests.get()).isZero();
+            }
+            for (int responseStatus : new int[] {429, 500, 503}) {
+                status.set(responseStatus);
+                int before = requests.get();
+                assertSanitizedFailure(client);
+                assertThat(requests.get()).isEqualTo(before + 2);
                 assertThat(redirectedRequests.get()).isZero();
             }
             status.set(200);
@@ -456,7 +475,8 @@ class TestTrinoCallerTokenClient
         server.start();
         try (var httpClient = new JettyHttpClient(httpConfig())) {
             assertSanitizedFailure(new TrinoCallerTokenClient(httpClient, localConfig(file, server)));
-            assertThat(requests.get()).isEqualTo(1);
+            // 1 initial attempt + 1 explicit bounded retry with a fresh stream (no transport replay)
+            assertThat(requests.get()).isEqualTo(2);
         }
         finally {
             server.stop(0);
@@ -845,6 +865,171 @@ class TestTrinoCallerTokenClient
             Files.delete(file);
             assertSanitizedFailure(client);
             assertThat(requests.get()).isEqualTo(requestsBeforeDelete);
+        }
+    }
+
+    @Test
+    void testTransientFailureRetriesOnceAndSucceeds(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+
+        // 503 followed by 200 succeeds on retry with fresh form body stream
+        var attempts503 = new AtomicInteger();
+        try (var httpClient = new TestingHttpClient(request -> {
+            var body = (StreamingBodyGenerator) request.getBodyGenerator();
+            assertThat(decodeForm(new String(body.source().readAllBytes(), UTF_8))).isEqualTo(ImmutableMap.of(
+                    "grant_type", "urn:posthog:params:oauth:grant-type:trino-login",
+                    "username", LOGIN,
+                    "password", PASSWORD));
+            if (attempts503.incrementAndGet() == 1) {
+                return mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{\"error\":\"temporarily_unavailable\"}");
+            }
+            return mockResponse(OK, JSON_UTF_8, SUCCESS);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file));
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(attempts503.get()).isEqualTo(2);
+            assertThat(client.getSuccessCount()).isEqualTo(1);
+            assertThat(client.getTransientRetrySuccessCount()).isEqualTo(1);
+            assertThat(client.getTransientFailureCount()).isZero();
+        }
+
+        // IOException followed by 200 succeeds on retry
+        var attemptsIo = new AtomicInteger();
+        try (var httpClient = new TestingHttpClient(request -> {
+            var body = (StreamingBodyGenerator) request.getBodyGenerator();
+            assertThat(decodeForm(new String(body.source().readAllBytes(), UTF_8))).containsEntry("password", PASSWORD);
+            if (attemptsIo.incrementAndGet() == 1) {
+                throw new IOException("connection reset");
+            }
+            return mockResponse(OK, JSON_UTF_8, SUCCESS);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file));
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(attemptsIo.get()).isEqualTo(2);
+            assertThat(client.getSuccessCount()).isEqualTo(1);
+            assertThat(client.getTransientRetrySuccessCount()).isEqualTo(1);
+            assertThat(client.getTransientFailureCount()).isZero();
+        }
+
+        // When first attempt exhausts the timeout budget, do not retry
+        var attemptsBudget = new AtomicInteger();
+        var ticker = new TestingTicker();
+        try (var httpClient = new TestingHttpClient(_ -> {
+            attemptsBudget.incrementAndGet();
+            ticker.increment(5, SECONDS);
+            return mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{\"error\":\"temporarily_unavailable\"}");
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setTimeout(new Duration(5, SECONDS)), ticker);
+            assertSanitizedFailure(client);
+            assertThat(attemptsBudget.get()).isEqualTo(1);
+            assertThat(client.getTransientFailureCount()).isEqualTo(1);
+            assertThat(client.getTransientRetrySuccessCount()).isZero();
+        }
+    }
+
+    @Test
+    void testPermanentDenialDoesNotRetryAndPopulatesSoftFailures(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        for (HttpStatus status : ImmutableList.of(HttpStatus.BAD_REQUEST, HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN)) {
+            var requests = new AtomicInteger();
+            var ticker = new TestingTicker();
+            try (var httpClient = new TestingHttpClient(_ -> {
+                requests.incrementAndGet();
+                return mockResponse(status, JSON_UTF_8, "{\"error\":\"invalid_grant\"}");
+            })) {
+                var client = new TrinoCallerTokenClient(httpClient, config(file), ticker);
+                assertSoftFailure(client, LOGIN, PASSWORD);
+                assertThat(requests.get()).isEqualTo(1);
+                assertThat(client.softFailureEntries()).hasSize(1);
+                assertThat(client.getPermanentDenialCount()).isEqualTo(1);
+                assertThat(client.getSoftHoldHitCount()).isZero();
+
+                // Subsequent soft call is suppressed by the hold without sending HTTP traffic
+                assertSoftFailure(client, LOGIN, PASSWORD);
+                assertThat(requests.get()).isEqualTo(1);
+                assertThat(client.getSoftHoldHitCount()).isEqualTo(1);
+            }
+        }
+    }
+
+    @Test
+    void testTransientFailureDoesNotPoisonSoftFailures(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        var requests = new AtomicInteger();
+        var ticker = new TestingTicker();
+        try (var httpClient = new TestingHttpClient(_ -> {
+            if (requests.incrementAndGet() <= 2) {
+                return mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{\"error\":\"temporarily_unavailable\"}");
+            }
+            return mockResponse(OK, JSON_UTF_8, SUCCESS);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file), ticker);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertThat(requests.get()).isEqualTo(2);
+            assertThat(client.softFailureEntries()).isEmpty();
+            assertThat(client.getTransientFailureCount()).isEqualTo(1);
+            assertThat(client.getSoftHoldHitCount()).isZero();
+
+            // Immediate retry via acquireSoft succeeds once the transient blip resolves
+            assertThat(client.acquireSoft(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(requests.get()).isEqualTo(3);
+            assertThat(client.getSuccessCount()).isEqualTo(1);
+        }
+
+        // Transport IOException / timeout also does not poison softFailures
+        var ioRequests = new AtomicInteger();
+        try (var httpClient = new TestingHttpClient(_ -> {
+            if (ioRequests.incrementAndGet() <= 2) {
+                throw new IOException("timeout");
+            }
+            return mockResponse(OK, JSON_UTF_8, SUCCESS);
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file), ticker);
+            assertSoftFailure(client, LOGIN, PASSWORD);
+            assertThat(client.softFailureEntries()).isEmpty();
+            assertThat(client.getTransientFailureCount()).isEqualTo(1);
+            assertThat(client.acquireSoft(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+        }
+    }
+
+    @Test
+    void testOutcomeCounters(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        var step = new AtomicInteger();
+        var ticker = new TestingTicker();
+        try (var httpClient = new TestingHttpClient(_ -> switch (step.getAndIncrement()) {
+            case 0 -> mockResponse(OK, JSON_UTF_8, SUCCESS);
+            case 1 -> mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{\"error\":\"busy\"}");
+            case 2 -> mockResponse(OK, JSON_UTF_8, SUCCESS);
+            case 3, 4 -> mockResponse(HttpStatus.INTERNAL_SERVER_ERROR, JSON_UTF_8, "{\"error\":\"boom\"}");
+            default -> mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\"}");
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setReusePeriod(new Duration(60, SECONDS)), ticker);
+            // 1. Direct success + 2. Cache hit
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            assertThat(client.acquire(LOGIN, PASSWORD)).isEqualTo("synthetic-opaque-token");
+            // 3. Transient retry success (different user)
+            assertThat(client.acquire("other-db.retry", PASSWORD)).isEqualTo("synthetic-opaque-token");
+            // 4. Transient failure (both attempts 500)
+            assertSoftFailure(client, "other-db.transient", PASSWORD);
+            // 5. Permanent denial (400) + 6. Soft hold hit
+            assertSoftFailure(client, "other-db.denied", PASSWORD);
+            assertSoftFailure(client, "other-db.denied", PASSWORD);
+
+            assertThat(client.getSuccessCount()).isEqualTo(2);
+            assertThat(client.getCacheHitCount()).isEqualTo(1);
+            assertThat(client.getTransientRetrySuccessCount()).isEqualTo(1);
+            assertThat(client.getTransientFailureCount()).isEqualTo(1);
+            assertThat(client.getPermanentDenialCount()).isEqualTo(1);
+            assertThat(client.getSoftHoldHitCount()).isEqualTo(1);
         }
     }
 
