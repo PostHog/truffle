@@ -50,11 +50,16 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.zip.GZIPOutputStream;
 
 import static com.google.common.net.MediaType.JSON_UTF_8;
@@ -754,6 +759,50 @@ class TestTrinoCallerTokenClient
             client.acquire(LOGIN, PASSWORD);
             assertThat(timeouts).containsExactly(new Duration(1, SECONDS), new Duration(1, SECONDS));
         }
+    }
+
+    @Test
+    void testSoftAndRequiredFailuresHaveSeparateWarningBudgets(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-token");
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord record)
+            {
+                if (record.getLevel() == Level.WARNING) {
+                    warnings.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        Logger logger = Logger.getLogger(TrinoCallerTokenClient.class.getName());
+        logger.addHandler(handler);
+        try (var httpClient = new TestingHttpClient(_ -> mockResponse(HttpStatus.SERVICE_UNAVAILABLE, JSON_UTF_8, "{}"))) {
+            // No hold, so every soft failure reaches the issuer; the ticker never advances
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setSoftFailureHoldPeriod(new Duration(0, SECONDS)), new TestingTicker());
+            for (int i = 0; i < 3; i++) {
+                assertThatThrownBy(() -> client.acquireSoft(LOGIN, PASSWORD)).isInstanceOf(AcquisitionException.class);
+            }
+            // Recurring soft failures leave the required path its own warning
+            for (int i = 0; i < 2; i++) {
+                assertThatThrownBy(() -> client.acquire(LOGIN, PASSWORD)).isInstanceOf(AcquisitionException.class);
+            }
+            assertThat(client.getFailedUnavailable()).isEqualTo(5);
+        }
+        finally {
+            logger.removeHandler(handler);
+        }
+        assertThat(warnings).hasSize(2);
+        assertThat(warnings.get(0)).contains("mode=soft", "failure=UNAVAILABLE", "similar suppressed=0");
+        assertThat(warnings.get(1)).contains("mode=required", "failure=UNAVAILABLE", "similar suppressed=0");
     }
 
     @Test

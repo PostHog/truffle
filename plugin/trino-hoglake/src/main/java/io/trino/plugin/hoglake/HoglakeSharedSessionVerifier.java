@@ -72,6 +72,7 @@ import static io.trino.plugin.hoglake.HoglakeSharedConfig.MAX_VERIFICATION_FILE_
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 public final class HoglakeSharedSessionVerifier
@@ -101,6 +102,7 @@ public final class HoglakeSharedSessionVerifier
     private final long maxLifetimeSeconds;
     private final boolean remoteRead;
     private final Optional<String> storageRegion;
+    private final String catalog;
     private final Clock clock;
     private final LongSupplier ticker;
     private final Cache<TokenDigest, VerifiedToken> verifiedCache;
@@ -121,13 +123,19 @@ public final class HoglakeSharedSessionVerifier
         this(config, Optional.empty());
     }
 
+    public HoglakeSharedSessionVerifier(HoglakeSharedConfig config, Optional<String> storageRegion)
+    {
+        this(config, storageRegion, "hoglake");
+    }
+
     /**
      * @param storageRegion the region of the catalog's S3 client, given exactly when
      *         the read path is on: a token's storage session must name it
+     * @param catalog the catalog name, which names this verifier in its log lines
      */
-    public HoglakeSharedSessionVerifier(HoglakeSharedConfig config, Optional<String> storageRegion)
+    public HoglakeSharedSessionVerifier(HoglakeSharedConfig config, Optional<String> storageRegion, String catalog)
     {
-        this(config, storageRegion, Clock.systemUTC(), System::nanoTime);
+        this(config, storageRegion, catalog, Clock.systemUTC(), System::nanoTime);
     }
 
     HoglakeSharedSessionVerifier(HoglakeSharedConfig config, Clock clock, LongSupplier ticker)
@@ -137,6 +145,12 @@ public final class HoglakeSharedSessionVerifier
 
     HoglakeSharedSessionVerifier(HoglakeSharedConfig config, Optional<String> storageRegion, Clock clock, LongSupplier ticker)
     {
+        this(config, storageRegion, "hoglake", clock, ticker);
+    }
+
+    private HoglakeSharedSessionVerifier(HoglakeSharedConfig config, Optional<String> storageRegion, String catalog, Clock clock, LongSupplier ticker)
+    {
+        this.catalog = requireNonNull(catalog, "catalog is null");
         try {
             require(config.isMultiTenant());
             issuer = config.getIssuer();
@@ -583,13 +597,13 @@ public final class HoglakeSharedSessionVerifier
                 keys = reloaded;
                 verifiedCache.invalidateAll();
                 // Key ids are public: they name which keys verify from now on.
-                log.info("Shared Hoglake verification keys reloaded: %s", printable(ImmutableSortedSet.copyOf(reloaded.keySet()).toString()));
+                log.info("Shared Hoglake verification keys reloaded: catalog=%s, keys=%s", printable(catalog), printable(ImmutableSortedSet.copyOf(reloaded.keySet()).toString()));
             }
         }
         catch (Exception _) {
             // A failed mounted-file reload retains the previous public keys.
             keyReloadFailures.incrementAndGet();
-            log.warn("Shared Hoglake verification key reload failed; keeping the previous keys");
+            log.warn("Shared Hoglake verification key reload failed; keeping the previous keys: catalog=%s", printable(catalog));
         }
         finally {
             // Publish the next deadline only after updated keys and cache invalidation are visible
@@ -710,12 +724,12 @@ public final class HoglakeSharedSessionVerifier
         long due = next.get();
         // Long.MIN_VALUE: this class has not warned yet
         if ((due == Long.MIN_VALUE || now - due >= 0) && next.compareAndSet(due, now + WARNING_INTERVAL_NANOS)) {
-            log.warn("Shared Hoglake session refused: user=%s, refusal=%s, similar suppressed=%s", printable(user), refusal, suppressedWarnings.get(refusal).getAndSet(0));
+            log.warn("Shared Hoglake session refused: catalog=%s, user=%s, refusal=%s, similar suppressed=%s", printable(catalog), printable(user), refusal, suppressedWarnings.get(refusal).getAndSet(0));
         }
         else {
             suppressedWarnings.get(refusal).incrementAndGet();
             if (log.isDebugEnabled()) {
-                log.debug("Shared Hoglake session refused: user=%s, refusal=%s", printable(user), refusal);
+                log.debug("Shared Hoglake session refused: catalog=%s, user=%s, refusal=%s", printable(catalog), printable(user), refusal);
             }
         }
     }

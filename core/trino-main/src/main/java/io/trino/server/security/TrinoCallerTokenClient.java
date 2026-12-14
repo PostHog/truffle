@@ -115,9 +115,13 @@ public final class TrinoCallerTokenClient
     private final AtomicLong requiredAcquisitionFailures = new AtomicLong();
     private final Map<Failure, AtomicLong> failures = Arrays.stream(Failure.values())
             .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong()));
-    private final Map<Failure, AtomicLong> suppressedWarnings = Arrays.stream(Failure.values())
+    // One warning budget per mode and class, so soft failures never hide required ones
+    private final Map<Failure, AtomicLong> suppressedSoftWarnings = Arrays.stream(Failure.values())
             .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong()));
-    private final Map<Failure, AtomicLong> nextWarningNanos;
+    private final Map<Failure, AtomicLong> suppressedRequiredWarnings = Arrays.stream(Failure.values())
+            .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong()));
+    private final Map<Failure, AtomicLong> nextSoftWarningNanos;
+    private final Map<Failure, AtomicLong> nextRequiredWarningNanos;
 
     @Inject
     public TrinoCallerTokenClient(@ForTrinoCallerTokens HttpClient httpClient, TrinoCallerTokenConfig config)
@@ -157,7 +161,9 @@ public final class TrinoCallerTokenClient
         }
         this.ticker = requireNonNull(ticker, "ticker is null");
         long start = ticker.read();
-        nextWarningNanos = Arrays.stream(Failure.values())
+        nextSoftWarningNanos = Arrays.stream(Failure.values())
+                .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong(start)));
+        nextRequiredWarningNanos = Arrays.stream(Failure.values())
                 .collect(toImmutableEnumMap(failure -> failure, _ -> new AtomicLong(start)));
         reusePeriodNanos = reusePeriod.roundTo(NANOSECONDS);
         long softFailureHoldNanos = softFailureHoldPeriod.roundTo(NANOSECONDS);
@@ -306,15 +312,16 @@ public final class TrinoCallerTokenClient
             }
             return;
         }
-        // At most one warning per class each interval; the counters stay exact.
+        // At most one warning per mode and class each interval; the counters stay exact.
         long now = ticker.read();
-        AtomicLong next = nextWarningNanos.get(exception.failure());
+        AtomicLong next = (soft ? nextSoftWarningNanos : nextRequiredWarningNanos).get(exception.failure());
+        AtomicLong suppressed = (soft ? suppressedSoftWarnings : suppressedRequiredWarnings).get(exception.failure());
         long due = next.get();
         if (now - due >= 0 && next.compareAndSet(due, now + WARNING_INTERVAL_NANOS)) {
-            log.warn("%s, similar suppressed=%s", failureMessage(soft, login, exception), suppressedWarnings.get(exception.failure()).getAndSet(0));
+            log.warn("%s, similar suppressed=%s", failureMessage(soft, login, exception), suppressed.getAndSet(0));
         }
         else {
-            suppressedWarnings.get(exception.failure()).incrementAndGet();
+            suppressed.incrementAndGet();
             if (log.isDebugEnabled()) {
                 log.debug(failureMessage(soft, login, exception));
             }
