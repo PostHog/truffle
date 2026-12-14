@@ -87,7 +87,9 @@ public class HoglakeConnectorFactory
                             new MBeanModule(),
                             new MBeanServerModule(),
                             new SharedModule(Optional.of(properties.get("s3.region")), context.getNodeManager().getCurrentNode().getVersion(), context.getPageSorter()),
-                            // Refusal counters, by class, for the catalog's session verifier. Each connector
+                            // Refusal counters, by class, for the catalog's session verifier. With a read session
+                            // profile, tokens naming the dedicated audience are verified by HoglakeReadSessionVerifier
+                            // and are not counted here; missing tokens and every other token are. Each connector
                             // instance has its own name, so a replacement's counters are exported while the
                             // previous version is still loaded, and pruning that version does not remove them.
                             binder -> newExporter(binder).export(HoglakeSharedSessionVerifier.class)

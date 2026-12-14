@@ -74,6 +74,7 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static java.util.stream.Collectors.joining;
 
 public final class HoglakeSharedSessionVerifier
 {
@@ -597,7 +598,7 @@ public final class HoglakeSharedSessionVerifier
                 keys = reloaded;
                 verifiedCache.invalidateAll();
                 // Key ids are public: they name which keys verify from now on.
-                log.info("Shared Hoglake verification keys reloaded: catalog=%s, keys=%s", printable(catalog), printable(ImmutableSortedSet.copyOf(reloaded.keySet()).toString()));
+                log.info("Shared Hoglake verification keys reloaded: catalog=%s, keys=%s", printable(catalog), ImmutableSortedSet.copyOf(reloaded.keySet()).stream().map(HoglakeSharedSessionVerifier::printable).collect(joining(", ", "[", "]")));
             }
         }
         catch (Exception _) {

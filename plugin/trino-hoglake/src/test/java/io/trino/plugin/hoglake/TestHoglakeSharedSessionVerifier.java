@@ -567,6 +567,44 @@ class TestHoglakeSharedSessionVerifier
     }
 
     @Test
+    void testReloadLogKeepsEachKeyIdDistinct()
+    {
+        // A comma in a key id must not read as two ids. Tests share the class logger:
+        // count only this test's key id.
+        String kid = "synthetic-reload, log";
+        List<String> reloads = new CopyOnWriteArrayList<>();
+        Handler handler = new Handler()
+        {
+            @Override
+            public void publish(LogRecord record)
+            {
+                if (record.getMessage().contains("keys reloaded") && record.getMessage().contains("synthetic-reload")) {
+                    reloads.add(record.getMessage());
+                }
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        Logger logger = Logger.getLogger(HoglakeSharedSessionVerifier.class.getName());
+        logger.addHandler(handler);
+        try {
+            KeyPair rotated = keyPair();
+            String current = token(rotated, kid, validClaims());
+            writeJwks(file, rotated, kid);
+            ticker.set(SECONDS.toNanos(30));
+            assertThat(verifier.verify(session(PRINCIPAL, PRINCIPAL, current)).token()).isEqualTo(current);
+        }
+        finally {
+            logger.removeHandler(handler);
+        }
+        assertThat(reloads).singleElement().asString().endsWith("keys=[\"synthetic-reload, log\"]");
+    }
+
+    @Test
     void testRefusalWarningsResumeAfterTheInterval()
     {
         // Tests share the class logger: count only this user's warnings
