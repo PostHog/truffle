@@ -750,7 +750,14 @@ public final class HoglakeSharedSessionVerifier
             if (i > 0) {
                 result.append(", ");
             }
-            result.append(id.length() > MAX_LOGGED_KEY_ID_LENGTH ? printable(id.substring(0, MAX_LOGGED_KEY_ID_LENGTH)) + "..." : printable(id));
+            if (id.length() > MAX_LOGGED_KEY_ID_LENGTH) {
+                // Never split a surrogate pair
+                int end = Character.isHighSurrogate(id.charAt(MAX_LOGGED_KEY_ID_LENGTH - 1)) ? MAX_LOGGED_KEY_ID_LENGTH - 1 : MAX_LOGGED_KEY_ID_LENGTH;
+                result.append(printable(id.substring(0, end))).append("...");
+            }
+            else {
+                result.append(printable(id));
+            }
         }
         if (sorted.size() > MAX_LOGGED_KEY_IDS) {
             result.append(", ... %s more".formatted(sorted.size() - MAX_LOGGED_KEY_IDS));

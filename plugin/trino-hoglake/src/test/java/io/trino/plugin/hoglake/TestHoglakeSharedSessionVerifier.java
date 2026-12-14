@@ -615,6 +615,8 @@ class TestHoglakeSharedSessionVerifier
         }
         assertThat(HoglakeSharedSessionVerifier.keyIds(ids)).startsWith("[\"k00\", ").endsWith("\"k15\", ... 4 more]");
         assertThat(HoglakeSharedSessionVerifier.keyIds(Set.of("x".repeat(100_000)))).isEqualTo("[\"" + "x".repeat(64) + "\"...]");
+        // A supplementary character across the cutoff is dropped whole, not split
+        assertThat(HoglakeSharedSessionVerifier.keyIds(Set.of("x".repeat(63) + "\uD83D\uDD11" + "y"))).isEqualTo("[\"" + "x".repeat(63) + "\"...]");
     }
 
     @Test
