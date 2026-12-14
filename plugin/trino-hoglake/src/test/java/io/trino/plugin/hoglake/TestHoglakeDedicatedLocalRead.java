@@ -688,9 +688,13 @@ final class TestHoglakeDedicatedLocalRead
                 HoglakeDedicatedReadPath readPath = HoglakeDedicatedReadPath.forRemoteTeamSchema(server.baseUri(), Duration.ofSeconds(10), verifier(jwksFile), fileSystems, REMOTE_TARGETS);
                 StandaloneQueryRunner runner = createRunner(readPath)) {
             Session session = querySession(alice.mappedUser(), alice.principal(), alice.jwt(), "team_4");
+            // One aggregate per query: pushdown takes or declines the whole aggregate list, so a
+            // mixed query would still scan if only one of its aggregates were answered from metadata.
             Map<String, List<Object>> expected = ImmutableMap.of(
                     "SELECT count(*) FROM hoglake.team_4.events", List.of(3L),
-                    "SELECT count(*), count(id), min(id), max(id) FROM hoglake.team_4.events", List.of(3L, 3L, 101L, 303L),
+                    "SELECT count(id) FROM hoglake.team_4.events", List.of(3L),
+                    "SELECT min(id) FROM hoglake.team_4.events", List.of(101L),
+                    "SELECT max(id) FROM hoglake.team_4.events", List.of(303L),
                     "SELECT count(*) FROM hoglake.team_4.events WHERE id > 150", List.of(2L));
             for (Map.Entry<String, List<Object>> query : expected.entrySet()) {
                 int readsBefore = fileSystems.reads().size();
