@@ -92,6 +92,15 @@ public class TestDropCatalogTask
     }
 
     @Test
+    public void testHoglakeCatalogCannotBeDropped()
+    {
+        DropCatalog statement = new DropCatalog(new NodeLocation(1, 1), new Identifier("hoglake"), true, false);
+        assertThatExceptionOfType(TrinoException.class)
+                .isThrownBy(() -> getFutureValue(task.execute(statement, createNewQuery(), ImmutableList.of(), WarningCollector.NOOP)))
+                .withMessage("Catalog 'hoglake' cannot be dropped with SQL");
+    }
+
+    @Test
     public void testDuplicatedDropCatalogIfNotExists()
     {
         queryRunner.createCatalog(TEST_CATALOG, "tpch", ImmutableMap.of());

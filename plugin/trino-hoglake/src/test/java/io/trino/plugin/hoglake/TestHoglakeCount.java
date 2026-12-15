@@ -217,7 +217,7 @@ final class TestHoglakeCount
                     @Override
                     public String getName()
                     {
-                        return "hoglake_count_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -264,8 +264,8 @@ final class TestHoglakeCount
                 });
             }
         });
-        queryRunner.createCatalog("hoglake", "hoglake_count_test", Map.of());
-        queryRunner.createCatalog("hoglake_ranges", "hoglake_count_test", Map.of("max-split-size", "64B"));
+        queryRunner.createCatalog("hoglake", "hoglake", Map.of());
+        queryRunner.createCatalog("hoglake_ranges", "hoglake", Map.of("max-split-size", "64B"));
     }
 
     @AfterAll

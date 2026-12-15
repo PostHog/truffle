@@ -70,6 +70,13 @@ public class FullConnectorSession
         this.charVarcharCoercion = SystemSessionProperties.getCharVarcharCoercion(session);
     }
 
+    /**
+     * The engine's whole session, with the caller's credentials unfiltered. Only engine code
+     * reads it: plugins cannot load this class, because the plugin class loader shares only
+     * SPI packages. Engine callers, such as system tables, {@code information_schema} and
+     * functions, use it to open other catalogs, whose connector sessions are filtered again.
+     * Never hand it, or its identity, to a connector.
+     */
     public Session getSession()
     {
         return session;

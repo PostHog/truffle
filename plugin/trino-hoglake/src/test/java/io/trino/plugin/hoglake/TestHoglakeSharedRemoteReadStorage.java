@@ -107,7 +107,7 @@ final class TestHoglakeSharedRemoteReadStorage
         HttpServer s3 = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         s3.createContext("/", exchange -> deny(exchange, s3Requests));
         s3.start();
-        Connector worker = new HoglakeConnectorFactory().create("synthetic-worker", properties(jwks, s3), new TestingConnectorContext());
+        Connector worker = new HoglakeConnectorFactory().create("hoglake", properties(jwks, s3), new TestingConnectorContext());
         try {
             String jwt = token(key, KEY_ID, profileClaims(Instant.now(), "7"));
             ConnectorSession caller = sessionWithProperties(worker, jwt);
@@ -202,7 +202,7 @@ final class TestHoglakeSharedRemoteReadStorage
             }
         });
         s3.start();
-        Connector worker = new HoglakeConnectorFactory().create("synthetic-worker", properties(jwks, s3), new TestingConnectorContext());
+        Connector worker = new HoglakeConnectorFactory().create("hoglake", properties(jwks, s3), new TestingConnectorContext());
         try {
             String jwt = token(key, KEY_ID, profileClaims(Instant.now(), "7"));
             ConnectorSession caller = sessionWithProperties(worker, jwt);
@@ -250,7 +250,7 @@ final class TestHoglakeSharedRemoteReadStorage
             }
         });
         s3.start();
-        Connector worker = new HoglakeConnectorFactory().create("synthetic-worker", properties(jwks, s3), new TestingConnectorContext());
+        Connector worker = new HoglakeConnectorFactory().create("hoglake", properties(jwks, s3), new TestingConnectorContext());
         try {
             String jwt = token(key, KEY_ID, profileClaims(Instant.now(), "7"));
             ConnectorSession caller = sessionWithProperties(worker, jwt);
@@ -324,7 +324,7 @@ final class TestHoglakeSharedRemoteReadStorage
             serveBytes(exchange, parquetBytes);
         });
         s3.start();
-        Connector worker = new HoglakeConnectorFactory().create("synthetic-worker", properties(jwks, s3), new TestingConnectorContext());
+        Connector worker = new HoglakeConnectorFactory().create("hoglake", properties(jwks, s3), new TestingConnectorContext());
         try {
             String jwtA = token(key, KEY_ID, profileClaims(Instant.now(), "7"));
             Map<String, Object> callerBClaims = profileClaims(Instant.now(), "7");

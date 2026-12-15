@@ -61,6 +61,8 @@ public class HoglakeConnectorFactory
         implements ConnectorFactory
 {
     private static final String MULTI_TENANT_PROPERTY = "hoglake.multi-tenant";
+    // The engine gives the caller's session JWT only to the catalog of this name
+    private static final String SHARED_CATALOG_NAME = "hoglake";
     private static final String SHARED_REMOTE_READ_PROPERTY = "hoglake.shared.remote-read";
     private static final Set<String> SESSION_ONLY_S3_PROPERTIES = ImmutableSet.of("s3.region", "s3.endpoint", "s3.path-style-access");
     // A replacement catalog version starts before the previous one is pruned
@@ -79,6 +81,9 @@ public class HoglakeConnectorFactory
         ClassLoader classLoader = getClass().getClassLoader();
         try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {
             if (booleanProperty(config, MULTI_TENANT_PROPERTY)) {
+                if (!catalogName.equals(SHARED_CATALOG_NAME)) {
+                    throw new IllegalArgumentException("A catalog with %s=true must be named %s, because only that catalog receives the caller's session JWT".formatted(MULTI_TENANT_PROPERTY, SHARED_CATALOG_NAME));
+                }
                 if (booleanProperty(config, SHARED_REMOTE_READ_PROPERTY)) {
                     Map<String, String> properties = sessionOnlyS3Properties(config, SHARED_REMOTE_READ_PROPERTY);
                     long generation = GENERATIONS.incrementAndGet();

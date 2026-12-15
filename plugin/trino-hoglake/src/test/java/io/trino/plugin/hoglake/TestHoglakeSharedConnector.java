@@ -278,9 +278,17 @@ class TestHoglakeSharedConnector
         }
     }
 
+    @Test
+    public void testSharedCatalogMustBeNamedHoglake()
+    {
+        assertThatThrownBy(() -> new HoglakeConnectorFactory().create("hoglake_shared", Map.of("hoglake.multi-tenant", "true"), new TestingConnectorContext()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("A catalog with hoglake.multi-tenant=true must be named hoglake, because only that catalog receives the caller's session JWT");
+    }
+
     private static Connector create(Map<String, String> properties)
     {
-        return new HoglakeConnectorFactory().create("synthetic-shared", properties, new TestingConnectorContext());
+        return new HoglakeConnectorFactory().create("hoglake", properties, new TestingConnectorContext());
     }
 
     private static void assertMetadataExecutionDenied(ConnectorMetadata metadata, ConnectorSession session, StandardErrorCode code)

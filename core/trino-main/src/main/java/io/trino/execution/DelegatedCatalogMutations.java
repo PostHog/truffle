@@ -44,6 +44,7 @@ import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.server.security.ProtectedCredentials.withoutCallerToken;
 import static io.trino.spi.StandardErrorCode.CATALOG_NOT_AVAILABLE;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -168,7 +169,7 @@ public class DelegatedCatalogMutations
                         return false;
                     }
                     seenLocally.set(true);
-                    return store.isVisibleEverywhere(session.getIdentity(), catalogName);
+                    return store.isVisibleEverywhere(withoutCallerToken(session.getIdentity()), catalogName);
                 },
                 false,
                 store.visibilityTimeout(),

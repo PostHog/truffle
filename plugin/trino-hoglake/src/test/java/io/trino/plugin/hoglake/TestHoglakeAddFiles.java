@@ -183,7 +183,7 @@ final class TestHoglakeAddFiles
                     @Override
                     public String getName()
                     {
-                        return "hoglake_add_files_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -200,7 +200,7 @@ final class TestHoglakeAddFiles
                 });
             }
         });
-        runner.createCatalog("hoglake", "hoglake_add_files_test", Map.of());
+        runner.createCatalog("hoglake", "hoglake", Map.of());
     }
 
     @BeforeEach

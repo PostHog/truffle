@@ -2963,7 +2963,7 @@ final class TestHoglakeDedicatedLocalRead
                     @Override
                     public String getName()
                     {
-                        return "hoglake_dedicated_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -3023,7 +3023,7 @@ final class TestHoglakeDedicatedLocalRead
                 });
             }
         });
-        runner.createCatalog("hoglake", "hoglake_dedicated_test", Map.of());
+        runner.createCatalog("hoglake", "hoglake", Map.of());
         return runner;
     }
 

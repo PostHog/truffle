@@ -101,7 +101,7 @@ final class TestHoglakeViews
                     @Override
                     public String getName()
                     {
-                        return "hoglake_views_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -146,7 +146,7 @@ final class TestHoglakeViews
                 });
             }
         });
-        queryRunner.createCatalog("hoglake", "hoglake_views_test", Map.of());
+        queryRunner.createCatalog("hoglake", "hoglake", Map.of());
     }
 
     @AfterAll

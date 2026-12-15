@@ -22,6 +22,7 @@ import com.google.inject.Key;
 import com.google.inject.Module;
 import com.google.inject.Provides;
 import com.google.inject.Singleton;
+import io.trino.Session;
 import io.trino.connector.CatalogStoreManager;
 import io.trino.connector.CoordinatorDynamicCatalogManager;
 import io.trino.connector.InMemoryCatalogStore;
@@ -76,6 +77,10 @@ import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterrup
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
+import static io.trino.server.security.ProtectedCredentials.CALLER_TOKEN;
+import static io.trino.server.security.ProtectedCredentials.CALLER_TOKEN_CATALOGS;
+import static io.trino.server.security.ProtectedCredentials.CALLER_TOKEN_TYPE;
+import static io.trino.server.security.ProtectedCredentials.HOGLAKE_SESSION_JWT;
 import static io.trino.spi.StandardErrorCode.CATALOG_NOT_AVAILABLE;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -90,6 +95,13 @@ public class TestDelegatedCatalogTasks
     private static final List<Property> PROPERTIES = ImmutableList.of(
             new Property(new NodeLocation(1, 1), new Identifier("tpch.partitioning-enabled"), new StringLiteral("false")),
             new Property(new NodeLocation(1, 1), new Identifier("tpch.splits-per-node"), new StringLiteral("4")));
+    // Every caller-bound credential, which no catalog store may receive, and one it keeps.
+    private static final Map<String, String> CREDENTIALS = ImmutableMap.of(
+            HOGLAKE_SESSION_JWT, "session-jwt",
+            CALLER_TOKEN, "caller-token",
+            CALLER_TOKEN_TYPE, "urn:ietf:params:oauth:token-type:jwt",
+            CALLER_TOKEN_CATALOGS, "hoglake",
+            "plain", "kept");
 
     private QueryRunner queryRunner;
     private FakeDelegatedCatalogStore store;
@@ -140,6 +152,7 @@ public class TestDelegatedCatalogTasks
         Request request = store.requests.getFirst();
         assertThat(request.operation()).isEqualTo("create");
         assertThat(request.identity().getUser()).isEqualTo(stateMachine.getSession().getIdentity().getUser());
+        assertStripped(request.identity());
         assertThat(request.catalogName()).isEqualTo(new CatalogName(CATALOG));
         assertThat(request.connectorName()).isEqualTo(new ConnectorName("tpch"));
         // The delegate receives the real values, only the recorded query text is masked
@@ -203,7 +216,10 @@ public class TestDelegatedCatalogTasks
         // A failed answer is "not yet", and the store is never asked before the catalog is usable here
         assertThat(asked.get()).isEqualTo(4);
         assertThat(askedBeforeLocal.get()).isZero();
-        assertThat(store.visibilityRequests).allSatisfy(identity -> assertThat(identity.getUser()).isEqualTo(stateMachine.getSession().getIdentity().getUser()));
+        assertThat(store.visibilityRequests).allSatisfy(identity -> {
+            assertThat(identity.getUser()).isEqualTo(stateMachine.getSession().getIdentity().getUser());
+            assertStripped(identity);
+        });
     }
 
     @Test
@@ -392,6 +408,7 @@ public class TestDelegatedCatalogTasks
         Request request = store.requests.getFirst();
         assertThat(request.operation()).isEqualTo("drop");
         assertThat(request.identity().getUser()).isEqualTo(stateMachine.getSession().getIdentity().getUser());
+        assertStripped(request.identity());
         assertThat(request.flag()).isTrue();
         assertThat(catalogManager.getCatalog(catalogName)).isEmpty();
     }
@@ -507,13 +524,25 @@ public class TestDelegatedCatalogTasks
         return new CreateCatalog(new NodeLocation(1, 1), new Identifier(CATALOG), notExists, new Identifier("tpch"), PROPERTIES, Optional.empty(), Optional.empty());
     }
 
+    private static void assertStripped(Identity identity)
+    {
+        assertThat(identity.getExtraCredentials()).isEqualTo(ImmutableMap.of("plain", "kept"));
+    }
+
     private QueryStateMachine stateMachine()
     {
+        Session defaultSession = queryRunner.getDefaultSession();
+        Identity identity = Identity.from(defaultSession.getIdentity())
+                .withExtraCredentials(CREDENTIALS)
+                .build();
         return QueryStateMachine.begin(
                 Optional.empty(),
                 "test",
                 Optional.empty(),
-                queryRunner.getDefaultSession(),
+                Session.builder(defaultSession)
+                        .setIdentity(identity)
+                        .setOriginalIdentity(identity)
+                        .build(),
                 URI.create("fake://uri"),
                 new ResourceGroupId("test"),
                 false,

@@ -79,6 +79,8 @@ import io.trino.spi.NodeVersion;
 import io.trino.spi.QueryId;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.catalog.CatalogName;
+import io.trino.spi.connector.CatalogVersion;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.predicate.Domain;
@@ -147,6 +149,7 @@ import static io.trino.SystemSessionProperties.REMOTE_TASK_GUARANTEED_SPLITS_PER
 import static io.trino.SystemSessionProperties.REMOTE_TASK_MAX_REQUEST_SIZE;
 import static io.trino.SystemSessionProperties.REMOTE_TASK_REQUEST_SIZE_HEADROOM;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
+import static io.trino.connector.CatalogHandle.createRootCatalogHandle;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTERS_VERSION;
 import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
@@ -330,7 +333,10 @@ public class TestHttpRemoteTask
                         assertThat(restored.getOriginalIdentity().getExtraCredentials()).isEqualTo(expectedCredentials);
                         assertThat(restored.getOriginalIdentity().getUser()).isEqualTo(dispatchCase.originalUser());
                         assertThat(restored.toConnectorSession(TEST_CATALOG_HANDLE).getIdentity().getUser()).isEqualTo(dispatchCase.user());
-                        assertThat(restored.toConnectorSession(TEST_CATALOG_HANDLE).getIdentity().getExtraCredentials()).isEqualTo(expectedCredentials);
+                        // Only the hoglake catalog's connector sessions receive the session JWT
+                        assertThat(restored.toConnectorSession(TEST_CATALOG_HANDLE).getIdentity().getExtraCredentials()).isEqualTo(ordinaryCredentials);
+                        assertThat(restored.toConnectorSession(createRootCatalogHandle(new CatalogName("hoglake"), new CatalogVersion("test"))).getIdentity().getExtraCredentials())
+                                .isEqualTo(expectedCredentials);
                         assertThat(request.toString()).doesNotContain(firstToken, secondToken);
                         assertThat(restored.toString()).doesNotContain(firstToken, secondToken);
                         assertThat(restored.getIdentity().toString()).doesNotContain(firstToken, secondToken);

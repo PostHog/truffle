@@ -22,6 +22,11 @@ The property accepts only the exact strings `true` and `false`.
 Omitting `hoglake.catalog` does not enable shared mode.
 Legacy mode keeps its existing behavior.
 
+Name the shared catalog `hoglake`.
+Only connector sessions of the catalog named `hoglake` receive the caller's Hoglake session JWT.
+A catalog with `hoglake.multi-tenant=true` and another name fails to load with a configuration error. Sessions of no catalog never carry the JWT.
+The `hoglake` catalog must use the `hoglake` connector, and SQL cannot create or drop it, so define it in trusted catalog configuration.
+
 | Property | Type | Default | Requirement |
 | --- | --- | --- | --- |
 | `hoglake.multi-tenant` | Boolean | `false` | Set `true` for shared mode. |

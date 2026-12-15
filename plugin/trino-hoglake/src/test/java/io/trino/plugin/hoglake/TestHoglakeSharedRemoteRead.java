@@ -35,6 +35,7 @@ import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingConnectorContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
@@ -76,7 +77,6 @@ import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.PERMISSION_DENIED;
 import static io.trino.spi.StandardErrorCode.SCHEMA_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
-import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.lang.management.ManagementFactory.getPlatformMBeanServer;
@@ -90,6 +90,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * schemas of one catalog. Every scan is empty, so storage is never reached: the
  * storage session is checked where the file system is made.
  */
+// The verifier MBeans are named by catalog, and every shared catalog is named hoglake,
+// so no other test may hold one while this class counts them
+@Isolated
 final class TestHoglakeSharedRemoteRead
 {
     private static final String KEY_ID = "synthetic-read-key";
@@ -807,7 +810,7 @@ final class TestHoglakeSharedRemoteRead
             throws Exception
     {
         try (Fixture fixture = new Fixture(directory)) {
-            String catalogName = "hoglake_jmx_" + randomNameSuffix();
+            String catalogName = "hoglake";
             MBeanServer mbeanServer = getPlatformMBeanServer();
             ObjectName pattern = new ObjectName("io.trino.plugin.hoglake:type=HoglakeSharedSessionVerifier,name=" + catalogName + ",*");
             // A new catalog version is created before the previous one is pruned

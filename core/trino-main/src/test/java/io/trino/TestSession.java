@@ -167,9 +167,10 @@ public class TestSession
                 assertThat(connectorSessionSource.getIdentity().toConnectorIdentity("hoglake").getExtraCredentials())
                         .containsExactlyInAnyOrderEntriesOf(credentials);
                 // A connector session holds the forwarded caller token only for a catalog
-                // it is forwarded to, and never the list of them
+                // it is forwarded to, never the list of them, and the Hoglake session JWT
+                // only for the hoglake catalog
                 assertThat(connectorSessionSource.toConnectorSession().getIdentity().getExtraCredentials())
-                        .containsExactlyInAnyOrderEntriesOf(without(credentials, ImmutableSet.of(CALLER_TOKEN_CREDENTIAL, CALLER_TOKEN_TYPE_CREDENTIAL, CALLER_TOKEN_CATALOGS_CREDENTIAL)));
+                        .containsExactlyInAnyOrderEntriesOf(without(credentials, ImmutableSet.of(CALLER_TOKEN_CREDENTIAL, CALLER_TOKEN_TYPE_CREDENTIAL, CALLER_TOKEN_CATALOGS_CREDENTIAL, CALLER_JWT_CREDENTIAL)));
                 assertThat(connectorSessionSource.toConnectorSession(catalogHandle).getIdentity().getExtraCredentials())
                         .containsExactlyInAnyOrderEntriesOf(without(credentials, ImmutableSet.of(CALLER_TOKEN_CATALOGS_CREDENTIAL)));
             }
@@ -345,12 +346,13 @@ public class TestSession
                 assertThat(projectedIdentity.getGroups()).isEqualTo(identity.getGroups());
                 assertThat(projectedIdentity.getEnabledSystemRoles()).isEqualTo(identity.getEnabledRoles());
             }
-            // The forwarded caller token reaches only the catalogs it is forwarded to, and
-            // the list of them reaches no connector
+            // The forwarded caller token reaches only the catalogs it is forwarded to, the
+            // list of them reaches no connector, and the Hoglake session JWT reaches only
+            // the hoglake catalog
             assertThat(catalogConnectorIdentity.getExtraCredentials()).containsExactlyInAnyOrderEntriesOf(
                     without(expectedCredentials, ImmutableSet.of(CALLER_TOKEN_CATALOGS_CREDENTIAL)));
             assertThat(connectorIdentity.getExtraCredentials()).containsExactlyInAnyOrderEntriesOf(
-                    without(expectedCredentials, ImmutableSet.of(CALLER_TOKEN_CREDENTIAL, CALLER_TOKEN_TYPE_CREDENTIAL, CALLER_TOKEN_CATALOGS_CREDENTIAL)));
+                    without(expectedCredentials, ImmutableSet.of(CALLER_TOKEN_CREDENTIAL, CALLER_TOKEN_TYPE_CREDENTIAL, CALLER_TOKEN_CATALOGS_CREDENTIAL, CALLER_JWT_CREDENTIAL)));
 
             assertThat(source.getIdentity()).isSameAs(identity);
             assertThat(source.getOriginalIdentity()).isSameAs(originalIdentity);
@@ -411,6 +413,33 @@ public class TestSession
                 "storage_token", SECOND_ORDINARY_CREDENTIAL));
         Session credentialFreeCaller = callerCredentialSession("example.carol", ImmutableMap.of());
         return ImmutableList.of(firstCaller, credentialFreeCaller, secondCaller, credentialFreeCaller, firstCaller);
+    }
+
+    @Test
+    public void testWithoutCallerTokenRemovesTheHoglakeSessionJwt()
+    {
+        // A password login carries the JWT without any forwarded caller token
+        Session session = callerCredentialSession("example.alice", ImmutableMap.of(
+                CALLER_JWT_CREDENTIAL, FIRST_CALLER_JWT,
+                "storage_token", FIRST_ORDINARY_CREDENTIAL));
+        Session stripped = session.withoutCallerToken();
+        assertThat(stripped.getIdentity().getExtraCredentials()).isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
+        assertThat(stripped.getOriginalIdentity().getExtraCredentials()).isEmpty();
+
+        // A restored worker session can carry the JWT only in the original identity
+        Identity effective = Identity.from(session.getIdentity())
+                .withExtraCredentials(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL))
+                .build();
+        Session originalOnly = Session.builder(session)
+                .setIdentity(effective)
+                .setOriginalIdentity(Identity.from(effective)
+                        .withExtraCredentials(ImmutableMap.of(CALLER_JWT_CREDENTIAL, FIRST_CALLER_JWT, "storage_token", FIRST_ORDINARY_CREDENTIAL))
+                        .build())
+                .build();
+        stripped = originalOnly.withoutCallerToken();
+        assertThat(stripped).isNotSameAs(originalOnly);
+        assertThat(stripped.getIdentity().getExtraCredentials()).isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
+        assertThat(stripped.getOriginalIdentity().getExtraCredentials()).isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
     }
 
     private static Session callerCredentialSession(String user, Map<String, String> credentials)

@@ -750,7 +750,7 @@ final class TestHoglakeLocalWrites
                     @Override
                     public String getName()
                     {
-                        return "hoglake_local_write_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -830,7 +830,7 @@ final class TestHoglakeLocalWrites
                 });
             }
         });
-        runner.createCatalog("hoglake", "hoglake_local_write_test", ImmutableMap.of());
+        runner.createCatalog("hoglake", "hoglake", ImmutableMap.of());
         return runner;
     }
 

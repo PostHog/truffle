@@ -163,7 +163,7 @@ final class TestHoglakeDeletionVectorQueries
                     @Override
                     public String getName()
                     {
-                        return "hoglake_dv_query_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -208,7 +208,7 @@ final class TestHoglakeDeletionVectorQueries
                 });
             }
         });
-        queryRunner.createCatalog("hoglake", "hoglake_dv_query_test", Map.of());
+        queryRunner.createCatalog("hoglake", "hoglake", Map.of());
     }
 
     @AfterAll
