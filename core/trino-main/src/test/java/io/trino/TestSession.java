@@ -415,6 +415,18 @@ public class TestSession
         return ImmutableList.of(firstCaller, credentialFreeCaller, secondCaller, credentialFreeCaller, firstCaller);
     }
 
+    @Test
+    public void testWithoutCallerTokenRemovesTheHoglakeSessionJwt()
+    {
+        // A password login carries the JWT without any forwarded caller token
+        Session session = callerCredentialSession("example.alice", ImmutableMap.of(
+                CALLER_JWT_CREDENTIAL, FIRST_CALLER_JWT,
+                "storage_token", FIRST_ORDINARY_CREDENTIAL));
+        Session stripped = session.withoutCallerToken();
+        assertThat(stripped.getIdentity().getExtraCredentials()).isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
+        assertThat(stripped.getOriginalIdentity().getExtraCredentials()).isEmpty();
+    }
+
     private static Session callerCredentialSession(String user, Map<String, String> credentials)
     {
         Identity identity = Identity.forUser(user)

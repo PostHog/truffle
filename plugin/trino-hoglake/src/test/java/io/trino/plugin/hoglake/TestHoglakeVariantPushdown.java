@@ -147,7 +147,7 @@ final class TestHoglakeVariantPushdown
                     @Override
                     public String getName()
                     {
-                        return "hoglake_variant_pushdown_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -192,7 +192,7 @@ final class TestHoglakeVariantPushdown
                 });
             }
         });
-        queryRunner.createCatalog("hoglake", "hoglake_variant_pushdown_test", Map.of());
+        queryRunner.createCatalog("hoglake", "hoglake", Map.of());
     }
 
     @AfterAll

@@ -40,6 +40,7 @@ import static io.trino.spi.StandardErrorCode.INVALID_CATALOG_PROPERTY;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.ExpressionTreeUtils.extractLocation;
+import static io.trino.server.security.ProtectedCredentials.HOGLAKE_SESSION_CATALOG;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -78,6 +79,10 @@ public class CreateCatalogTask
 
         Session session = stateMachine.getSession();
         CatalogName catalog = new CatalogName(statement.getCatalogName().getValue().toLowerCase(ENGLISH));
+        // Its connector sessions receive the caller's Hoglake session JWT, so only trusted configuration may define it
+        if (catalog.toString().equals(HOGLAKE_SESSION_CATALOG)) {
+            throw new TrinoException(NOT_SUPPORTED, "Catalog '%s' cannot be created with SQL".formatted(HOGLAKE_SESSION_CATALOG));
+        }
         accessControl.checkCanCreateCatalog(session.toSecurityContext(), catalog.toString());
 
         Optional<DelegatedCatalogStore> delegatedCatalogStore = delegatedCatalogMutations.delegatedCatalogStore();

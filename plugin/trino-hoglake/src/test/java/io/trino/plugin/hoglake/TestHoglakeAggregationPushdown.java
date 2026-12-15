@@ -79,7 +79,7 @@ final class TestHoglakeAggregationPushdown
                     @Override
                     public String getName()
                     {
-                        return "hoglake_agg_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -124,7 +124,7 @@ final class TestHoglakeAggregationPushdown
                 });
             }
         });
-        queryRunner.createCatalog("hoglake", "hoglake_agg_test", Map.of());
+        queryRunner.createCatalog("hoglake", "hoglake", Map.of());
     }
 
     @AfterAll

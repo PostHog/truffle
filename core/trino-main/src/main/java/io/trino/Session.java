@@ -60,7 +60,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
 import static io.trino.server.security.ProtectedCredentials.forCatalog;
-import static io.trino.server.security.ProtectedCredentials.hasCallerToken;
+import static io.trino.server.security.ProtectedCredentials.hasCallerBoundCredentials;
 import static io.trino.server.security.ProtectedCredentials.withoutCallerBoundCredentials;
 import static io.trino.spi.StandardErrorCode.CATALOG_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_FOUND;
@@ -560,12 +560,12 @@ public final class Session
     }
 
     /**
-     * This session without the forwarded caller token, for code that must never see it,
-     * such as system security metadata.
+     * This session without the forwarded caller token or the Hoglake session JWT, for code
+     * that must never see them, such as system security metadata.
      */
     public Session withoutCallerToken()
     {
-        if (!hasCallerToken(identity) && !hasCallerToken(originalIdentity)) {
+        if (!hasCallerBoundCredentials(identity) && !hasCallerBoundCredentials(originalIdentity)) {
             return this;
         }
         return new Session(

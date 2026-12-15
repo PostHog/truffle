@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.trino.server.security.ProtectedCredentials.HOGLAKE_SESSION_CATALOG;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -68,6 +69,9 @@ public class DropCatalogTask
         String catalogName = statement.getCatalogName().getValue().toLowerCase(ENGLISH);
         if (catalogName.equals(GlobalSystemConnector.NAME)) {
             throw new TrinoException(NOT_SUPPORTED, "Dropping system catalog is not allowed");
+        }
+        if (catalogName.equals(HOGLAKE_SESSION_CATALOG)) {
+            throw new TrinoException(NOT_SUPPORTED, "Catalog '%s' cannot be dropped with SQL".formatted(HOGLAKE_SESSION_CATALOG));
         }
         accessControl.checkCanDropCatalog(stateMachine.getSession().toSecurityContext(), catalogName);
         Optional<DelegatedCatalogStore> delegatedCatalogStore = delegatedCatalogMutations.delegatedCatalogStore();

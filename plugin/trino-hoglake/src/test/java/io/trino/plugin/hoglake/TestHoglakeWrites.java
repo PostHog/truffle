@@ -145,7 +145,7 @@ final class TestHoglakeWrites
                     @Override
                     public String getName()
                     {
-                        return "hoglake_write_test";
+                        return "hoglake";
                     }
 
                     @Override
@@ -162,7 +162,7 @@ final class TestHoglakeWrites
                 });
             }
         });
-        queryRunner.createCatalog("hoglake", "hoglake_write_test", Map.of());
+        queryRunner.createCatalog("hoglake", "hoglake", Map.of());
     }
 
     private synchronized void handle(HttpExchange exchange)
