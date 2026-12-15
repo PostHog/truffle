@@ -13,7 +13,6 @@
  */
 package io.trino.parquet.variant;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
@@ -365,7 +364,6 @@ public final class ShreddedVariantAssembler
     /// Checks the dictionary offsets of encoded metadata. Unlike
     /// {@link Metadata#validateFully()}, this allows empty strings, which have equal
     /// offsets, and empty dictionaries with offsets of more than one byte.
-    @VisibleForTesting
     static void validateDictionaryOffsets(Slice metadata)
     {
         int offsetSize = metadataOffsetSize(metadata.getByte(0));
