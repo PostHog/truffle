@@ -115,6 +115,11 @@ public final class ProtectedCredentials
     public static Identity forCatalog(Identity identity, Optional<String> catalog)
     {
         Map<String, String> credentials = identity.getExtraCredentials();
+        // Connector sessions are made on the split and page-source paths, so a
+        // session with nothing to filter allocates nothing
+        if (credentials.isEmpty() || !hasCallerBoundCredentials(identity)) {
+            return identity;
+        }
         ImmutableSet.Builder<String> removed = ImmutableSet.builder();
         if (credentials.keySet().stream().anyMatch(CALLER_TOKEN_CREDENTIALS::contains)) {
             boolean forwarded = catalog.isPresent() &&
