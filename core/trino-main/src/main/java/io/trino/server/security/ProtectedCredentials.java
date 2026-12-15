@@ -37,6 +37,13 @@ public final class ProtectedCredentials
     public static final String HOGLAKE_SESSION_JWT = "internal$hoglake_session_jwt";
 
     /**
+     * The only catalog whose connector sessions receive {@link #HOGLAKE_SESSION_JWT}: the
+     * shared Hoglake catalog. The token carries an AWS session, so no other catalog's
+     * connector may see it.
+     */
+    public static final String HOGLAKE_SESSION_CATALOG = "hoglake";
+
+    /**
      * The bearer token the caller authenticated with, attached when the authenticator
      * that verified it is configured to forward it: the OAuth2 access token with
      * {@code http-server.authentication.oauth2.forward-access-token}, the JWT with
@@ -101,18 +108,27 @@ public final class ProtectedCredentials
     /**
      * The identity a connector session of {@code catalog}, or of no catalog, is given: it
      * keeps the forwarded caller token only for a catalog it is forwarded to, and never
-     * the list of those catalogs.
+     * the list of those catalogs. Of the catalogs, only {@link #HOGLAKE_SESSION_CATALOG}
+     * keeps the Hoglake session JWT; a session of no catalog keeps it as before.
      */
     public static Identity forCatalog(Identity identity, Optional<String> catalog)
     {
         Map<String, String> credentials = identity.getExtraCredentials();
-        if (credentials.keySet().stream().noneMatch(CALLER_TOKEN_CREDENTIALS::contains)) {
+        ImmutableSet.Builder<String> removed = ImmutableSet.builder();
+        if (credentials.keySet().stream().anyMatch(CALLER_TOKEN_CREDENTIALS::contains)) {
+            boolean forwarded = catalog.isPresent() &&
+                    CATALOG_SPLITTER.splitToList(credentials.getOrDefault(CALLER_TOKEN_CATALOGS, "")).contains(catalog.get());
+            removed.addAll(forwarded ? ImmutableSet.of(CALLER_TOKEN_CATALOGS) : CALLER_TOKEN_CREDENTIALS);
+        }
+        if (credentials.containsKey(HOGLAKE_SESSION_JWT) && catalog.isPresent() && !catalog.get().equals(HOGLAKE_SESSION_CATALOG)) {
+            removed.add(HOGLAKE_SESSION_JWT);
+        }
+        Set<String> names = removed.build();
+        if (names.isEmpty()) {
             return identity;
         }
-        boolean forwarded = catalog.isPresent() &&
-                CATALOG_SPLITTER.splitToList(credentials.getOrDefault(CALLER_TOKEN_CATALOGS, "")).contains(catalog.get());
         return Identity.from(identity)
-                .withExtraCredentials(without(credentials, forwarded ? ImmutableSet.of(CALLER_TOKEN_CATALOGS) : CALLER_TOKEN_CREDENTIALS))
+                .withExtraCredentials(without(credentials, names))
                 .build();
     }
 
