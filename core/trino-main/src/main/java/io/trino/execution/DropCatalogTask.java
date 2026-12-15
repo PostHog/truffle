@@ -30,6 +30,7 @@ import java.util.Optional;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.trino.server.security.ProtectedCredentials.HOGLAKE_SESSION_CATALOG;
+import static io.trino.server.security.ProtectedCredentials.withoutCallerToken;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -77,7 +78,7 @@ public class DropCatalogTask
         Optional<DelegatedCatalogStore> delegatedCatalogStore = delegatedCatalogMutations.delegatedCatalogStore();
         if (delegatedCatalogStore.isPresent()) {
             DelegatedCatalogStore store = delegatedCatalogStore.get();
-            store.dropCatalog(stateMachine.getSession().getIdentity(), new CatalogName(catalogName), statement.isExists());
+            store.dropCatalog(withoutCallerToken(stateMachine.getSession().getIdentity()), new CatalogName(catalogName), statement.isExists());
             return delegatedCatalogMutations.awaitDropped(stateMachine, new CatalogName(catalogName), store.visibilityTimeout());
         }
         metadata.dropCatalog(stateMachine.getSession(), new CatalogName(catalogName), statement.isExists());

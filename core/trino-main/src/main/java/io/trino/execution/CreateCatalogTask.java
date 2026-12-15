@@ -36,11 +36,12 @@ import java.util.Optional;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.trino.execution.ParameterExtractor.bindParameters;
 import static io.trino.metadata.PropertyUtil.evaluateProperty;
+import static io.trino.server.security.ProtectedCredentials.HOGLAKE_SESSION_CATALOG;
+import static io.trino.server.security.ProtectedCredentials.withoutCallerToken;
 import static io.trino.spi.StandardErrorCode.INVALID_CATALOG_PROPERTY;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.ExpressionTreeUtils.extractLocation;
-import static io.trino.server.security.ProtectedCredentials.HOGLAKE_SESSION_CATALOG;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -127,7 +128,7 @@ public class CreateCatalogTask
         ConnectorName connectorName = new ConnectorName(statement.getConnectorName().toString());
         if (delegatedCatalogStore.isPresent()) {
             DelegatedCatalogStore store = delegatedCatalogStore.get();
-            DelegatedCatalogStore.CatalogRequestResult result = store.createCatalog(session.getIdentity(), catalog, connectorName, properties, statement.isNotExists());
+            DelegatedCatalogStore.CatalogRequestResult result = store.createCatalog(withoutCallerToken(session.getIdentity()), catalog, connectorName, properties, statement.isNotExists());
             return delegatedCatalogMutations.awaitCreated(stateMachine, catalog, result.changed(), store);
         }
         plannerContext.getMetadata().createCatalog(session, catalog, connectorName, properties, statement.isNotExists());

@@ -14,6 +14,7 @@
 package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.inject.Binder;
 import com.google.inject.Key;
 import com.google.inject.Module;
@@ -125,6 +126,19 @@ public class TestCreateCatalogTask
         assertThatExceptionOfType(TrinoException.class)
                 .isThrownBy(() -> getFutureValue(task.execute(statement, queryStateMachine, ImmutableList.of(), WarningCollector.NOOP)))
                 .withMessage("Catalog '%s' already exists", TEST_CATALOG);
+    }
+
+    @Test
+    public void testHoglakeCatalogIsReserved()
+    {
+        // Its connector sessions receive the caller's Hoglake session JWT
+        CreateCatalog statement = new CreateCatalog(new NodeLocation(1, 1), new Identifier("HogLake"), false, new Identifier("tpch"), TPCH_PROPERTIES, Optional.empty(), Optional.empty());
+        assertThatExceptionOfType(TrinoException.class)
+                .isThrownBy(() -> getFutureValue(task.execute(statement, queryStateMachine, ImmutableList.of(), WarningCollector.NOOP)))
+                .withMessage("Catalog 'hoglake' cannot be created with SQL");
+        assertThatThrownBy(() -> queryRunner.createCatalog("hoglake", "tpch", ImmutableMap.of()))
+                .hasStackTraceContaining("Catalog 'hoglake' is reserved for the 'hoglake' connector");
+        assertThat(queryRunner.getPlannerContext().getMetadata().catalogExists(queryStateMachine.getSession(), "hoglake")).isFalse();
     }
 
     @Test
