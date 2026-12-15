@@ -313,7 +313,7 @@ class TestHoglakeSharedQueryBoundary
             writeJwks(workerJwks, workerKey, KEY_ID);
             Caller worker = fixture.caller(workerKey, "b", "example.bob", "example.mapped_bob");
             Connector workerConnector = new HoglakeConnectorFactory().create(
-                    "synthetic-worker", fixture.properties(workerJwks), new TestingConnectorContext());
+                    "hoglake", fixture.properties(workerJwks), new TestingConnectorContext());
             try {
                 assertSharedGraph(workerConnector);
                 ConnectorSession coordinatorSession = session(coordinator.mappedUser(), coordinator.principal(), coordinator.jwt());
