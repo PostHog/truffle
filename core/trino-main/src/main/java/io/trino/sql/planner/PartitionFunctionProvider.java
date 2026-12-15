@@ -58,7 +58,7 @@ public class PartitionFunctionProvider
 
         BucketFunction bucketFunction = partitioningProvider.getBucketFunction(
                 partitioningHandle.getTransactionHandle().orElseThrow(),
-                session.toConnectorSession(),
+                session.toConnectorSession(partitioningHandle.getCatalogHandle().orElseThrow()),
                 partitioningHandle.getConnectorHandle(),
                 partitionChannelTypes,
                 bucketToPartition.length);
