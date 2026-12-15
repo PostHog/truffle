@@ -108,8 +108,9 @@ public final class ProtectedCredentials
     /**
      * The identity a connector session of {@code catalog}, or of no catalog, is given: it
      * keeps the forwarded caller token only for a catalog it is forwarded to, and never
-     * the list of those catalogs. Of the catalogs, only {@link #HOGLAKE_SESSION_CATALOG}
-     * keeps the Hoglake session JWT; a session of no catalog keeps it as before.
+     * the list of those catalogs. Only a session of {@link #HOGLAKE_SESSION_CATALOG} keeps
+     * the Hoglake session JWT; a session of no catalog, such as one a function, system
+     * access control or a catalogless metadata callback receives, never does.
      */
     public static Identity forCatalog(Identity identity, Optional<String> catalog)
     {
@@ -120,7 +121,7 @@ public final class ProtectedCredentials
                     CATALOG_SPLITTER.splitToList(credentials.getOrDefault(CALLER_TOKEN_CATALOGS, "")).contains(catalog.get());
             removed.addAll(forwarded ? ImmutableSet.of(CALLER_TOKEN_CATALOGS) : CALLER_TOKEN_CREDENTIALS);
         }
-        if (credentials.containsKey(HOGLAKE_SESSION_JWT) && catalog.isPresent() && !catalog.get().equals(HOGLAKE_SESSION_CATALOG)) {
+        if (credentials.containsKey(HOGLAKE_SESSION_JWT) && !catalog.equals(Optional.of(HOGLAKE_SESSION_CATALOG))) {
             removed.add(HOGLAKE_SESSION_JWT);
         }
         Set<String> names = removed.build();

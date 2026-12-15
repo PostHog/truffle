@@ -44,7 +44,8 @@ final class TestProtectedCredentials
                         "ordinary", "value"))
                 .build();
         assertThat(forCatalog(identity, Optional.of("hoglake"))).isSameAs(identity);
-        assertThat(forCatalog(identity, Optional.empty())).isSameAs(identity);
+        // A session of no catalog, such as a function's or system access control's, gets none of it
+        assertThat(forCatalog(identity, Optional.empty()).getExtraCredentials()).isEqualTo(ImmutableMap.of("ordinary", "value"));
         for (String catalog : List.of("org_acme", "postgres_source", "hoglake_other", "hoglak")) {
             assertThat(forCatalog(identity, Optional.of(catalog)).getExtraCredentials())
                     .as("catalog %s", catalog)
