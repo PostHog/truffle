@@ -97,8 +97,8 @@ public final class ProtectedCredentials
     }
 
     /**
-     * The identity without the forwarded caller token, for code that must never see it,
-     * such as system access control.
+     * The identity without the forwarded caller token or the Hoglake session JWT, for code
+     * that must never see them, such as system access control or a delegated catalog store.
      */
     public static Identity withoutCallerToken(Identity identity)
     {
@@ -131,11 +131,6 @@ public final class ProtectedCredentials
         return Identity.from(identity)
                 .withExtraCredentials(without(credentials, names))
                 .build();
-    }
-
-    public static boolean hasCallerToken(Identity identity)
-    {
-        return identity.getExtraCredentials().keySet().stream().anyMatch(CALLER_TOKEN_CREDENTIALS::contains);
     }
 
     public static boolean hasCallerBoundCredentials(Identity identity)
