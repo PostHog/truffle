@@ -59,6 +59,7 @@ import static io.trino.connector.CatalogHandle.createRootCatalogHandle;
 import static io.trino.connector.CatalogHandle.createSystemTablesCatalogHandle;
 import static io.trino.security.CatalogIdentity.validateBinding;
 import static io.trino.security.CatalogIdentity.validateMemberGroup;
+import static io.trino.server.security.ProtectedCredentials.HOGLAKE_SESSION_CATALOG;
 import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
@@ -139,6 +140,12 @@ public class DefaultCatalogFactory
         ConnectorFactory connectorFactory = connectorFactories.get(catalogProperties.connectorName());
         checkArgument(connectorFactory != null, "No factory for connector '%s'. Available factories: %s", catalogProperties.connectorName(), connectorFactories.keySet());
 
+        // Connector sessions of this name receive the caller's Hoglake session JWT, which carries AWS credentials
+        checkArgument(
+                !catalogProperties.name().toString().equals(HOGLAKE_SESSION_CATALOG) || catalogProperties.connectorName().toString().equals(HOGLAKE_SESSION_CATALOG),
+                "Catalog '%s' is reserved for the '%s' connector",
+                HOGLAKE_SESSION_CATALOG,
+                HOGLAKE_SESSION_CATALOG);
         CatalogHandle catalogHandle = createRootCatalogHandle(catalogProperties.name(), catalogProperties.version());
         String requiredIdentityGroup = catalogProperties.properties().get(REQUIRED_IDENTITY_GROUP_PROPERTY);
         if (requiredIdentityGroup != null) {

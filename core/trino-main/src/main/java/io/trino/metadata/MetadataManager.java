@@ -521,9 +521,9 @@ public final class MetadataManager
     @Override
     public Metrics getMetrics(Session session, String catalogName)
     {
-        return transactionManager.getRequiredCatalogMetadata(session.getRequiredTransactionId(), catalogName)
-                .getMetadata(session)
-                .getMetrics(session.toConnectorSession());
+        CatalogMetadata catalogMetadata = transactionManager.getRequiredCatalogMetadata(session.getRequiredTransactionId(), catalogName);
+        return catalogMetadata.getMetadata(session)
+                .getMetrics(session.toConnectorSession(catalogMetadata.getCatalogHandle()));
     }
 
     @Override
