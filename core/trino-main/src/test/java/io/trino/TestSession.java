@@ -425,6 +425,21 @@ public class TestSession
         Session stripped = session.withoutCallerToken();
         assertThat(stripped.getIdentity().getExtraCredentials()).isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
         assertThat(stripped.getOriginalIdentity().getExtraCredentials()).isEmpty();
+
+        // A restored worker session can carry the JWT only in the original identity
+        Identity effective = Identity.from(session.getIdentity())
+                .withExtraCredentials(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL))
+                .build();
+        Session originalOnly = Session.builder(session)
+                .setIdentity(effective)
+                .setOriginalIdentity(Identity.from(effective)
+                        .withExtraCredentials(ImmutableMap.of(CALLER_JWT_CREDENTIAL, FIRST_CALLER_JWT, "storage_token", FIRST_ORDINARY_CREDENTIAL))
+                        .build())
+                .build();
+        stripped = originalOnly.withoutCallerToken();
+        assertThat(stripped).isNotSameAs(originalOnly);
+        assertThat(stripped.getIdentity().getExtraCredentials()).isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
+        assertThat(stripped.getOriginalIdentity().getExtraCredentials()).isEqualTo(ImmutableMap.of("storage_token", FIRST_ORDINARY_CREDENTIAL));
     }
 
     private static Session callerCredentialSession(String user, Map<String, String> credentials)
