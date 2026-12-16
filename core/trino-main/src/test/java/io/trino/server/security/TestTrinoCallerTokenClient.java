@@ -1061,6 +1061,74 @@ class TestTrinoCallerTokenClient
         }
     }
 
+    @Test
+    void testExchangeJwtFormReuseAndIsolationFromPasswordCache(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-exchange\n");
+        String subject = "example-db.jwt_0123456789abcdef0123456789abcdef";
+        String subjectToken = "header.payload.signature";
+        var ticker = new TestingTicker();
+        var requests = new AtomicInteger();
+        try (var httpClient = new TestingHttpClient(request -> {
+            assertThat(request.getUri()).isEqualTo(ISSUER);
+            assertThat(request.getMethod()).isEqualTo("POST");
+            assertThat(request.getHeaders().get(AUTHORIZATION)).containsExactly("Bearer synthetic-cell-exchange");
+            var body = (StreamingBodyGenerator) request.getBodyGenerator();
+            Map<String, String> form = decodeForm(new String(body.source().readAllBytes(), UTF_8));
+            int attempt = requests.incrementAndGet();
+            if (attempt <= 2) {
+                assertThat(form).isEqualTo(ImmutableMap.of(
+                        "grant_type", "urn:ietf:params:oauth:grant-type:token-exchange",
+                        "subject_token", subjectToken,
+                        "subject_token_type", "urn:ietf:params:oauth:token-type:jwt",
+                        "requested_token_type", "urn:ietf:params:oauth:token-type:access_token"));
+                return mockResponse(OK, JSON_UTF_8, "{\"access_token\":\"hoglake-session-" + attempt + "\",\"token_type\":\"Bearer\",\"expires_in\":120}");
+            }
+            assertThat(form).isEqualTo(ImmutableMap.of(
+                    "grant_type", "urn:posthog:params:oauth:grant-type:trino-login",
+                    "username", subject,
+                    "password", subjectToken));
+            return mockResponse(OK, JSON_UTF_8, "{\"access_token\":\"password-session-" + attempt + "\",\"token_type\":\"Bearer\",\"expires_in\":120}");
+        })) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file).setReusePeriod(new Duration(60, SECONDS)), ticker);
+            assertThat(client.exchangeJwt(subject, subjectToken)).isEqualTo("hoglake-session-1");
+            assertThat(client.exchangeJwt(subject, subjectToken)).isEqualTo("hoglake-session-1");
+            assertThat(requests.get()).isEqualTo(1);
+            assertThat(client.getTokensReused()).isEqualTo(1);
+
+            // Past half of 120s (60s), exchange re-fetches
+            ticker.increment(60, SECONDS);
+            assertThat(client.exchangeJwt(subject, subjectToken)).isEqualTo("hoglake-session-2");
+            assertThat(requests.get()).isEqualTo(2);
+
+            // Password cache namespace is disjoint from JWT exchange cache even with identical strings
+            assertThat(client.acquire(subject, subjectToken)).isEqualTo("password-session-3");
+            assertThat(requests.get()).isEqualTo(3);
+        }
+    }
+
+    @Test
+    void testExchangeJwtFailureSanitized(@TempDir Path directory)
+            throws IOException
+    {
+        Path file = Files.writeString(directory.resolve("cell-token"), "synthetic-cell-exchange\n");
+        try (var httpClient = new TestingHttpClient(_ -> mockResponse(BAD_REQUEST, JSON_UTF_8, "{\"error\":\"invalid_grant\",\"error_description\":\"secret-reason\"}"))) {
+            var client = new TrinoCallerTokenClient(httpClient, config(file));
+            assertThatThrownBy(() -> client.exchangeJwt("example-db.jwt_0123456789abcdef0123456789abcdef", "header.payload.signature"))
+                    .isExactlyInstanceOf(AcquisitionException.class)
+                    .hasMessage("Caller token acquisition failed")
+                    .hasNoCause()
+                    .satisfies(failure -> {
+                        AcquisitionException ex = (AcquisitionException) failure;
+                        assertThat(ex.failure()).isEqualTo(Failure.REFUSED);
+                        assertThat(ex.status()).isEqualTo(400);
+                    });
+            assertThat(client.getFailedRefused()).isEqualTo(1);
+            assertThat(client.getRequiredFailures()).isEqualTo(1);
+        }
+    }
+
     private static void assertSoftFailure(TrinoCallerTokenClient client, String login, String password)
     {
         assertThatThrownBy(() -> client.acquireSoft(login, password))

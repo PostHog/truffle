@@ -30,17 +30,25 @@ import javax.crypto.SecretKey;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.GeneralSecurityException;
 import java.security.Key;
 import java.security.PublicKey;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 import static com.google.common.base.CharMatcher.inRange;
 import static com.google.common.io.Files.asCharSource;
 import static io.jsonwebtoken.security.Keys.hmacShaKeyFor;
+import static io.trino.server.security.jwt.JwkDecoder.decodeKeys;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Base64.getMimeDecoder;
 import static java.util.Objects.requireNonNull;
 
@@ -53,6 +61,9 @@ public class FileSigningKeyLocator
 
     private final String keyFile;
     private final LoadedKey staticKey;
+    private final Path jwksFile;
+    private final Object jwksLock = new Object();
+    private volatile CachedJwks cachedJwks;
     private final ConcurrentMap<String, LoadedKey> keys = new ConcurrentHashMap<>();
 
     @Inject
@@ -66,9 +77,20 @@ public class FileSigningKeyLocator
         this.keyFile = requireNonNull(keyFile, "keyFile is null");
         if (keyFile.contains(KEY_ID_VARIABLE)) {
             this.staticKey = null;
+            this.jwksFile = null;
         }
         else {
-            this.staticKey = loadKeyFile(new File(keyFile));
+            File file = new File(keyFile);
+            String data = readKeyData(file);
+            if (isJwks(data)) {
+                this.staticKey = null;
+                this.jwksFile = file.toPath();
+                this.cachedJwks = loadJwksFile(this.jwksFile);
+            }
+            else {
+                this.staticKey = parseStaticKey(data);
+                this.jwksFile = null;
+            }
         }
     }
 
@@ -85,12 +107,87 @@ public class FileSigningKeyLocator
     private Key getKey(String keyId, String algorithm)
     {
         SecureDigestAlgorithm<?, ?> secureDigestAlgorithm = Jwts.SIG.get().forKey(algorithm);
+        if (jwksFile != null) {
+            return getJwksKey(keyId, secureDigestAlgorithm);
+        }
         if (staticKey != null) {
             return staticKey.getKey(secureDigestAlgorithm);
         }
 
         LoadedKey key = keys.computeIfAbsent(getKeyId(keyId), this::loadKey);
         return key.getKey(secureDigestAlgorithm);
+    }
+
+    private Key getJwksKey(String keyId, SecureDigestAlgorithm<?, ?> algorithm)
+    {
+        if (algorithm instanceof MacAlgorithm) {
+            throw new UnsupportedJwtException(format("JWT is signed with %s, but no HMAC key is configured", algorithm));
+        }
+        if (keyId == null || keyId.isEmpty()) {
+            throw new SecurityException("Key ID is required");
+        }
+        CachedJwks current = currentJwks(false);
+        PublicKey key = current.keys().get(keyId);
+        if (key == null) {
+            current = currentJwks(true);
+            key = current.keys().get(keyId);
+        }
+        if (key == null) {
+            throw new SecurityException("Unknown signing key ID");
+        }
+        return key;
+    }
+
+    private CachedJwks currentJwks(boolean forceReload)
+    {
+        BasicFileAttributes attributes = readJwksAttributes(jwksFile);
+        CachedJwks cached = cachedJwks;
+        if (!forceReload && cached != null && cached.matches(attributes)) {
+            return cached;
+        }
+        synchronized (jwksLock) {
+            attributes = readJwksAttributes(jwksFile);
+            cached = cachedJwks;
+            if (!forceReload && cached != null && cached.matches(attributes)) {
+                return cached;
+            }
+            CachedJwks loaded = loadJwksFile(jwksFile);
+            cachedJwks = loaded;
+            return loaded;
+        }
+    }
+
+    private static BasicFileAttributes readJwksAttributes(Path path)
+    {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class);
+        }
+        catch (IOException e) {
+            throw new SecurityException("Unable to read signing key", e);
+        }
+    }
+
+    private static CachedJwks loadJwksFile(Path path)
+    {
+        BasicFileAttributes attributes = readJwksAttributes(path);
+        String data;
+        try {
+            data = Files.readString(path, UTF_8);
+        }
+        catch (IOException e) {
+            throw new SecurityException("Unable to read signing key", e);
+        }
+        try {
+            return new CachedJwks(attributes.fileKey(), attributes.lastModifiedTime(), attributes.size(), decodeKeys(data));
+        }
+        catch (RuntimeException e) {
+            throw new SecurityException("Unable to decode JWK signing keys", e);
+        }
+    }
+
+    private static boolean isJwks(String data)
+    {
+        return data.stripLeading().startsWith("{");
     }
 
     private static String getKeyId(String keyId)
@@ -110,18 +207,25 @@ public class FileSigningKeyLocator
 
     private static LoadedKey loadKeyFile(File file)
     {
+        return parseStaticKey(readKeyData(file));
+    }
+
+    private static String readKeyData(File file)
+    {
         if (!file.canRead()) {
             throw new SecurityException("Unknown signing key ID");
         }
 
-        String data;
         try {
-            data = asCharSource(file, US_ASCII).read();
+            return asCharSource(file, UTF_8).read();
         }
         catch (IOException e) {
             throw new SecurityException("Unable to read signing key", e);
         }
+    }
 
+    private static LoadedKey parseStaticKey(String data)
+    {
         // try to load the key as a PEM encoded public key
         if (PemReader.isPem(data)) {
             try {
@@ -139,6 +243,16 @@ public class FileSigningKeyLocator
         }
         catch (RuntimeException e) {
             throw new SecurityException("Unable to decode HMAC signing key", e);
+        }
+    }
+
+    private record CachedJwks(Object fileKey, FileTime lastModifiedTime, long size, Map<String, PublicKey> keys)
+    {
+        boolean matches(BasicFileAttributes attributes)
+        {
+            return Objects.equals(fileKey, attributes.fileKey()) &&
+                    lastModifiedTime.equals(attributes.lastModifiedTime()) &&
+                    size == attributes.size();
         }
     }
 

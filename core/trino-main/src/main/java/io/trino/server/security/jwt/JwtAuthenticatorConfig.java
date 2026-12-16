@@ -34,6 +34,10 @@ public class JwtAuthenticatorConfig
     private String principalField = "sub";
     private Optional<String> userMappingPattern = Optional.empty();
     private Optional<File> userMappingFile = Optional.empty();
+    private Optional<String> groupsField = Optional.empty();
+    private Optional<String> allowedGroupPattern = Optional.empty();
+    private Optional<String> requiredTenantKind = Optional.empty();
+    private boolean callerTokenExchangeEnabled;
     private boolean forwardToken;
     private Duration minRemainingLifetime = new Duration(0, SECONDS);
 
@@ -139,6 +143,58 @@ public class JwtAuthenticatorConfig
     public JwtAuthenticatorConfig setMinRemainingLifetime(Duration minRemainingLifetime)
     {
         this.minRemainingLifetime = minRemainingLifetime;
+        return this;
+    }
+
+    public Optional<String> getGroupsField()
+    {
+        return groupsField;
+    }
+
+    @Config("http-server.authentication.jwt.groups-field")
+    @ConfigDescription("JWT claim containing an array of group names to attach to the authenticated identity")
+    public JwtAuthenticatorConfig setGroupsField(String groupsField)
+    {
+        this.groupsField = Optional.ofNullable(groupsField);
+        return this;
+    }
+
+    public Optional<String> getAllowedGroupPattern()
+    {
+        return allowedGroupPattern;
+    }
+
+    @Config("http-server.authentication.jwt.allowed-group-pattern")
+    @ConfigDescription("Regular expression that every group extracted from groups-field must match")
+    public JwtAuthenticatorConfig setAllowedGroupPattern(String allowedGroupPattern)
+    {
+        this.allowedGroupPattern = Optional.ofNullable(allowedGroupPattern);
+        return this;
+    }
+
+    public Optional<String> getRequiredTenantKind()
+    {
+        return requiredTenantKind;
+    }
+
+    @Config("http-server.authentication.jwt.required-tenant-kind")
+    @ConfigDescription("Required value of the ten claim in the JWT")
+    public JwtAuthenticatorConfig setRequiredTenantKind(String requiredTenantKind)
+    {
+        this.requiredTenantKind = Optional.ofNullable(requiredTenantKind);
+        return this;
+    }
+
+    public boolean isCallerTokenExchangeEnabled()
+    {
+        return callerTokenExchangeEnabled;
+    }
+
+    @Config("http-server.authentication.jwt.caller-token-exchange.enabled")
+    @ConfigDescription("Exchange verified Hoglake user JWTs for a Hoglake session JWT via the caller token client")
+    public JwtAuthenticatorConfig setCallerTokenExchangeEnabled(boolean callerTokenExchangeEnabled)
+    {
+        this.callerTokenExchangeEnabled = callerTokenExchangeEnabled;
         return this;
     }
 }
