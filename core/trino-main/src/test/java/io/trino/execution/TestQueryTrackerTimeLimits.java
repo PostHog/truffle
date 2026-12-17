@@ -32,7 +32,7 @@ import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public class TestQueryTracker
+public class TestQueryTrackerTimeLimits
 {
     @Test
     public void testExecutionTimeLimitLowerThanServerLimit()
