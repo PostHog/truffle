@@ -947,6 +947,83 @@ final class TestHoglakeReadSessionVerifier
         assertAuthorityDenied(() -> verify(wrongPrefix), ACCESS_KEY, SECRET_KEY, SESSION_TOKEN_VALUE);
     }
 
+    @Test
+    void testOptionalLegacyBackendManifestGrant()
+    {
+        // 3-grant read-only token without the legacy backend manifest grant is accepted.
+        Map<String, Object> readWithoutBackend = validClaims();
+        grants(readWithoutBackend).remove(1);
+        HoglakeReadSessionContext readContext = verify(readWithoutBackend);
+        assertThat(readContext.grants()).hasSize(3);
+        assertThat(readContext.writable()).isFalse();
+        assertThat(readContext.allowsStorageTarget(CATALOG, "example-customer", REGION, "tables/data.parquet")).isTrue();
+        assertThat(readContext.allowsStorageTarget(EVENTS_TARGET, "example-remote", REGION, "events/team_id=4/part.parquet")).isTrue();
+        assertThat(readContext.allowsStorageTarget(IMPORTS_TARGET, "example-remote", REGION, "imports/team_id=4/part.parquet")).isTrue();
+        assertThat(readContext.allowsStorageTarget(BACKEND_ID, "example-owner", REGION, "root/2c/t/fixture_3/manifest")).isFalse();
+
+        // 3-grant writable token without the legacy backend manifest grant is accepted.
+        Map<String, Object> writeWithoutBackend = validWritableClaims();
+        grants(writeWithoutBackend).remove(1);
+        HoglakeReadSessionContext writeContext = verify(writeWithoutBackend);
+        assertThat(writeContext.grants()).hasSize(3);
+        assertThat(writeContext.writable()).isTrue();
+        assertThat(writeContext.primaryWritePrefixGrant()).isPresent();
+        writeContext.requirePrimaryWriteLocation("s3://example-customer/data/team_4/scratch/t/part-0.parquet", REGION);
+        assertThat(writeContext.allowsStorageTarget(BACKEND_ID, "example-owner", REGION, "root/2c/t/fixture_3/manifest")).isFalse();
+
+        // Multi-team read-only token without the legacy backend manifest grant is accepted.
+        Map<String, Object> multiTeamWithoutBackend = validClaims();
+        multiTeamWithoutBackend.put("prd", new LinkedHashMap<>(Map.of("team_id", new LinkedHashMap<>(Map.of("4", "read", "5", "read")))));
+        List<Map<String, Object>> multiTeamGrants = new ArrayList<>();
+        multiTeamGrants.add(objectGrant(CATALOG, "example-customer", "tables/data.parquet"));
+        multiTeamGrants.add(prefixGrant(EVENTS_TARGET, "example-remote", "events/team_id=4/"));
+        multiTeamGrants.add(prefixGrant(EVENTS_TARGET, "example-remote", "events/team_id=5/"));
+        multiTeamGrants.add(prefixGrant(IMPORTS_TARGET, "example-remote", "imports/team_id=4/"));
+        multiTeamGrants.add(prefixGrant(IMPORTS_TARGET, "example-remote", "imports/team_id=5/"));
+        multiTeamWithoutBackend.put("grants", multiTeamGrants);
+        HoglakeReadSessionContext multiTeamContext = verify(multiTeamWithoutBackend);
+        assertThat(multiTeamContext.teamIds()).containsExactly(4L, 5L);
+        assertThat(multiTeamContext.grants()).hasSize(5);
+        assertThat(multiTeamContext.allowsStorageTarget(EVENTS_TARGET, "example-remote", REGION, "events/team_id=5/part.parquet")).isTrue();
+        assertThat(multiTeamContext.allowsStorageTarget(IMPORTS_TARGET, "example-remote", REGION, "imports/team_id=5/part.parquet")).isTrue();
+
+        // Legacy 4-grant token with a valid backend manifest grant remains accepted.
+        HoglakeReadSessionContext legacyContext = verify(validClaims());
+        assertThat(legacyContext.grants()).hasSize(4);
+        assertThat(legacyContext.allowsStorageTarget(BACKEND_ID, "example-owner", REGION, "root/2c/t/fixture_3/manifest")).isTrue();
+
+        // 4-grant token with a malformed backend manifest suffix is still rejected.
+        denyMutation(claims -> grants(claims).get(1).put("object_key", "root/2c/t/fixture_3/wrong"));
+
+        // Missing any required target without the backend grant (2 grants) is rejected.
+        for (int missingIndex : List.of(0, 1, 2)) {
+            denyMutation(claims -> {
+                grants(claims).remove(1);
+                grants(claims).remove(missingIndex);
+            });
+        }
+
+        // Missing a required target even when the backend grant is present (3 grants total) is rejected.
+        for (int missingIndex : List.of(0, 2, 3)) {
+            denyMutation(claims -> grants(claims).remove(missingIndex));
+        }
+
+        // 3 grants with a duplicate required target substituting for a missing required target is rejected.
+        denyMutation(claims -> {
+            List<Map<String, Object>> list = grants(claims);
+            list.remove(3);
+            list.remove(1);
+            list.add(1, objectGrant(CATALOG, "example-customer", "tables/data2.parquet"));
+        });
+
+        // Extra unknown target grant is rejected both without and with the backend grant.
+        denyMutation(claims -> {
+            grants(claims).remove(1);
+            grants(claims).add(1, objectGrant("unknown:target", "example-owner", "other/object"));
+        });
+        denyMutation(claims -> grants(claims).add(objectGrant("unknown:target", "example-z-bucket", "other/object")));
+    }
+
     private static Map<String, Object> validWritableClaims()
     {
         Map<String, Object> claims = validClaims();
