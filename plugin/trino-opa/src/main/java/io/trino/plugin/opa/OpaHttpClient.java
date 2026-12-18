@@ -36,6 +36,7 @@ import io.trino.plugin.opa.schema.OpaViewExpression;
 import io.trino.spi.connector.ColumnSchema;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -44,13 +45,16 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.net.MediaType.JSON_UTF_8;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.JsonBodyGenerator.jsonBodyGenerator;
@@ -67,6 +71,7 @@ public class OpaHttpClient
     private final Executor executor;
     private final boolean logRequests;
     private final boolean logResponses;
+    private final Semaphore requestSemaphore;
     private static final Logger log = Logger.get(OpaHttpClient.class);
 
     @Inject
@@ -81,6 +86,9 @@ public class OpaHttpClient
         this.executor = requireNonNull(executor, "executor is null");
         this.logRequests = config.getLogRequests();
         this.logResponses = config.getLogResponses();
+        int maxConcurrentRequests = config.getMaxConcurrentRequests();
+        checkArgument(maxConcurrentRequests >= 1, "maxConcurrentRequests must be at least 1");
+        this.requestSemaphore = new Semaphore(maxConcurrentRequests);
     }
 
     public <T> FluentFuture<T> submitOpaRequest(OpaQueryInput input, URI uri, JsonCodec<T> deserializer)
@@ -133,10 +141,15 @@ public class OpaHttpClient
             return opaResponseFuture.get();
         }
         catch (ExecutionException e) {
-            if (e.getCause() instanceof OpaQueryException queryException) {
+            Throwable cause = e.getCause();
+            if (cause instanceof OpaQueryException queryException) {
                 throw queryException;
             }
-            log.error(e, "Failed to obtain response from OPA due to an unknown error");
+            log.error(
+                    e,
+                    "Failed to obtain response from OPA due to an unknown error: %s: %s",
+                    cause != null ? cause.getClass().getName() : e.getClass().getName(),
+                    cause != null ? cause.getMessage() : e.getMessage());
             throw new OpaQueryException.QueryFailed(e);
         }
         catch (InterruptedException e) {
@@ -230,10 +243,29 @@ public class OpaHttpClient
         if (items.isEmpty()) {
             return ImmutableList.of();
         }
-        List<FluentFuture<Optional<X>>> allFutures = items.stream()
-                .map(item -> submitOpaRequest(requestBuilder.apply(item), uri, deserializer)
-                        .transform(result -> parser.apply(item, result), executor))
-                .collect(toImmutableList());
+        List<FluentFuture<Optional<X>>> allFutures = new ArrayList<>(items.size());
+        for (T item : items) {
+            try {
+                requestSemaphore.acquire();
+            }
+            catch (InterruptedException e) {
+                allFutures.forEach(future -> future.cancel(true));
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            FluentFuture<Optional<X>> future;
+            try {
+                future = submitOpaRequest(requestBuilder.apply(item), uri, deserializer)
+                        .transform(result -> parser.apply(item, result), executor);
+            }
+            catch (Throwable t) {
+                requestSemaphore.release();
+                allFutures.forEach(submittedFuture -> submittedFuture.cancel(true));
+                throw t;
+            }
+            future.addListener(requestSemaphore::release, directExecutor());
+            allFutures.add(future);
+        }
         return consumeOpaResponse(
                 Futures.whenAllComplete(allFutures).call(
                         () -> allFutures.stream()

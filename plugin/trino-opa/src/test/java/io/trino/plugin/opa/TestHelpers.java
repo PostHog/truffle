@@ -87,7 +87,8 @@ public final class TestHelpers
                 .put("opa.policy.uri", config.getOpaUri().toString())
                 .put("opa.log-requests", String.valueOf(config.getLogRequests()))
                 .put("opa.log-responses", String.valueOf(config.getLogResponses()))
-                .put("opa.allow-permission-management-operations", String.valueOf(config.getAllowPermissionManagementOperations()));
+                .put("opa.allow-permission-management-operations", String.valueOf(config.getAllowPermissionManagementOperations()))
+                .put("opa.max-concurrent-requests", String.valueOf(config.getMaxConcurrentRequests()));
         config.getOpaBatchUri().ifPresent(batchUri -> configBuilder.put("opa.policy.batched-uri", batchUri.toString()));
         config.getOpaRowFiltersUri().ifPresent(rowFiltersUri -> configBuilder.put("opa.policy.row-filters-uri", rowFiltersUri.toString()));
         config.getOpaColumnMaskingUri().ifPresent(columnMaskingUri -> configBuilder.put("opa.policy.column-masking-uri", columnMaskingUri.toString()));
