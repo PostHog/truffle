@@ -39,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.Comparators.min;
 import static io.trino.SystemSessionProperties.getQueryMaxExecutionTime;
 import static io.trino.SystemSessionProperties.getQueryMaxPlanningTime;
 import static io.trino.SystemSessionProperties.getQueryMaxRunTime;
@@ -64,6 +65,9 @@ public class QueryTracker<T extends TrackedQuery>
     private final AtomicInteger prunedQueriesCount = new AtomicInteger();
 
     private final Duration clientTimeout;
+    private final Duration maxQueryRunTime;
+    private final Duration maxQueryExecutionTime;
+    private final Duration maxQueryPlanningTime;
 
     private final ScheduledExecutorService queryManagementExecutor;
 
@@ -76,6 +80,9 @@ public class QueryTracker<T extends TrackedQuery>
         this.maxQueryHistory = queryManagerConfig.getMaxQueryHistory();
         this.maxQueryHistoryAge = queryManagerConfig.getMaxQueryHistoryAge();
         this.clientTimeout = queryManagerConfig.getClientTimeout();
+        this.maxQueryRunTime = queryManagerConfig.getQueryMaxRunTime();
+        this.maxQueryExecutionTime = queryManagerConfig.getQueryMaxExecutionTime();
+        this.maxQueryPlanningTime = queryManagerConfig.getQueryMaxPlanningTime();
         this.resultRetention = requireNonNull(resultRetention, "resultRetention is null");
 
         this.queryManagementExecutor = requireNonNull(queryManagementExecutor, "queryManagementExecutor is null");
@@ -184,16 +191,17 @@ public class QueryTracker<T extends TrackedQuery>
     /**
      * Enforce query max runtime/execution time limits
      */
-    private void enforceTimeLimits()
+    @VisibleForTesting
+    void enforceTimeLimits()
     {
         for (T query : queries.values()) {
             if (query.isDone()) {
                 continue;
             }
             Instant now = Instant.now();
-            Duration queryMaxRunTime = getQueryMaxRunTime(query.getSession());
-            Duration queryMaxExecutionTime = getQueryMaxExecutionTime(query.getSession());
-            Duration queryMaxPlanningTime = getQueryMaxPlanningTime(query.getSession());
+            Duration queryMaxRunTime = min(maxQueryRunTime, getQueryMaxRunTime(query.getSession()));
+            Duration queryMaxExecutionTime = min(maxQueryExecutionTime, getQueryMaxExecutionTime(query.getSession()));
+            Duration queryMaxPlanningTime = min(maxQueryPlanningTime, getQueryMaxPlanningTime(query.getSession()));
             Optional<Instant> executionStartTime = query.getExecutionStartTime();
             Optional<Duration> planningTime = query.getPlanningTime();
             Instant createTime = query.getCreateTime();
