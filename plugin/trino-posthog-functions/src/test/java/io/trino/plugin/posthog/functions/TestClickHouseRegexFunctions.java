@@ -23,6 +23,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.IOException;
@@ -44,6 +45,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.Timeout.ThreadMode.SEPARATE_THREAD;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
 /**
@@ -453,22 +455,68 @@ public class TestClickHouseRegexFunctions
     }
 
     @Test
-    public void testStackExhaustionMatching()
+    @Timeout(value = 5, threadMode = SEPARATE_THREAD)
+    public void testLinearTime()
     {
-        // Java's regex engine recurses once per repetition of a group with an alternative in it, so a
-        // long value overflows the stack, which Hyperscan does not. That is an error, not a crash.
+        // RE2J matches in linear time, so patterns that cause catastrophic backtracking in
+        // java.util.regex complete quickly and match ClickHouse. A separate thread makes a
+        // regression fail the test instead of hanging it, since a backtracking match ignores interrupts.
+        assertMatch("a".repeat(40) + "c", 0, "(a+)+b");
+        assertMatch("a".repeat(100) + "c", 0, "(a+)+b");
+        assertMatch("a".repeat(40) + "c", 0, "(a|aa)+b");
+        assertMatch("a".repeat(40) + "b", 1, "(a+)+b");
+        assertMatch("ab".repeat(5_000), 1, "(?:a|b)+$");
+        assertMatch("ab".repeat(5_000) + "c", 0, "(?:a|b)+$");
+    }
+
+    @Test
+    public void testNoStackOverflow()
+    {
+        // RE2J matches in constant stack, so repeated alternations that overflow the stack in
+        // java.util.regex match long values like Hyperscan does.
         String haystack = "array_join(repeat('ab', 100000), '')";
-        assertTrinoExceptionThrownBy(assertions.function("ch_multimatchanyindex", haystack, "ARRAY['(?:a|b)+$']")::evaluate)
-                .hasErrorCode(NOT_SUPPORTED)
-                .hasMessageContaining("ran out of stack matching a value of 200000 bytes");
-        assertTrinoExceptionThrownBy(assertions.function("ch_multimatchanyindex", haystack, "ARRAY['x', '(?:a|b)+b', 'y']")::evaluate)
-                .hasErrorCode(NOT_SUPPORTED);
-        // a loop over a single class, and a loop over a group without alternatives, need no stack
+        assertThat(assertions.function("ch_multimatchanyindex", haystack, "ARRAY['(?:a|b)+$']")).isEqualTo(1L);
+        assertThat(assertions.function("ch_multimatchanyindex", haystack, "ARRAY['x', '(?:a|b)+b', 'y']")).isEqualTo(2L);
         assertThat(assertions.function("ch_multimatchanyindex", haystack, "ARRAY['[ab]+$']")).isEqualTo(1L);
         assertThat(assertions.function("ch_multimatchanyindex", haystack, "ARRAY['(?:ab)+$']")).isEqualTo(1L);
         assertThat(assertions.function("ch_multimatchanyindex", haystack, "ARRAY['a.*b$']")).isEqualTo(1L);
-        // and the usual sizes are fine
         assertMatch("ab".repeat(300), 1, "(?:a|b)+$");
+    }
+
+    @Test
+    public void testRe2jAnchorAndPropertyEdgeCases()
+    {
+        // Combined end anchors: \Z\z requires end-of-input, not before trailing \n
+        assertMatch("a\n", 0, "a\\Z\\z");
+        assertMatch("a", 1, "a\\Z\\z");
+        assertMatch("a\n", 1, "a$$");
+        // Multi-line ^ does not match after a trailing \n at end of input (including mixed branches)
+        assertMatch("ab\n", 0, "(?m)^a*$");
+        assertMatch("a\n", 1, "(?m)^a*$");
+        assertMatch("ab\n", 0, "(?m)(?:^a*|z)\\z");
+        assertMatch("abz", 1, "(?m)(?:^a*|z)\\z");
+        assertMatch("ab\n", 1, "(?m)(?:^a*|b*)\\z");
+        // Nullable-body repeats and always-empty tails after a word boundary
+        assertMatch("ab", 2, "a\\b(c?)*", "a");
+        assertMatch("ab", 2, "a\\b(|c)+", "a");
+        assertMatch("ab", 2, "a\\b(c?){0,2}", "a");
+        assertMatch("ab", 2, "a\\b(?:)", "a");
+        assertMatch("ab", 2, "a\\b(?:|)", "a");
+        assertMatch("ab", 2, "a\\b(?:)*", "a");
+        assertMatch("a!", 1, "a\\b(?:)", "a!");
+        // Mixed trailing word-boundary and consuming alternatives with multi-byte UTF-8
+        assertMatch("aé", 2, "aé", "a(?:\\b|é)");
+        assertMatch("aé", 2, "aé", "a\\bc?");
+        assertMatch("aé", 1, "aé", "(?:x\\b|aé)");
+        // L& (cased letter) maps to Lu|Ll|Lt in RE2J
+        assertMatch("a", 1, "\\p{L&}");
+        assertMatch("1", 0, "\\p{L&}");
+        // \B must not match between bytes of a multi-byte UTF-8 code point
+        assertMatch("k\u00A0A", 0, "\\B");
+        assertMatch("k\u00A0A", 0, "(?-s)\\x{20ac}*\\B");
+        assertMatch("a\u00A0\u00A0b", 1, "\\B");
+        // Cn (unassigned) is not supported by RE2J
+        assertNotSupported("\\p{Cn}");
     }
 
     private static long find(String haystack, String pattern)
