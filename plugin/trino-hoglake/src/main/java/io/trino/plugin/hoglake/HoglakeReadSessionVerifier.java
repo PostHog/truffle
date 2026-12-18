@@ -581,13 +581,17 @@ final class HoglakeReadSessionVerifier
     private List<StorageGrant> validateGrants(JsonNode grantsNode, String catalog, Placement placement, String region, Set<Long> teamIds, boolean writable)
     {
         String backend = placement.backendId().toString();
-        Set<String> targets = ImmutableSet.<String>builder()
+        Set<String> requiredTargets = ImmutableSet.<String>builder()
                 .addAll(remoteTargets)
                 .add(catalog)
+                .build();
+        Set<String> targets = ImmutableSet.<String>builder()
+                .addAll(requiredTargets)
                 .add(backend)
                 .build();
+        require(requiredTargets.size() == 3);
         require(targets.size() == 4);
-        require(grantsNode != null && grantsNode.isArray() && grantsNode.size() >= targets.size());
+        require(grantsNode != null && grantsNode.isArray() && grantsNode.size() >= requiredTargets.size());
 
         String manifestSuffix = "/" + shard(placement.tenant()) + "/t/" + placement.tenant() + "/manifest";
         String singleTeamDataSuffix = teamIds.size() == 1 ? "data/team_" + teamIds.iterator().next() + "/" : null;
@@ -638,7 +642,7 @@ final class HoglakeReadSessionVerifier
             seen.add(target);
             result.add(new StorageGrant(grantCatalog, target, bucket, grantRegion, key, prefix));
         }
-        require(seen.equals(targets));
+        require(seen.equals(requiredTargets) || seen.equals(targets));
         return result.build();
     }
 
