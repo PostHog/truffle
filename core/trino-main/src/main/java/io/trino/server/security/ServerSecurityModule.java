@@ -83,32 +83,30 @@ public class ServerSecurityModule
             configBinder(certificateBinder).bindConfig(CertificateConfig.class);
         }));
         installAuthenticator(securityConfig, "kerberos", KerberosAuthenticator.class, KerberosConfig.class);
-        install(authenticatorModule(securityConfig, "password", PasswordAuthenticator.class, new AbstractConfigurationAwareModule()
-        {
-            @Override
-            protected void setup(Binder passwordBinder)
-            {
-                configBinder(passwordBinder).bindConfig(PasswordAuthenticatorConfig.class);
-                configBinder(passwordBinder).bindConfig(TrinoCallerTokenConfig.class);
-                passwordBinder.bind(PasswordAuthenticatorManager.class).in(Scopes.SINGLETON);
-                TrinoCallerTokenConfig callerTokenConfig = buildConfigObject(TrinoCallerTokenConfig.class);
-                var callerTokenBinding = newOptionalBinder(passwordBinder, TrinoCallerTokenClient.class);
-                if (callerTokenConfig.isEnabled()) {
-                    callerTokenBinding.setBinding().toProvider(CallerTokenClientProvider.class).in(Scopes.SINGLETON);
-                    newExporter(passwordBinder).export(TrinoCallerTokenClient.class).withGeneratedName();
-                    httpClientBinder(passwordBinder)
-                            .bindHttpClient("trino-caller-tokens", ForTrinoCallerTokens.class)
-                            .withConfigDefaults(client -> client
-                                    .setHttp2Enabled(false)
-                                    .setGzipCompressionEnabled(false)
-                                    .setBrotliCompressionEnabled(false)
-                                    .setZstdCompressionEnabled(false)
-                                    .setLogEnabled(false)
-                                    .setConnectTimeout(callerTokenConfig.getTimeout())
-                                    .setRequestTimeout(callerTokenConfig.getTimeout())
-                                    .setMaxResponseContentLength(callerTokenConfig.getMaxResponseSize()));
-                }
+        var callerTokenBinding = newOptionalBinder(binder, TrinoCallerTokenClient.class);
+        List<String> authTypes = authenticationTypes(securityConfig);
+        if (authTypes.contains("password") || authTypes.contains("jwt")) {
+            configBinder(binder).bindConfig(TrinoCallerTokenConfig.class);
+            TrinoCallerTokenConfig callerTokenConfig = buildConfigObject(TrinoCallerTokenConfig.class);
+            if (callerTokenConfig.isEnabled()) {
+                callerTokenBinding.setBinding().toProvider(CallerTokenClientProvider.class).in(Scopes.SINGLETON);
+                newExporter(binder).export(TrinoCallerTokenClient.class).withGeneratedName();
+                httpClientBinder(binder)
+                        .bindHttpClient("trino-caller-tokens", ForTrinoCallerTokens.class)
+                        .withConfigDefaults(client -> client
+                                .setHttp2Enabled(false)
+                                .setGzipCompressionEnabled(false)
+                                .setBrotliCompressionEnabled(false)
+                                .setZstdCompressionEnabled(false)
+                                .setLogEnabled(false)
+                                .setConnectTimeout(callerTokenConfig.getTimeout())
+                                .setRequestTimeout(callerTokenConfig.getTimeout())
+                                .setMaxResponseContentLength(callerTokenConfig.getMaxResponseSize()));
             }
+        }
+        install(authenticatorModule(securityConfig, "password", PasswordAuthenticator.class, passwordBinder -> {
+            configBinder(passwordBinder).bindConfig(PasswordAuthenticatorConfig.class);
+            passwordBinder.bind(PasswordAuthenticatorManager.class).in(Scopes.SINGLETON);
         }));
         install(authenticatorModule(securityConfig, "header", HeaderAuthenticator.class, headerBinder -> {
             configBinder(headerBinder).bindConfig(HeaderAuthenticatorConfig.class);
