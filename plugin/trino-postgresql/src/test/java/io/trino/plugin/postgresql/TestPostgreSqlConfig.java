@@ -31,7 +31,8 @@ public class TestPostgreSqlConfig
                 .setArrayMapping(PostgreSqlConfig.ArrayMapping.DISABLED)
                 .setIncludeSystemTables(false)
                 .setEnableStringPushdownWithCollate(false)
-                .setFetchSize(null));
+                .setFetchSize(null)
+                .setPublicAddressesOnly(false));
     }
 
     @Test
@@ -42,13 +43,15 @@ public class TestPostgreSqlConfig
                 .put("postgresql.include-system-tables", "true")
                 .put("postgresql.experimental.enable-string-pushdown-with-collate", "true")
                 .put("postgresql.fetch-size", "2000")
+                .put("postgresql.public-addresses-only", "true")
                 .buildOrThrow();
 
         PostgreSqlConfig expected = new PostgreSqlConfig()
                 .setArrayMapping(PostgreSqlConfig.ArrayMapping.AS_ARRAY)
                 .setIncludeSystemTables(true)
                 .setEnableStringPushdownWithCollate(true)
-                .setFetchSize(2000);
+                .setFetchSize(2000)
+                .setPublicAddressesOnly(true);
 
         assertFullMapping(properties, expected);
     }

@@ -85,6 +85,32 @@ connection-url=jdbc:postgresql://example.net:5432/database?ssl=true
 For more information on TLS configuration options, see the [PostgreSQL JDBC
 driver documentation](https://jdbc.postgresql.org/documentation/use/#connecting-to-the-database).
 
+### Public addresses only
+
+Set the `postgresql.public-addresses-only` catalog configuration property to
+`true` to only allow connections to public IP addresses. This is useful when
+the host name in the `connection-url` is not under your control, so that a
+change to its DNS records cannot make the connector connect to an internal
+address. The property defaults to `false`.
+
+The connector checks the address that the host name resolves to every time it
+opens a connection, including to each host of a URL with multiple hosts. It
+refuses private, loopback, link-local, shared, multicast, documentation,
+benchmarking, and other special-purpose addresses from the IANA IPv4 and IPv6
+special-purpose address registries, as well as IPv6 addresses that translate or
+tunnel to IPv4, such as NAT64 and 6to4 addresses. A refused connection fails
+with `The connection attempt failed.` (with `Connection to non-public IP address
+is not allowed` as the cause).
+
+When the property is enabled, the connector configures the socket factory of the
+PostgreSQL JDBC driver, and the `connection-url` must not set the
+`socketFactory`, `socketFactoryArg`, `classLoaderStrategy`, `sslfactory`,
+`sslfactoryarg`, `sslhostnameverifier`, `sslpasswordcallback`,
+`authenticationPluginClassName`, `connectExecutor`, `connectExecutorArg`,
+`xmlFactoryFactory`, `service`, `socksProxyHost`, `socksProxyPort`, or
+`datatype.*` parameters. TLS parameters such as `sslmode` work as usual,
+including hostname verification with `sslmode=verify-full`.
+
 ```{include} jdbc-authentication.fragment
 ```
 

@@ -29,6 +29,7 @@ public class PostgreSqlConfig
     private boolean includeSystemTables;
     private boolean enableStringPushdownWithCollate;
     private Integer fetchSize;
+    private boolean publicAddressesOnly;
 
     public enum ArrayMapping
     {
@@ -85,6 +86,19 @@ public class PostgreSqlConfig
     public PostgreSqlConfig setFetchSize(Integer fetchSize)
     {
         this.fetchSize = fetchSize;
+        return this;
+    }
+
+    public boolean isPublicAddressesOnly()
+    {
+        return publicAddressesOnly;
+    }
+
+    @Config("postgresql.public-addresses-only")
+    @ConfigDescription("Only connect to public IP addresses, checking the resolved address of the PostgreSQL server on every connection")
+    public PostgreSqlConfig setPublicAddressesOnly(boolean publicAddressesOnly)
+    {
+        this.publicAddressesOnly = publicAddressesOnly;
         return this;
     }
 }

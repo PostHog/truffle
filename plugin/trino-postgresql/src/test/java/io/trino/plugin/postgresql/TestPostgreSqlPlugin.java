@@ -19,6 +19,7 @@ import io.trino.spi.connector.ConnectorFactory;
 import org.junit.jupiter.api.Test;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestPostgreSqlPlugin
 {
@@ -33,5 +34,34 @@ public class TestPostgreSqlPlugin
                         "connection-url", "jdbc:postgresql:test",
                         "bootstrap.quiet", "true"),
                 new TestingPostgreSqlConnectorContext()).shutdown();
+    }
+
+    @Test
+    public void testCreateConnectorWithPublicAddressesOnly()
+    {
+        Plugin plugin = new PostgreSqlPlugin();
+        ConnectorFactory factory = getOnlyElement(plugin.getConnectorFactories());
+        factory.create(
+                "test",
+                ImmutableMap.of(
+                        "connection-url", "jdbc:postgresql://example.net:5432/database?sslmode=verify-full",
+                        "postgresql.public-addresses-only", "true",
+                        "bootstrap.quiet", "true"),
+                new TestingPostgreSqlConnectorContext()).shutdown();
+    }
+
+    @Test
+    public void testPublicAddressesOnlyRejectsSocketFactoryInUrl()
+    {
+        Plugin plugin = new PostgreSqlPlugin();
+        ConnectorFactory factory = getOnlyElement(plugin.getConnectorFactories());
+        assertThatThrownBy(() -> factory.create(
+                "test",
+                ImmutableMap.of(
+                        "connection-url", "jdbc:postgresql://example.net:5432/database?socketFactory=javax.net.DefaultSocketFactory",
+                        "postgresql.public-addresses-only", "true",
+                        "bootstrap.quiet", "true"),
+                new TestingPostgreSqlConnectorContext()))
+                .hasMessageContaining("Connection URL parameter 'socketFactory' is not allowed when postgresql.public-addresses-only is enabled");
     }
 }
