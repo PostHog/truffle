@@ -40,6 +40,10 @@ public class TestJwtAuthenticatorConfig
                 .setPrincipalField("sub")
                 .setUserMappingPattern(null)
                 .setUserMappingFile(null)
+                .setGroupsField(null)
+                .setAllowedGroupPattern(null)
+                .setRequiredTenantKind(null)
+                .setCallerTokenExchangeEnabled(false)
                 .setForwardToken(false)
                 .setMinRemainingLifetime(new Duration(0, SECONDS)));
     }
@@ -58,6 +62,10 @@ public class TestJwtAuthenticatorConfig
                 .put("http-server.authentication.jwt.principal-field", "some-field")
                 .put("http-server.authentication.jwt.user-mapping.pattern", "(.*)@something")
                 .put("http-server.authentication.jwt.user-mapping.file", userMappingFile.toString())
+                .put("http-server.authentication.jwt.groups-field", "groups")
+                .put("http-server.authentication.jwt.allowed-group-pattern", "(?:org_[a-z0-9_]+|role_read_only)")
+                .put("http-server.authentication.jwt.required-tenant-kind", "trino_user")
+                .put("http-server.authentication.jwt.caller-token-exchange.enabled", "true")
                 .put("http-server.authentication.jwt.forward-token", "true")
                 .put("http-server.authentication.jwt.min-remaining-lifetime", "2m")
                 .buildOrThrow();
@@ -69,6 +77,10 @@ public class TestJwtAuthenticatorConfig
                 .setPrincipalField("some-field")
                 .setUserMappingPattern("(.*)@something")
                 .setUserMappingFile(userMappingFile.toFile())
+                .setGroupsField("groups")
+                .setAllowedGroupPattern("(?:org_[a-z0-9_]+|role_read_only)")
+                .setRequiredTenantKind("trino_user")
+                .setCallerTokenExchangeEnabled(true)
                 .setForwardToken(true)
                 .setMinRemainingLifetime(new Duration(2, MINUTES));
 

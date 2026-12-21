@@ -22,11 +22,13 @@ import com.google.inject.TypeLiteral;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
 import io.airlift.http.client.HttpClient;
 import io.jsonwebtoken.Locator;
+import io.trino.server.security.TrinoCallerTokenClient;
 import io.trino.spi.NodeVersion;
 
 import java.net.URI;
 import java.security.Key;
 
+import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.airlift.http.client.HttpClientBinder.httpClientBinder;
 
@@ -37,6 +39,7 @@ public class JwtAuthenticatorSupportModule
     protected void setup(Binder binder)
     {
         configBinder(binder).bindConfig(JwtAuthenticatorConfig.class);
+        newOptionalBinder(binder, TrinoCallerTokenClient.class);
 
         if (isHttp(buildConfigObject(JwtAuthenticatorConfig.class))) {
             install(new JwkModule());

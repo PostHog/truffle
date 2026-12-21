@@ -53,6 +53,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import static com.fasterxml.jackson.core.JsonFactory.Feature.CANONICALIZE_FIELD_NAMES;
@@ -79,6 +80,11 @@ public final class TrinoCallerTokenClient
     private static final Logger log = Logger.get(TrinoCallerTokenClient.class);
     private static final long WARNING_INTERVAL_NANOS = SECONDS.toNanos(10);
     private static final String GRANT_TYPE = "urn:posthog:params:oauth:grant-type:trino-login";
+    private static final String TOKEN_EXCHANGE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange";
+    private static final String SUBJECT_TOKEN_TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt";
+    private static final String REQUESTED_TOKEN_TYPE_ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token";
+    private static final String PASSWORD_EVIDENCE_KIND = "password";
+    private static final String JWT_EVIDENCE_KIND = "jwt";
     private static final int MAX_CELL_TOKEN_FILE_SIZE = 16 * 1024;
     private static final int MAX_GRANT_REQUEST_SIZE = 16 * 1024;
     private static final int MAX_REUSED_TOKENS = 10_000;
@@ -208,6 +214,33 @@ public final class TrinoCallerTokenClient
     }
 
     /**
+     * Exchange a verified user Bearer JWT for a Hoglake session JWT via RFC 8693.
+     * With a reuse period, a token granted for the same verified subject and JWT is
+     * returned while it is reusable, and concurrent callers share one exchange request.
+     * A failed exchange is never kept.
+     */
+    public String exchangeJwt(String verifiedSubject, String subjectToken)
+    {
+        try {
+            return exchangeJwt(verifiedSubject, subjectToken, timeout);
+        }
+        catch (AcquisitionException e) {
+            recordFailure(false, verifiedSubject, e);
+            throw e;
+        }
+    }
+
+    private String exchangeJwt(String verifiedSubject, String subjectToken, Duration requestTimeout)
+    {
+        if (!enabled || verifiedSubject == null || verifiedSubject.isEmpty() || subjectToken == null || subjectToken.isEmpty()) {
+            throw new AcquisitionException();
+        }
+        return acquireWithReuse(
+                () -> evidence(JWT_EVIDENCE_KIND, verifiedSubject, subjectToken),
+                () -> requestJwtExchange(subjectToken, requestTimeout));
+    }
+
+    /**
      * A token for a login that works without one. The request waits for the lower of the
      * soft timeout and the timeout. After a failure, the same login and password are not
      * requested again until the soft failure hold period has passed, and the call fails
@@ -220,7 +253,7 @@ public final class TrinoCallerTokenClient
             recordFailure(true, verifiedQualifiedLogin, failure);
             throw failure;
         }
-        Optional<Evidence> evidence = softFailures.map(_ -> evidence(verifiedQualifiedLogin, requestPassword));
+        Optional<Evidence> evidence = softFailures.map(_ -> evidence(PASSWORD_EVIDENCE_KIND, verifiedQualifiedLogin, requestPassword));
         if (evidence.isPresent() && softFailures.orElseThrow().getIfPresent(evidence.get()) != null) {
             AcquisitionException failure = new AcquisitionException(Failure.HELD);
             recordFailure(true, verifiedQualifiedLogin, failure);
@@ -241,12 +274,19 @@ public final class TrinoCallerTokenClient
         if (!enabled || verifiedQualifiedLogin == null || verifiedQualifiedLogin.isEmpty() || requestPassword == null || requestPassword.isEmpty()) {
             throw new AcquisitionException();
         }
+        return acquireWithReuse(
+                () -> evidence(PASSWORD_EVIDENCE_KIND, verifiedQualifiedLogin, requestPassword),
+                () -> request(verifiedQualifiedLogin, requestPassword, requestTimeout));
+    }
+
+    private String acquireWithReuse(Supplier<Evidence> evidenceSupplier, Supplier<ReusableToken> requester)
+    {
         if (reusableTokens.isEmpty()) {
-            return request(verifiedQualifiedLogin, requestPassword, requestTimeout).token();
+            return requester.get().token();
         }
         Cache<Evidence, ReusableToken> tokens = reusableTokens.get();
         try {
-            Evidence evidence = evidence(verifiedQualifiedLogin, requestPassword);
+            Evidence evidence = evidenceSupplier.get();
             ReusableToken held = tokens.getIfPresent(evidence);
             if (held != null) {
                 if (ticker.read() - held.reusableUntilNanos() < 0) {
@@ -257,12 +297,12 @@ public final class TrinoCallerTokenClient
                 // be loading its replacement, which must stay shared
                 tokens.asMap().remove(evidence, held);
             }
-            // The loader holds the password only for the grant request. A token that
+            // The loader holds the caller evidence only for the grant request. A token that
             // this call or a concurrent one was just granted is returned as it is.
             boolean[] requested = new boolean[1];
             String token = uncheckedCacheGet(tokens, evidence, () -> {
                 requested[0] = true;
-                return request(verifiedQualifiedLogin, requestPassword, requestTimeout);
+                return requester.get();
             }).token();
             if (!requested[0]) {
                 // Another caller's grant, in flight or just held
@@ -469,15 +509,17 @@ public final class TrinoCallerTokenClient
         return failures.get(Failure.UNAVAILABLE).get();
     }
 
-    private Evidence evidence(String login, String password)
+    private Evidence evidence(String kind, String login, String secret)
     {
         // Preserve exact UTF-16 code units, including unpaired surrogates.
-        // Length prefixes separate the login from the password.
+        // Length prefixes separate the kind, login and secret/token.
         return new Evidence(login, evidenceHasher.newHasher()
+                .putInt(kind.length())
+                .putUnencodedChars(kind)
                 .putInt(login.length())
                 .putUnencodedChars(login)
-                .putInt(password.length())
-                .putUnencodedChars(password)
+                .putInt(secret.length())
+                .putUnencodedChars(secret)
                 .hash());
     }
 
@@ -495,10 +537,24 @@ public final class TrinoCallerTokenClient
 
     private ReusableToken request(String verifiedQualifiedLogin, String requestPassword, Duration requestTimeout)
     {
+        String form = "grant_type=" + encode(GRANT_TYPE) +
+                "&username=" + encode(verifiedQualifiedLogin) +
+                "&password=" + encode(requestPassword);
+        return requestForm(form, requestTimeout);
+    }
+
+    private ReusableToken requestJwtExchange(String subjectToken, Duration requestTimeout)
+    {
+        String form = "grant_type=" + encode(TOKEN_EXCHANGE_GRANT_TYPE) +
+                "&subject_token=" + encode(subjectToken) +
+                "&subject_token_type=" + encode(SUBJECT_TOKEN_TYPE_JWT) +
+                "&requested_token_type=" + encode(REQUESTED_TOKEN_TYPE_ACCESS_TOKEN);
+        return requestForm(form, requestTimeout);
+    }
+
+    private ReusableToken requestForm(String form, Duration requestTimeout)
+    {
         try {
-            String form = "grant_type=" + encode(GRANT_TYPE) +
-                    "&username=" + encode(verifiedQualifiedLogin) +
-                    "&password=" + encode(requestPassword);
             byte[] formBytes = form.getBytes(UTF_8);
             if (formBytes.length > MAX_GRANT_REQUEST_SIZE) {
                 throw new AcquisitionException();
@@ -512,7 +568,7 @@ public final class TrinoCallerTokenClient
             }
             // Reuse is counted from before the request: the issuer's checks are no later
             long requestedNanos = ticker.read();
-            // Streaming content cannot rewind. The transport must not replay password evidence.
+            // Streaming content cannot rewind. The transport must not replay caller evidence.
             try (var body = new ByteArrayInputStream(formBytes)) {
                 Request request = preparePost()
                         .setUri(issuerUri)
@@ -745,8 +801,9 @@ public final class TrinoCallerTokenClient
     }
 
     /**
-     * What a reused token is found by: the login and a keyed MAC of the login and
-     * password. The key is random, made at startup and kept by this client only.
+     * What a reused token is found by: the evidence kind, login and a keyed MAC of the
+     * kind, login and caller secret/token. The key is random, made at startup and kept
+     * by this client only.
      */
     private record Evidence(String login, HashCode identifier)
     {
