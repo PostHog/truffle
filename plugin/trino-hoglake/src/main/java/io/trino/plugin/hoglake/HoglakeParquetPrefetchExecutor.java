@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -124,21 +125,24 @@ final class HoglakeParquetPrefetchExecutor
         return Math.clamp(scaledBytes, DEFAULT_MAX_IN_FLIGHT_BYTES, MAX_IN_FLIGHT_BYTES_CEILING);
     }
 
-    Optional<PrefetchHandle> trySubmit(long rangeBytes, RangeReadTask task)
+    /**
+     * @param interruptible whether cancelling the read may interrupt it once it is running
+     */
+    Optional<PrefetchHandle> trySubmit(long memoryBytes, boolean interruptible, RangeReadTask task)
     {
         requireNonNull(task, "task is null");
-        if (closed.get() || rangeBytes <= 0 || rangeBytes > maxInFlightBytes) {
+        if (closed.get() || memoryBytes <= 0 || memoryBytes > maxInFlightBytes) {
             return Optional.empty();
         }
-        if (!tryReserveBytes(rangeBytes)) {
+        if (!tryReserveBytes(memoryBytes)) {
             return Optional.empty();
         }
         if (!permits.tryAcquire()) {
-            releaseBytes(rangeBytes);
+            releaseBytes(memoryBytes);
             return Optional.empty();
         }
 
-        PrefetchHandle handle = new PrefetchHandle(rangeBytes);
+        PrefetchHandle handle = new PrefetchHandle(memoryBytes, interruptible);
         try {
             Future<byte[]> future = executor.submit(() -> {
                 if (!handle.markStarted()) {
@@ -179,14 +183,10 @@ final class HoglakeParquetPrefetchExecutor
     public void close()
     {
         if (closed.compareAndSet(false, true)) {
-            // shutdownNow() drains queued FutureTasks without completing them; cancel
-            // drained futures and tracked handles so drivers blocked in await() wake up
-            // immediately and release their reservations.
-            for (Runnable dropped : executor.shutdownNow()) {
-                if (dropped instanceof Future<?> future) {
-                    future.cancel(false);
-                }
-            }
+            // Not shutdownNow(), which interrupts every running read. Cancelling the tracked
+            // handles turns queued reads into no-ops, interrupts only the reads that allow it,
+            // and wakes drivers blocked in await().
+            executor.shutdown();
             for (PrefetchHandle handle : activeHandles) {
                 handle.cancel();
             }
@@ -244,17 +244,20 @@ final class HoglakeParquetPrefetchExecutor
 
     final class PrefetchHandle
     {
-        private final long rangeBytes;
+        private final long memoryBytes;
+        private final boolean interruptible;
         private final AtomicBoolean started = new AtomicBoolean();
         private final AtomicBoolean finished = new AtomicBoolean();
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final AtomicBoolean permitReleased = new AtomicBoolean();
         private final AtomicBoolean bytesReleased = new AtomicBoolean();
+        private final CountDownLatch released = new CountDownLatch(1);
         private volatile Future<byte[]> future;
 
-        private PrefetchHandle(long rangeBytes)
+        private PrefetchHandle(long memoryBytes, boolean interruptible)
         {
-            this.rangeBytes = rangeBytes;
+            this.memoryBytes = memoryBytes;
+            this.interruptible = interruptible;
         }
 
         private void setFuture(Future<byte[]> future)
@@ -288,7 +291,34 @@ final class HoglakeParquetPrefetchExecutor
         {
             if (bytesReleased.compareAndSet(false, true)) {
                 activeHandles.remove(this);
-                releaseBytes(rangeBytes);
+                releaseBytes(memoryBytes);
+                released.countDown();
+            }
+        }
+
+        /**
+         * Whether the read no longer holds memory: its result was taken, it failed, or it
+         * was cancelled and its worker is not running it.
+         */
+        boolean isReleased()
+        {
+            return released.getCount() == 0;
+        }
+
+        /**
+         * Cancels the read and waits until it no longer holds memory. Only a read that
+         * is running and may not be interrupted takes long to stop.
+         */
+        void cancelAndAwaitRelease()
+                throws InterruptedIOException
+        {
+            cancel();
+            try {
+                released.await();
+            }
+            catch (InterruptedException _) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("Interrupted while waiting for a cancelled Parquet range prefetch");
             }
         }
 
@@ -327,7 +357,7 @@ final class HoglakeParquetPrefetchExecutor
             cancelled.set(true);
             Future<byte[]> taskFuture = future;
             if (taskFuture != null) {
-                taskFuture.cancel(true);
+                taskFuture.cancel(interruptible);
             }
             if (started.compareAndSet(false, true)) {
                 // Never entered the task body, so release both permit and bytes immediately.

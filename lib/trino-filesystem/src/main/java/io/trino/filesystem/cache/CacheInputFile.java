@@ -32,6 +32,15 @@ import static java.util.Objects.requireNonNull;
 public final class CacheInputFile
         implements TrinoInputFile
 {
+    /**
+     * Metric of an input that reads through the cache: the bytes the cache served.
+     */
+    public static final String BYTES_READ_FROM_CACHE = "bytesReadFromCache";
+    /**
+     * Metric of an input that reads through the cache: the bytes read from the underlying file.
+     */
+    public static final String BYTES_READ_EXTERNALLY = "bytesReadExternally";
+
     private final TrinoInputFile delegate;
     private final BlobCache cache;
     private final CacheKeyProvider keyProvider;

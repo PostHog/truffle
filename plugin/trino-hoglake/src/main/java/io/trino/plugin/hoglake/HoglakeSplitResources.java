@@ -71,10 +71,8 @@ final class HoglakeSplitResources
         if (closed) {
             return;
         }
-        // Suppress aggregate callbacks during teardown. A rejected reservation
-        // can leave the shared handler's provisional total ahead of the
-        // aggregate; replaying that total while freeing can fail again. The
-        // one final zero below is the authoritative release for this owner.
+        // Suppress aggregate callbacks during teardown. The one final zero
+        // below is the authoritative release for this owner.
         closed = true;
         try {
             allocation.close();

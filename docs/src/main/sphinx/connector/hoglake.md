@@ -185,7 +185,7 @@ The Parquet footer cache is off.
 The connector does not refresh a token or session: a query that outlives them fails.
 When S3 refuses to open a file, the query fails with `PERMISSION_DENIED` and a message that names no object.
 
-The read session properties `max_split_size`, `variant_path_assembly_enabled`, `variant_lazy_residual_enabled`, and `statistics_enabled` are available at their defaults.
+The read session properties `max_split_size`, `parquet_prefetch_enabled`, `variant_path_assembly_enabled`, `variant_lazy_residual_enabled`, and `statistics_enabled` are available at their defaults.
 Table reads use the per-catalog HTTP client behind the route allowlist above.
 The `16MiB` metadata response ceiling does not apply to them, and their error messages can include the request URI and the response body.
 
@@ -295,6 +295,7 @@ the catalog's files.
 | `hoglake.client.request-timeout` | Positive request timeout, with `ms`, `s`, `m`, `h`, or `d` suffix. | `2m` |
 | `hoglake.max-split-size` | Largest byte range of one Parquet file assigned to a single split; at least `1MB`. See [](hoglake-split-planning). Use the `max_split_size` catalog session property to change it for a session. | `256MB` |
 | `hoglake.parquet-footer-cache.max-size` | Serialized size of the parsed Parquet footers each worker keeps for the catalog; `0B` disables the cache. See [](hoglake-split-planning). | `64MB` |
+| `hoglake.parquet-prefetch-enabled` | Read upcoming ranges of Parquet files in S3 in the background, in parallel, while a split is processed. With [filesystem caching](hoglake-filesystem-caching), this applies only to splits that miss the cache. Use the `parquet_prefetch_enabled` catalog session property to change it for a session. | `true` |
 | `hoglake.variant-path-assembly-enabled` | Build pushed-down `VARIANT` subscripts from the requested keys of each value, instead of from the whole value. See [](hoglake-variant). Use the `variant_path_assembly_enabled` catalog session property to change it for a session. | `true` |
 | `hoglake.variant-lazy-residual-enabled` | With `hoglake.variant-path-assembly-enabled`, read the top-level `metadata` and `value` columns of a shredded `VARIANT` only for the batches of rows that need them. See [](hoglake-variant). Use the `variant_lazy_residual_enabled` catalog session property to change it for a session. | `true` |
 | `hoglake.table-statistics-enabled` | Give the [cost-based optimizer](/optimizer/cost-based-optimizations) each table's row count. See [](hoglake-table-statistics). Use the `statistics_enabled` catalog session property to change it for a session. | `true` |
@@ -536,6 +537,19 @@ the same range of the same file tends to be read by the same worker across queri
 which is the worker whose cache holds it. Without caching, splits carry no affinity
 key and are scheduled without that constraint. Per-catalog cache metrics and tracing
 are provided by the shared cache infrastructure.
+
+A split that misses the cache reads its upcoming column chunks from S3 in parallel
+in the background, and those reads populate the cache like any other. A split whose
+data is all cached reads it without background threads. Set
+`hoglake.parquet-prefetch-enabled=false` to turn off background reads.
+Each split reports the bytes it read from the cache and from S3 as the
+`bytesReadFromCache` and `bytesReadExternally` connector metrics, which include
+background reads. The cache reads whole pages from S3, so `bytesReadExternally`
+can exceed the physical input size of the scan. When a query stops reading a split
+early, for example because of a `LIMIT`, these metrics can leave out background
+reads that were still running, although their pages are still cached.
+The query memory reserved for background reads assumes the default cache page size
+of 1MB, so with a larger `fs.cache.page-size` they use more memory than is reserved.
 
 ## Types
 

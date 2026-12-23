@@ -15,9 +15,11 @@ package io.trino.memory.context;
 
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.MemoryContext;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.trino.spi.ErrorType.INSUFFICIENT_RESOURCES;
 
 final class MemoryContextReservationHandler
         implements MemoryReservationHandler
@@ -48,12 +50,14 @@ final class MemoryContextReservationHandler
     {
         if (delta != 0) {
             synchronized (this) {
-                memoryUsage += delta;
-                long roundedUsage = roundUpToGranularity(memoryUsage);
+                long newUsage = memoryUsage + delta;
+                long roundedUsage = roundUpToGranularity(newUsage);
                 if (roundedUsage != reportedUsage) {
                     memoryContext.setBytes(roundedUsage);
                     reportedUsage = roundedUsage;
                 }
+                // Recorded last, so that a reservation the context rejects leaves nothing behind
+                memoryUsage = newUsage;
             }
         }
         return NOT_BLOCKED;
@@ -68,7 +72,16 @@ final class MemoryContextReservationHandler
     @Override
     public boolean tryReserveMemory(String allocationTag, long delta)
     {
-        ListenableFuture<Void> _ = reserveMemory(allocationTag, delta);
-        return true;
+        try {
+            ListenableFuture<Void> _ = reserveMemory(allocationTag, delta);
+            return true;
+        }
+        catch (TrinoException e) {
+            // A MemoryContext can only decline a reservation by failing it
+            if (e.getErrorCode().getType() == INSUFFICIENT_RESOURCES) {
+                return false;
+            }
+            throw e;
+        }
     }
 }

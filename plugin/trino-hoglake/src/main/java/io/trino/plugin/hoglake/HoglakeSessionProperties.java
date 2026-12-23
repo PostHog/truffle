@@ -34,6 +34,7 @@ public class HoglakeSessionProperties
     private static final DataSize MINIMUM_MAX_SPLIT_SIZE = DataSize.of(1, MEGABYTE);
 
     private static final String MAX_SPLIT_SIZE = "max_split_size";
+    private static final String PARQUET_PREFETCH_ENABLED = "parquet_prefetch_enabled";
     private static final String VARIANT_PATH_ASSEMBLY_ENABLED = "variant_path_assembly_enabled";
     private static final String VARIANT_LAZY_RESIDUAL_ENABLED = "variant_lazy_residual_enabled";
     private static final String STATISTICS_ENABLED = "statistics_enabled";
@@ -50,6 +51,11 @@ public class HoglakeSessionProperties
                         "Largest byte range of one Parquet file assigned to a single split",
                         config.getMaxSplitSize(),
                         value -> validateMinDataSize(MAX_SPLIT_SIZE, value, MINIMUM_MAX_SPLIT_SIZE),
+                        false),
+                booleanProperty(
+                        PARQUET_PREFETCH_ENABLED,
+                        "Read upcoming ranges of Parquet files in S3 in the background, in parallel, while a split is processed",
+                        config.isParquetPrefetchEnabled(),
                         false),
                 booleanProperty(
                         VARIANT_PATH_ASSEMBLY_ENABLED,
@@ -82,6 +88,11 @@ public class HoglakeSessionProperties
     public static DataSize getMaxSplitSize(ConnectorSession session)
     {
         return session.getProperty(MAX_SPLIT_SIZE, DataSize.class);
+    }
+
+    public static boolean isParquetPrefetchEnabled(ConnectorSession session)
+    {
+        return getBooleanPropertyOrDefault(session, PARQUET_PREFETCH_ENABLED, true);
     }
 
     public static boolean isVariantPathAssemblyEnabled(ConnectorSession session)

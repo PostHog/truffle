@@ -16,12 +16,16 @@ package io.trino.memory.context;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.units.DataSize;
+import io.trino.spi.TrinoException;
+import io.trino.spi.connector.MemoryContext;
 import org.junit.jupiter.api.Test;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.spi.StandardErrorCode.EXCEEDED_LOCAL_MEMORY_LIMIT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -95,6 +99,51 @@ public class TestMemoryContexts
         assertThat(aggregateContext2.getBytes()).isEqualTo(0);
         assertThat(parentContext.getBytes()).isEqualTo(0);
         assertThat(reservationHandler.getReservation()).isEqualTo(0);
+    }
+
+    @Test
+    public void testReservationRejectedByConnectorMemoryContext()
+    {
+        long megabyte = DataSize.of(1, MEGABYTE).toBytes();
+        TestConnectorMemoryContext connectorContext = new TestConnectorMemoryContext(3 * megabyte);
+        AggregatedMemoryContext aggregateContext = newAggregatedMemoryContext(connectorContext);
+        LocalMemoryContext required = aggregateContext.newLocalMemoryContext("required");
+        LocalMemoryContext optional = aggregateContext.newLocalMemoryContext("optional");
+        required.setBytes(2 * megabyte);
+
+        assertThat(optional.trySetBytes(megabyte + 1)).isFalse();
+        assertThat(optional.getBytes()).isEqualTo(0);
+        assertThat(aggregateContext.getBytes()).isEqualTo(2 * megabyte);
+        assertThat(connectorContext.getBytes()).isEqualTo(2 * megabyte);
+
+        // The declined reservation does not count against the limit
+        assertThat(optional.trySetBytes(megabyte)).isTrue();
+        assertThat(connectorContext.getBytes()).isEqualTo(3 * megabyte);
+
+        assertThatThrownBy(() -> required.setBytes(8 * megabyte))
+                .isSameAs(connectorContext.getFailure());
+        assertThat(required.getBytes()).isEqualTo(2 * megabyte);
+        assertThat(aggregateContext.getBytes()).isEqualTo(3 * megabyte);
+
+        // A rejected reservation does not make releasing memory fail
+        optional.setBytes(0);
+        assertThat(connectorContext.getBytes()).isEqualTo(2 * megabyte);
+        required.setBytes(0);
+        assertThat(connectorContext.getBytes()).isEqualTo(0);
+    }
+
+    @Test
+    public void testTryReserveFailsWhenConnectorMemoryContextIsBroken()
+    {
+        IllegalStateException failure = new IllegalStateException("broken");
+        AggregatedMemoryContext aggregateContext = newAggregatedMemoryContext(_ -> {
+            throw failure;
+        });
+        LocalMemoryContext localContext = aggregateContext.newLocalMemoryContext("test");
+
+        assertThatThrownBy(() -> localContext.trySetBytes(1))
+                .isSameAs(failure);
+        assertThat(localContext.getBytes()).isEqualTo(0);
     }
 
     @Test
@@ -249,6 +298,38 @@ public class TestMemoryContexts
         })
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("SimpleAggregatedMemoryContext is already closed");
+    }
+
+    private static class TestConnectorMemoryContext
+            implements MemoryContext
+    {
+        private final long maxMemory;
+        private final TrinoException failure = new TrinoException(EXCEEDED_LOCAL_MEMORY_LIMIT, "limit exceeded");
+        private long bytes;
+
+        public TestConnectorMemoryContext(long maxMemory)
+        {
+            this.maxMemory = maxMemory;
+        }
+
+        public long getBytes()
+        {
+            return bytes;
+        }
+
+        public TrinoException getFailure()
+        {
+            return failure;
+        }
+
+        @Override
+        public void setBytes(long currentBytes)
+        {
+            if (currentBytes > maxMemory) {
+                throw failure;
+            }
+            bytes = currentBytes;
+        }
     }
 
     private static class TestMemoryReservationHandler

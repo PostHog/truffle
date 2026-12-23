@@ -51,6 +51,7 @@ public class HoglakeConfig
     private Duration requestTimeout = Duration.ofMinutes(2);
     private DataSize maxSplitSize = DEFAULT_MAX_SPLIT_SIZE;
     private DataSize parquetFooterCacheMaxSize = DataSize.of(64, MEGABYTE);
+    private boolean parquetPrefetchEnabled = true;
     private boolean variantPathAssemblyEnabled = true;
     private boolean variantLazyResidualEnabled = true;
     private boolean tableStatisticsEnabled = true;
@@ -147,6 +148,19 @@ public class HoglakeConfig
     public HoglakeConfig setParquetFooterCacheMaxSize(DataSize parquetFooterCacheMaxSize)
     {
         this.parquetFooterCacheMaxSize = parquetFooterCacheMaxSize;
+        return this;
+    }
+
+    public boolean isParquetPrefetchEnabled()
+    {
+        return parquetPrefetchEnabled;
+    }
+
+    @Config("hoglake.parquet-prefetch-enabled")
+    @ConfigDescription("Read upcoming ranges of Parquet files in S3 in the background, in parallel, while a split is processed")
+    public HoglakeConfig setParquetPrefetchEnabled(boolean parquetPrefetchEnabled)
+    {
+        this.parquetPrefetchEnabled = parquetPrefetchEnabled;
         return this;
     }
 

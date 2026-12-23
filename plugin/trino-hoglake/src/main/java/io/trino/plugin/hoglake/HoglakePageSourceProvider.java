@@ -22,7 +22,6 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.cache.CacheFileSystem;
-import io.trino.filesystem.cache.CacheInputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.Column;
 import io.trino.parquet.Field;
@@ -96,6 +95,7 @@ import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.ParquetTypeUtils.lookupColumnByName;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
+import static io.trino.plugin.hoglake.HoglakeSessionProperties.isParquetPrefetchEnabled;
 import static io.trino.plugin.hoglake.HoglakeSessionProperties.isVariantLazyResidualEnabled;
 import static io.trino.plugin.hoglake.HoglakeSessionProperties.isVariantPathAssemblyEnabled;
 import static io.trino.plugin.hoglake.HoglakeStorageRedaction.sanitizeLocation;
@@ -342,7 +342,7 @@ public class HoglakePageSourceProvider
                 // while retaining the registered identity for byte and footer cache entries.
                 inputFile.lastModified();
             }
-            dataSource = createDataSource(inputFile, hoglakeSplit.fileSizeBytes(), options, resources.allocation());
+            dataSource = createDataSource(inputFile, hoglakeSplit.fileSizeBytes(), options, resources.allocation(), isParquetPrefetchEnabled(session));
             Lookup footerLookup = readFooter(dataSource, hoglakeSplit, options, footerCacheScope);
             ParsedFooter footer = footerLookup.footer();
             // Every range of a file with a deletion vector loads the whole vector:
@@ -523,28 +523,26 @@ public class HoglakePageSourceProvider
     }
 
     // Package-private to inject failures at the real Parquet planRead boundary.
-    ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext)
+    ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext, boolean prefetchEnabled)
             throws IOException
     {
         if (fileSize >= 0 && fileSize <= options.getSmallFileThreshold().toBytes()) {
             return new HoglakeMemoryParquetDataSource(inputFile, fileSize, memoryContext);
         }
-        HoglakeParquetPrefetchExecutor executor = (prefetchExecutor != null && isPrefetchableInputFile(inputFile))
+        HoglakeParquetPrefetchExecutor executor = (prefetchEnabled && prefetchExecutor != null && isPrefetchableInputFile(inputFile))
                 ? prefetchExecutor
                 : null;
         return new HoglakeParquetDataSource(inputFile, fileSize, options, executor);
     }
 
     /**
-     * Enables parallel range prefetching only for uncached remote object-store
-     * files (S3). Local, in-memory, and NVMe-cached inputs have sub-millisecond
-     * reads where background thread handoff only adds overhead.
+     * Enables parallel range prefetching only for remote object-store files (S3).
+     * Local and in-memory inputs have sub-millisecond reads where background thread
+     * handoff only adds overhead. A cached remote file is eligible because its misses
+     * cost a remote read; {@link HoglakeParquetDataSource} does not prefetch its hits.
      */
     static boolean isPrefetchableInputFile(TrinoInputFile inputFile)
     {
-        if (inputFile instanceof CacheInputFile) {
-            return false;
-        }
         Optional<String> scheme = inputFile.location().scheme();
         if (scheme.isEmpty()) {
             return false;

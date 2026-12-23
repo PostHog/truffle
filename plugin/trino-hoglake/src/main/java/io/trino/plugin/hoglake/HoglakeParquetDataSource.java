@@ -32,18 +32,19 @@ import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.reader.ChunkedInputStream;
 import io.trino.plugin.hoglake.HoglakeParquetPrefetchExecutor.PrefetchHandle;
+import io.trino.spi.metrics.Count;
 import io.trino.spi.metrics.Metrics;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -51,6 +52,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.filesystem.cache.CacheInputFile.BYTES_READ_EXTERNALLY;
 import static io.trino.plugin.hoglake.HoglakeStorageRedaction.sanitizeLocation;
 import static java.lang.Math.toIntExact;
 import static java.util.Comparator.comparingLong;
@@ -69,7 +71,17 @@ import static java.util.Objects.requireNonNull;
  * calls on this data source) are fetched in parallel on independent
  * {@link TrinoInput} handles. Speculative reservations use
  * {@link LocalMemoryContext#trySetBytes(long)} strictly on the driver thread so
- * memory pressure declines prefetch without failing the scan.
+ * memory pressure declines prefetch without failing the scan, and a demanded read
+ * that does not fit takes back the memory of prefetches first. A prefetch that is
+ * cancelled while it is running keeps its share of these limits until it stops.
+ *
+ * <p>Every background read opens its input from the same {@link TrinoInputFile}
+ * as the driver, so reads of a cached file look up and populate the cache just as
+ * the driver's do. A cached file is prefetched only once one of the driver's own
+ * reads has missed the cache. Hits have no remote latency to hide, and handing them
+ * to other threads slows a busy worker, so a split served entirely by the cache
+ * never prefetches. A running read of a cached file is never interrupted, because an
+ * interrupt fails the cache's write of the pages it read.
  */
 public class HoglakeParquetDataSource
         implements ParquetDataSource
@@ -81,20 +93,25 @@ public class HoglakeParquetDataSource
     static final long MAX_PREFETCH_RANGE_BYTES = DataSize.of(4, MEGABYTE).toBytes();
     static final long MAX_PREFETCH_BYTES_PER_SPLIT = DataSize.of(16, MEGABYTE).toBytes();
 
+    // The page size belongs to the cache manager and is not visible to connectors,
+    // so prefetch reservations assume the default of its fs.cache.page-size property.
+    static final long ASSUMED_CACHE_PAGE_SIZE = DataSize.of(1, MEGABYTE).toBytes();
+
     private final ParquetDataSourceId id;
     private final TrinoInputFile file;
     private final TrinoInput input;
     private final long estimatedSize;
     private final ParquetReaderOptions options;
     private final HoglakeParquetPrefetchExecutor prefetchExecutor;
-    private final Set<PrefetchHandle> activeHandles = ConcurrentHashMap.newKeySet();
+    private final boolean cached;
     private final AtomicLong backgroundReadBytes = new AtomicLong();
+    private final AtomicReference<Metrics> backgroundMetrics = new AtomicReference<>(Metrics.EMPTY);
 
     private volatile boolean closed;
     // Accessed strictly on the driver thread.
     private List<ByteInterval> noPrefetchIntervals = List.of();
-    private int splitInFlightCount;
-    private long splitInFlightBytes;
+    private final List<Prefetch> prefetches = new ArrayList<>(MAX_PREFETCH_RANGES_PER_SPLIT);
+    private boolean externalReadObserved;
     private long readTimeNanos;
     private long readBytes;
 
@@ -117,6 +134,10 @@ public class HoglakeParquetDataSource
         this.options = requireNonNull(options, "options is null");
         this.prefetchExecutor = prefetchExecutor;
         this.input = file.newInput();
+        // Only inputs that read through a cache report this metric. A cache may decline
+        // a file, so the file itself cannot tell whether it is cached.
+        this.cached = input.getMetrics().getMetrics().containsKey(BYTES_READ_EXTERNALLY);
+        this.externalReadObserved = !cached;
     }
 
     /**
@@ -153,10 +174,18 @@ public class HoglakeParquetDataSource
         return estimatedSize;
     }
 
+    /**
+     * Cumulative metrics of the driver's input and of every background input that
+     * has finished reading, whether or not its data was used. A read still running at
+     * {@link #close()} is included once it stops. That is usually after the engine has
+     * collected the split's final metrics, so a split closed early, for example by a
+     * LIMIT, may underreport up to {@link #MAX_PREFETCH_RANGES_PER_SPLIT} reads. Closing
+     * does not wait for them, because that would delay the query by a remote read.
+     */
     @Override
     public Metrics getMetrics()
     {
-        return input.getMetrics();
+        return input.getMetrics().mergeWith(backgroundMetrics.get());
     }
 
     @Override
@@ -167,6 +196,7 @@ public class HoglakeParquetDataSource
         Slice tailSlice = input.readTail(length);
         readTimeNanos += System.nanoTime() - start;
         readBytes += tailSlice.length();
+        observeExternalRead();
         return tailSlice;
     }
 
@@ -186,6 +216,14 @@ public class HoglakeParquetDataSource
         input.readFully(position, buffer, bufferOffset, bufferLength);
         readTimeNanos += System.nanoTime() - start;
         readBytes += bufferLength;
+        observeExternalRead();
+    }
+
+    private void observeExternalRead()
+    {
+        if (!externalReadObserved) {
+            externalReadObserved = input.getMetrics().getMetrics().get(BYTES_READ_EXTERNALLY) instanceof Count<?> count && count.getTotal() > 0;
+        }
     }
 
     @Override
@@ -205,12 +243,51 @@ public class HoglakeParquetDataSource
             throws IOException
     {
         closed = true;
-        for (PrefetchHandle handle : activeHandles) {
-            if (activeHandles.remove(handle)) {
-                handle.cancel();
+        for (Prefetch prefetch : prefetches) {
+            prefetch.handle().cancel();
+            // The query's memory context does not outlive the split. The executor's
+            // budget still covers a read that has not stopped.
+            prefetch.memoryUsage().setBytes(0);
+        }
+        prefetches.clear();
+        input.close();
+    }
+
+    /**
+     * Reserves memory for a read the scan cannot do without. If it does not fit, gives up
+     * prefetches until it does, starting with the latest, so that a scan never fails on
+     * memory that this split holds only speculatively.
+     */
+    private void reserveDemandedRead(LocalMemoryContext memoryUsage, long bytes)
+            throws IOException
+    {
+        releaseStoppedPrefetches();
+        while (!memoryUsage.trySetBytes(bytes)) {
+            if (prefetches.isEmpty()) {
+                // Fails with the limit that the read exceeds
+                memoryUsage.setBytes(bytes);
+                return;
+            }
+            Prefetch latest = prefetches.getLast();
+            // Its reader reads the range on demand instead
+            latest.reader().prefetch = null;
+            long waitStart = System.nanoTime();
+            latest.handle().cancelAndAwaitRelease();
+            readTimeNanos += System.nanoTime() - waitStart;
+            releaseStoppedPrefetches();
+        }
+    }
+
+    // Prefetches are charged to the memory context given to planRead, which must therefore outlive this data source
+    private void releaseStoppedPrefetches()
+    {
+        for (Iterator<Prefetch> iterator = prefetches.iterator(); iterator.hasNext(); ) {
+            Prefetch prefetch = iterator.next();
+            if (prefetch.handle().isReleased()) {
+                iterator.remove();
+                prefetch.memoryUsage().setBytes(0);
             }
         }
-        input.close();
     }
 
     private <K> ListMultimap<K, ChunkReader> planChunksRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext)
@@ -337,6 +414,20 @@ public class HoglakeParquetDataSource
         return false;
     }
 
+    /**
+     * The most memory a background read of the range holds. On a miss, the cache reads
+     * every page the range touches into a buffer of its own before copying the range out.
+     */
+    private long prefetchMemoryBytes(DiskRange range)
+    {
+        if (!cached) {
+            return range.length();
+        }
+        long firstPage = range.offset() / ASSUMED_CACHE_PAGE_SIZE;
+        long lastPage = (range.end() - 1) / ASSUMED_CACHE_PAGE_SIZE;
+        return range.length() + (lastPage - firstPage + 1) * ASSUMED_CACHE_PAGE_SIZE;
+    }
+
     private <K> ListMultimap<K, ChunkReader> readLargeDiskRanges(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext)
     {
         if (diskRanges.isEmpty()) {
@@ -395,12 +486,20 @@ public class HoglakeParquetDataSource
         int length = toIntExact(range.length());
         byte[] buffer = new byte[length];
         // Each background read opens its own TrinoInput so non-thread-safe inputs
-        // and driver-thread close() never race on a shared input handle.
-        try (TrinoInput prefetchInput = file.newInput()) {
-            prefetchInput.readFully(range.offset(), buffer, 0, length);
-        }
-        // Account for completed background I/O immediately so physical bytes are
+        // and driver-thread close() never race on a shared input handle. Opening it off
+        // the driver thread is safe although CacheInputFile resolves its cache key lazily:
+        // the constructor opened the file first, so the key was resolved before this
+        // read was submitted. Its I/O is recorded here, by the thread that did it, so it is
         // counted exactly once even if this prefetch is later discarded on free/close.
+        try (TrinoInput prefetchInput = file.newInput()) {
+            try {
+                prefetchInput.readFully(range.offset(), buffer, 0, length);
+            }
+            finally {
+                // A failed or interrupted read may still have done part of its I/O
+                backgroundMetrics.accumulateAndGet(prefetchInput.getMetrics(), Metrics::mergeWith);
+            }
+        }
         backgroundReadBytes.addAndGet(length);
         return buffer;
     }
@@ -415,7 +514,14 @@ public class HoglakeParquetDataSource
     }
 
     /**
-     * Per-planRead sliding window that shares split-wide in-flight counters on
+     * A background read and the query memory it reserves. It counts toward the split's
+     * limits until the driver takes its data or, if it is discarded, until it has stopped.
+     * Accessed strictly on the driver thread.
+     */
+    private record Prefetch(ReferenceCountedReader reader, PrefetchHandle handle, LocalMemoryContext memoryUsage) {}
+
+    /**
+     * Per-planRead sliding window that shares the split-wide {@link #prefetches} of
      * the enclosing {@link HoglakeParquetDataSource}. Accessed strictly on the
      * driver thread.
      */
@@ -436,19 +542,24 @@ public class HoglakeParquetDataSource
 
         private void scheduleAhead()
         {
-            if (closed || prefetchExecutor == null) {
+            if (closed || prefetchExecutor == null || !externalReadObserved) {
                 return;
+            }
+            releaseStoppedPrefetches();
+            long splitInFlightBytes = 0;
+            for (Prefetch prefetch : prefetches) {
+                splitInFlightBytes += prefetch.memoryUsage().getBytes();
             }
             while (nextScanIndex < readers.size() && readers.get(nextScanIndex).isDoneForPrefetch()) {
                 nextScanIndex++;
             }
-            for (int i = nextScanIndex; i < readers.size() && splitInFlightCount < MAX_PREFETCH_RANGES_PER_SPLIT; i++) {
+            for (int i = nextScanIndex; i < readers.size() && prefetches.size() < MAX_PREFETCH_RANGES_PER_SPLIT; i++) {
                 ReferenceCountedReader candidate = readers.get(i);
                 if (!candidate.canStartPrefetch()) {
                     continue;
                 }
-                long length = candidate.rangeLength();
-                if (splitInFlightBytes + length > MAX_PREFETCH_BYTES_PER_SPLIT) {
+                long memoryBytes = candidate.prefetchMemoryBytes;
+                if (splitInFlightBytes + memoryBytes > MAX_PREFETCH_BYTES_PER_SPLIT) {
                     break;
                 }
                 if (!candidate.tryStartPrefetch()) {
@@ -456,15 +567,8 @@ public class HoglakeParquetDataSource
                     // saturated; stop trying further ranges and proceed synchronously.
                     break;
                 }
-                splitInFlightCount++;
-                splitInFlightBytes += length;
+                splitInFlightBytes += memoryBytes;
             }
-        }
-
-        private void onPrefetchCompleted(long length)
-        {
-            splitInFlightCount--;
-            splitInFlightBytes -= length;
         }
     }
 
@@ -472,13 +576,15 @@ public class HoglakeParquetDataSource
             implements ChunkReader
     {
         private final DiskRange range;
-        private final LocalMemoryContext readerMemoryUsage;
+        private final AggregatedMemoryContext memoryContext;
         private final PrefetchWindow window;
         private final boolean prefetchEligible;
+        private final long prefetchMemoryBytes;
+        private LocalMemoryContext readerMemoryUsage;
         private Slice data;
         private int referenceCount = 1;
         private boolean readingSync;
-        private PrefetchHandle prefetchHandle;
+        private Prefetch prefetch;
 
         private ReferenceCountedReader(
                 DiskRange range,
@@ -488,9 +594,11 @@ public class HoglakeParquetDataSource
         {
             this.range = range;
             checkArgument(range.length() <= MAX_ARRAY_SIZE, "Cannot read range bigger than %s but got %s", MAX_ARRAY_SIZE, range);
+            this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.readerMemoryUsage = memoryContext.newLocalMemoryContext(ReferenceCountedReader.class.getSimpleName());
             this.window = window;
             this.prefetchEligible = prefetchEligible;
+            this.prefetchMemoryBytes = prefetchMemoryBytes(range);
         }
 
         private void addReference()
@@ -499,44 +607,38 @@ public class HoglakeParquetDataSource
             referenceCount++;
         }
 
-        private long rangeLength()
-        {
-            return range.length();
-        }
-
         private boolean isDoneForPrefetch()
         {
-            return !prefetchEligible || data != null || referenceCount == 0 || prefetchHandle != null;
+            return !prefetchEligible || data != null || referenceCount == 0 || prefetch != null;
         }
 
         private boolean canStartPrefetch()
         {
-            return prefetchEligible && referenceCount > 0 && data == null && prefetchHandle == null && !readingSync;
+            return prefetchEligible && referenceCount > 0 && data == null && prefetch == null && !readingSync;
         }
 
         private boolean tryStartPrefetch()
         {
-            long length = range.length();
             // Use trySetBytes so speculative lookahead never throws EXCEEDED_LOCAL_MEMORY_LIMIT
             // on a query that still has room for its demanded synchronous read.
-            if (!readerMemoryUsage.trySetBytes(length)) {
+            LocalMemoryContext prefetchMemoryUsage = memoryContext.newLocalMemoryContext(Prefetch.class.getSimpleName());
+            if (!prefetchMemoryUsage.trySetBytes(prefetchMemoryBytes)) {
                 return false;
             }
             Optional<PrefetchHandle> submitted;
             try {
-                submitted = prefetchExecutor.trySubmit(length, () -> readRangeInBackground(range));
+                submitted = prefetchExecutor.trySubmit(prefetchMemoryBytes, !cached, () -> readRangeInBackground(range));
             }
             catch (Throwable t) {
-                readerMemoryUsage.setBytes(0);
+                prefetchMemoryUsage.setBytes(0);
                 throw t;
             }
             if (submitted.isEmpty()) {
-                readerMemoryUsage.setBytes(0);
+                prefetchMemoryUsage.setBytes(0);
                 return false;
             }
-            PrefetchHandle handle = submitted.orElseThrow();
-            this.prefetchHandle = handle;
-            activeHandles.add(handle);
+            prefetch = new Prefetch(this, submitted.orElseThrow(), prefetchMemoryUsage);
+            prefetches.add(prefetch);
             return true;
         }
 
@@ -555,42 +657,45 @@ public class HoglakeParquetDataSource
                 return data;
             }
 
-            if (prefetchHandle != null) {
-                PrefetchHandle handle = prefetchHandle;
-                prefetchHandle = null;
-                activeHandles.remove(handle);
-                window.onPrefetchCompleted(range.length());
+            if (prefetch != null) {
+                Prefetch completed = prefetch;
+                prefetch = null;
 
                 long waitStart = System.nanoTime();
-                byte[] buffer;
-                try {
-                    buffer = handle.await();
-                }
-                catch (Throwable t) {
-                    readerMemoryUsage.setBytes(0);
-                    throw t;
-                }
+                // If this fails, the prefetch is released once it has stopped
+                byte[] buffer = completed.handle().await();
                 readTimeNanos += System.nanoTime() - waitStart;
                 data = Slices.wrappedBuffer(buffer);
+                // Take over the reservation and shrink it to the data, which cannot be rejected
+                prefetches.remove(completed);
+                readerMemoryUsage = completed.memoryUsage();
+                readerMemoryUsage.setBytes(buffer.length);
                 window.scheduleAhead();
                 return data;
             }
 
             readingSync = true;
             try {
-                if (window != null) {
-                    window.scheduleAhead();
-                }
-                byte[] buffer = new byte[toIntExact(range.length())];
-                readerMemoryUsage.setBytes(buffer.length);
+                int length = toIntExact(range.length());
+                // Reserved before prefetching ahead, which may use only the memory that this read leaves
+                reserveDemandedRead(readerMemoryUsage, length);
+                byte[] buffer;
                 try {
-                    readFullyInternal(range.offset(), buffer, 0, buffer.length);
+                    if (window != null) {
+                        window.scheduleAhead();
+                    }
+                    buffer = new byte[length];
+                    readFullyInternal(range.offset(), buffer, 0, length);
                 }
                 catch (Throwable t) {
                     readerMemoryUsage.setBytes(0);
                     throw t;
                 }
                 data = Slices.wrappedBuffer(buffer);
+                if (window != null) {
+                    // This may be the read that found the file is not fully cached
+                    window.scheduleAhead();
+                }
                 return data;
             }
             finally {
@@ -604,15 +709,13 @@ public class HoglakeParquetDataSource
             checkState(referenceCount > 0, "Reference count is already 0");
             referenceCount--;
             if (referenceCount == 0) {
-                if (prefetchHandle != null) {
-                    PrefetchHandle handle = prefetchHandle;
-                    prefetchHandle = null;
-                    activeHandles.remove(handle);
-                    handle.cancel();
-                    window.onPrefetchCompleted(range.length());
+                if (prefetch != null) {
+                    prefetch.handle().cancel();
+                    prefetch = null;
                 }
                 data = null;
                 readerMemoryUsage.setBytes(0);
+                releaseStoppedPrefetches();
             }
         }
 
