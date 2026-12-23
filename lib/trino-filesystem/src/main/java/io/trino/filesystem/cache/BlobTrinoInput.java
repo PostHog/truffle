@@ -21,6 +21,8 @@ import io.trino.spi.metrics.Metrics;
 
 import java.io.IOException;
 
+import static io.trino.filesystem.cache.CacheInputFile.BYTES_READ_EXTERNALLY;
+import static io.trino.filesystem.cache.CacheInputFile.BYTES_READ_FROM_CACHE;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.checkFromIndexSize;
@@ -61,8 +63,8 @@ final class BlobTrinoInput
     public Metrics getMetrics()
     {
         return new Metrics(ImmutableMap.of(
-                "bytesReadFromCache", new LongCount(blob.cachedSize()),
-                "bytesReadExternally", new LongCount(blob.loadedSize())));
+                BYTES_READ_FROM_CACHE, new LongCount(blob.cachedSize()),
+                BYTES_READ_EXTERNALLY, new LongCount(blob.loadedSize())));
     }
 
     @Override

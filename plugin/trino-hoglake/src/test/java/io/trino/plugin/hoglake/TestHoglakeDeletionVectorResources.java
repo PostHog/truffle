@@ -408,10 +408,10 @@ class TestHoglakeDeletionVectorResources
         }
 
         @Override
-        ParquetDataSource createDataSource(TrinoInputFile file, long length, ParquetReaderOptions options, AggregatedMemoryContext memoryContext)
+        ParquetDataSource createDataSource(TrinoInputFile file, long length, ParquetReaderOptions options, AggregatedMemoryContext memoryContext, boolean prefetchEnabled)
                 throws IOException
         {
-            source = new TrackingDataSource(super.createDataSource(file, length, options, memoryContext));
+            source = new TrackingDataSource(super.createDataSource(file, length, options, memoryContext, prefetchEnabled));
             return source;
         }
 

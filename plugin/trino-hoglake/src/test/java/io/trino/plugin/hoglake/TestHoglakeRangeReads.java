@@ -395,10 +395,10 @@ class TestHoglakeRangeReads
         HoglakePageSourceProvider provider = new HoglakePageSourceProvider(_ -> observed)
         {
             @Override
-            ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext)
+            ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext, boolean prefetchEnabled)
                     throws IOException
             {
-                ParquetDataSource source = super.createDataSource(inputFile, fileSize, options, memoryContext);
+                ParquetDataSource source = super.createDataSource(inputFile, fileSize, options, memoryContext, prefetchEnabled);
                 captured.set(source);
                 return source;
             }
@@ -606,10 +606,10 @@ class TestHoglakeRangeReads
         }
 
         @Override
-        ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext)
+        ParquetDataSource createDataSource(TrinoInputFile inputFile, long fileSize, ParquetReaderOptions options, AggregatedMemoryContext memoryContext, boolean prefetchEnabled)
                 throws IOException
         {
-            return new TailCountingDataSource(super.createDataSource(inputFile, fileSize, options, memoryContext));
+            return new TailCountingDataSource(super.createDataSource(inputFile, fileSize, options, memoryContext, prefetchEnabled));
         }
 
         private final class TailCountingDataSource
