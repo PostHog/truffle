@@ -75,6 +75,15 @@ import org.opengis.referencing.operation.MathTransform;
 import org.opengis.referencing.operation.TransformException;
 import org.opengis.util.FactoryException;
 
+import javax.xml.stream.XMLEventReader;
+import javax.xml.stream.XMLEventWriter;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLOutputFactory;
+import javax.xml.stream.XMLStreamException;
+import javax.xml.stream.events.XMLEvent;
+
+import java.io.Reader;
+import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -125,6 +134,11 @@ import static java.lang.Math.toIntExact;
 import static java.lang.Math.toRadians;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
+import static javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD;
+import static javax.xml.XMLConstants.ACCESS_EXTERNAL_SCHEMA;
+import static javax.xml.stream.XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES;
+import static javax.xml.stream.XMLInputFactory.SUPPORT_DTD;
+import static javax.xml.stream.XMLStreamConstants.DTD;
 import static org.locationtech.jts.simplify.TopologyPreservingSimplifier.simplify;
 
 public final class GeoFunctions
@@ -603,7 +617,14 @@ public final class GeoFunctions
     @SqlType(StandardTypes.GEOMETRY)
     public static Geometry stGeomFromKML(@SqlType(VARCHAR) Slice input)
     {
-        return geomFromKML(input);
+        try {
+            String validatedKml = validateAndReserializeKml(input.toStringUtf8());
+            return new KMLReader().read(validatedKml);
+        }
+        catch (XMLStreamException | ParseException | RuntimeException e) {
+            // Parser errors can include XML or coordinate text.
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid KML");
+        }
     }
 
     @Description("Returns a Geometry type object from Spatial Framework for Hadoop representation")
@@ -2292,14 +2313,37 @@ public final class GeoFunctions
         return geometry;
     }
 
-    private static Geometry geomFromKML(Slice input)
+    private static String validateAndReserializeKml(String kml)
+            throws XMLStreamException
     {
+        XMLInputFactory inputFactory = XMLInputFactory.newDefaultFactory();
+        inputFactory.setProperty(SUPPORT_DTD, false);
+        inputFactory.setProperty(IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        inputFactory.setProperty(ACCESS_EXTERNAL_DTD, "");
+        inputFactory.setProperty(ACCESS_EXTERNAL_SCHEMA, "");
+
+        StringWriter output = new StringWriter();
+        XMLEventReader reader = inputFactory.createXMLEventReader(Reader.of(kml));
         try {
-            return new KMLReader().read(input.toStringUtf8());
+            XMLEventWriter writer = XMLOutputFactory.newDefaultFactory().createXMLEventWriter(output);
+            try {
+                while (reader.hasNext()) {
+                    XMLEvent event = reader.nextEvent();
+                    // Disabling DTD processing can still produce a DOCTYPE event.
+                    if (event.getEventType() == DTD || event.isEntityReference()) {
+                        throw new XMLStreamException("DOCTYPE and entity references are not allowed");
+                    }
+                    writer.add(event);
+                }
+            }
+            finally {
+                writer.close();
+            }
         }
-        catch (ParseException e) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid KML: " + input.toStringUtf8(), e);
+        finally {
+            reader.close();
         }
+        return output.toString();
     }
 
     private static void validateType(String function, Geometry geometry, Set<GeometryType> validTypes)
