@@ -111,7 +111,8 @@ an optional `SRID=<srid>;` prefix.
 :::
 
 :::{function} ST_GeomFromKML(varchar) -> Geometry
-Returns a geometry type object from KML representation.
+Returns a geometry type object from KML representation. KML input with a
+`DOCTYPE` declaration or external entity references is rejected.
 :::
 
 :::{function} geometry_from_hadoop_shape(varbinary) -> Geometry

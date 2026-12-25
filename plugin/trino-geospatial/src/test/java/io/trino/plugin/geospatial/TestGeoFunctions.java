@@ -38,11 +38,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.stream.Collectors;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.geospatial.KdbTree.buildKdbTree;
 import static io.trino.plugin.geospatial.GeoFunctions.stCentroid;
+import static io.trino.plugin.geospatial.GeoFunctions.stGeomFromKML;
 import static io.trino.plugin.geospatial.GeoTestUtils.assertSpatialArrayEquals;
 import static io.trino.plugin.geospatial.GeoTestUtils.assertSpatialEquals;
 import static io.trino.plugin.geospatial.GeometryType.GEOMETRY;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -2924,8 +2927,48 @@ public class TestGeoFunctions
                 .hasType(VARCHAR)
                 .isEqualTo("POINT Z (-2 2 3)");
 
+        assertSpatialEquals(
+                assertions,
+                """
+                ST_GeomFromKML('<?xml version="1.0"?>
+                <Point xmlns="http://www.opengis.net/kml/2.2"><coordinates>&#45;2,2</coordinates></Point>')
+                """,
+                "POINT (-2 2)");
+
         assertTrinoExceptionThrownBy(assertions.function("ST_GeomFromKML", "'<Point>'")::evaluate)
-                .hasMessage("Invalid KML: <Point>");
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid KML");
+    }
+
+    @Test
+    public void testSTGeomFromKMLRejectsDoctypeAndExternalEntities()
+    {
+        assertInvalidKml(
+                """
+                <!DOCTYPE Point>
+                <Point><coordinates>-2,2</coordinates></Point>
+                """);
+        assertInvalidKml(
+                """
+                <!DOCTYPE Point [<!ENTITY external SYSTEM "urn:trino:test:external-entity">]>
+                <Point><coordinates>&external;</coordinates></Point>
+                """);
+    }
+
+    @Test
+    public void testSTGeomFromKMLSanitizesErrors()
+    {
+        assertInvalidKml("<Point>");
+        assertInvalidKml("<Point/>");
+        assertInvalidKml("<Point><coordinates>not-a-number,2</coordinates></Point>");
+    }
+
+    private static void assertInvalidKml(String kml)
+    {
+        assertTrinoExceptionThrownBy(() -> stGeomFromKML(utf8Slice(kml)))
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid KML")
+                .hasNoCause();
     }
 
     @Test
