@@ -15,6 +15,7 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.VerifyException;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.json.JsonCodec;
 import io.airlift.slice.Slice;
@@ -39,7 +40,6 @@ import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.io.LocationProvider;
 
 import java.util.AbstractMap;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -57,7 +57,6 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static java.util.Objects.requireNonNull;
-import static java.util.concurrent.CompletableFuture.completedFuture;
 
 public class IcebergMergeSink
         implements ConnectorMergeSink
@@ -67,6 +66,7 @@ public class IcebergMergeSink
 
     private final int formatVersion;
     private final LocationProvider locationProvider;
+    private final IcebergFileNameProvider fileNameProvider;
     private final IcebergFileWriterFactory fileWriterFactory;
     private final TrinoFileSystem fileSystem;
     private final JsonCodec<CommitTaskData> jsonCodec;
@@ -79,11 +79,12 @@ public class IcebergMergeSink
     private final MemoryContext memoryContext;
     private final Map<Slice, FileDeletion> fileDeletions = new HashMap<>();
     private long fileDeletionsRetainedBytes;
-    private long writtenBytes;
+    private volatile long writtenBytes;
 
     public IcebergMergeSink(
             int formatVersion,
             LocationProvider locationProvider,
+            IcebergFileNameProvider fileNameProvider,
             IcebergFileWriterFactory fileWriterFactory,
             TrinoFileSystem fileSystem,
             JsonCodec<CommitTaskData> jsonCodec,
@@ -97,6 +98,7 @@ public class IcebergMergeSink
     {
         this.formatVersion = formatVersion;
         this.locationProvider = requireNonNull(locationProvider, "locationProvider is null");
+        this.fileNameProvider = requireNonNull(fileNameProvider, "fileNameProvider is null");
         this.fileWriterFactory = requireNonNull(fileWriterFactory, "fileWriterFactory is null");
         this.fileSystem = requireNonNull(fileSystem, "fileSystem is null");
         this.jsonCodec = requireNonNull(jsonCodec, "jsonCodec is null");
@@ -184,48 +186,71 @@ public class IcebergMergeSink
     @Override
     public CompletableFuture<Collection<Slice>> finish()
     {
-        List<Slice> fragments = new ArrayList<>(insertPageSink.finish().join());
-        writtenBytes = insertPageSink.getCompletedBytes();
+        CompletableFuture<Collection<Slice>> insertFragments = insertPageSink.finish();
+        DeleteFragments deleteFragments = writeDeletes();
+        return insertFragments.thenApply(insertTasks -> {
+            writtenBytes = insertPageSink.getCompletedBytes() + deleteFragments.writtenBytes();
+            return ImmutableList.<Slice>builderWithExpectedSize(insertTasks.size() + deleteFragments.fragments().size())
+                    .addAll(insertTasks)
+                    .addAll(deleteFragments.fragments())
+                    .build();
+        });
+    }
 
+    private DeleteFragments writeDeletes()
+    {
+        ImmutableList.Builder<Slice> fragments = ImmutableList.builder();
+        long deleteBytes = 0;
         if (formatVersion < 2) {
             // position deletes are only supported in Iceberg format v2 and above
             verify(fileDeletions.isEmpty(), "Position deletes are not supported in Iceberg format version %s", formatVersion);
         }
         else if (formatVersion == 2) {
-            fileDeletions.forEach((dataFilePath, deletion) -> deletion.rowsToDelete().build().ifPresent(deletionVector -> {
-                PositionDeleteWriter writer = createPositionDeleteWriter(
-                        deletion.referencedDataFile(dataFilePath.toStringUtf8()),
-                        partitionsSpecs.get(deletion.partitionSpecId()),
-                        deletion.partitionDataJson());
-                fragments.add(writePositionDeletes(writer, deletionVector));
-            }));
+            for (Map.Entry<Slice, FileDeletion> entry : fileDeletions.entrySet()) {
+                Slice dataFilePath = entry.getKey();
+                FileDeletion deletion = entry.getValue();
+                Optional<DeletionVector> deletionVector = deletion.rowsToDelete().build();
+                if (deletionVector.isPresent()) {
+                    PositionDeleteWriter writer = createPositionDeleteWriter(
+                            deletion.referencedDataFile(dataFilePath.toStringUtf8()),
+                            partitionsSpecs.get(deletion.partitionSpecId()),
+                            deletion.partitionDataJson());
+                    CommitTaskData task = writePositionDeletes(writer, deletionVector.get());
+                    deleteBytes += task.fileSizeInBytes();
+                    fragments.add(wrappedBuffer(jsonCodec.toJsonBytes(task)));
+                }
+            }
         }
         else if (formatVersion == 3) {
-            fileDeletions.forEach((dataFilePath, deletion) -> deletion.rowsToDelete().build().ifPresent(deletionVector -> {
-                PartitionSpec partitionSpec = partitionsSpecs.get(deletion.partitionSpecId());
-                Optional<PartitionData> partitionData = partitionSpec.isPartitioned()
-                        ? Optional.of(PartitionData.fromJson(deletion.partitionDataJson(), partitionSpec))
-                        : Optional.empty();
-                CommitTaskData task = new CommitTaskData(
-                        "", // path of the v2 delete file
-                        fileFormat,
-                        0, // size of the v2 delete file
-                        new MetricsWrapper(new Metrics(deletionVector.cardinality())),
-                        partitionSpec.specId(),
-                        partitionData.map(PartitionData::toJson),
-                        FileContent.POSITION_DELETES,
-                        Optional.of(deletion.referencedDataFile(dataFilePath.toStringUtf8())),
-                        Optional.empty(), // unused for v3
-                        SortOrder.unsorted().orderId(),
-                        Optional.of(deletionVector.serialize().getBytes()));
-                fragments.add(wrappedBuffer(jsonCodec.toJsonBytes(task)));
-            }));
+            for (Map.Entry<Slice, FileDeletion> entry : fileDeletions.entrySet()) {
+                Slice dataFilePath = entry.getKey();
+                FileDeletion deletion = entry.getValue();
+                Optional<DeletionVector> deletionVector = deletion.rowsToDelete().build();
+                if (deletionVector.isPresent()) {
+                    PartitionSpec partitionSpec = partitionsSpecs.get(deletion.partitionSpecId());
+                    Optional<PartitionData> partitionData = partitionSpec.isPartitioned()
+                            ? Optional.of(PartitionData.fromJson(deletion.partitionDataJson(), partitionSpec))
+                            : Optional.empty();
+                    CommitTaskData task = new CommitTaskData(
+                            "", // path of the v2 delete file
+                            fileFormat,
+                            0, // size of the v2 delete file
+                            new MetricsWrapper(new Metrics(deletionVector.get().cardinality())),
+                            partitionSpec.specId(),
+                            partitionData.map(PartitionData::toJson),
+                            FileContent.POSITION_DELETES,
+                            Optional.of(deletion.referencedDataFile(dataFilePath.toStringUtf8())),
+                            Optional.empty(), // unused for v3
+                            SortOrder.unsorted().orderId(),
+                            Optional.of(deletionVector.get().serialize().getBytes()));
+                    fragments.add(wrappedBuffer(jsonCodec.toJsonBytes(task)));
+                }
+            }
         }
         else {
             throw new VerifyException("Unsupported Iceberg format version: " + formatVersion);
         }
-
-        return completedFuture(fragments);
+        return new DeleteFragments(fragments.build(), deleteBytes);
     }
 
     @Override
@@ -244,6 +269,7 @@ public class IcebergMergeSink
                 partitionSpec,
                 partitionData,
                 locationProvider,
+                fileNameProvider,
                 fileWriterFactory,
                 fileSystem,
                 session,
@@ -251,12 +277,10 @@ public class IcebergMergeSink
                 storageProperties);
     }
 
-    private Slice writePositionDeletes(PositionDeleteWriter writer, DeletionVector rowsToDelete)
+    private CommitTaskData writePositionDeletes(PositionDeleteWriter writer, DeletionVector rowsToDelete)
     {
         try {
-            CommitTaskData task = writer.write(rowsToDelete);
-            writtenBytes += task.fileSizeInBytes();
-            return wrappedBuffer(jsonCodec.toJsonBytes(task));
+            return writer.write(rowsToDelete);
         }
         catch (Throwable t) {
             closeAllSuppress(t, writer::abort);
@@ -320,6 +344,8 @@ public class IcebergMergeSink
 
         return new LongArrayBlock(additionCount, foundNull ? Optional.of(rowIdValidity) : Optional.empty(), rowIdValues);
     }
+
+    private record DeleteFragments(List<Slice> fragments, long writtenBytes) {}
 
     private static class FileDeletion
     {

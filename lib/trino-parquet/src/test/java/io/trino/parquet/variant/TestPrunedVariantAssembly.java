@@ -22,11 +22,11 @@ import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.reader.FileParquetDataSource;
 import io.trino.parquet.reader.TestingParquetDataSource;
 import io.trino.parquet.variant.ShreddedVariantTestUtils.PhysicalColumn;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectField;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectValue;
-import io.trino.parquet.variant.VariantShreddingSchema.PrimitiveValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ShreddedType;
-import io.trino.parquet.variant.VariantShreddingSchema.ShreddedValue;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectField;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectValue;
+import io.trino.parquet.variant.VariantGroupLayout.PrimitiveValue;
+import io.trino.parquet.variant.VariantGroupLayout.ShreddedType;
+import io.trino.parquet.variant.VariantGroupLayout.ShreddedValue;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.spi.Page;
 import io.trino.spi.block.BlockBuilder;
@@ -76,7 +76,7 @@ public class TestPrunedVariantAssembly
     private static final Path SHAPE = DUCKDB.resolve("properties-shape.parquet");
     private static final Path MIXED = DUCKDB.resolve("properties-shape-mixed.parquet");
     private static final List<String> BROWSERS = ImmutableList.of("Chrome", "Firefox", "Safari", "Microsoft Edge", "Opera");
-    private static final VariantShreddingSchema BROWSER_SCHEMA = VariantShreddingSchema.of(new ShreddedValue(Optional.of(new ObjectValue(ImmutableList.of(
+    private static final VariantGroupLayout BROWSER_SCHEMA = VariantGroupLayout.of(new ShreddedValue(Optional.of(new ObjectValue(ImmutableList.of(
             new ObjectField("$browser", new ShreddedValue(Optional.of(PrimitiveValue.of(ShreddedType.STRING)))))))));
     private static final List<List<List<VariantPaths.Step>>> PATHS = ImmutableList.of(
             ImmutableList.of(ImmutableList.of(key("$browser"))),
@@ -270,7 +270,7 @@ public class TestPrunedVariantAssembly
         }
     }
 
-    private static Slice write(VariantShreddingSchema schema, List<Optional<Variant>> rows)
+    private static Slice write(VariantGroupLayout schema, List<Optional<Variant>> rows)
             throws IOException
     {
         MessageType messageType = Types.buildMessage().addField(schema.toParquetType("v", OPTIONAL)).named("test");
@@ -283,6 +283,6 @@ public class TestPrunedVariantAssembly
                 builder.appendNull();
             }
         }
-        return writeParquetFile(ParquetWriterOptions.builder().build(), messageType, ImmutableMap.of(), ImmutableList.of(new Page(builder.build())));
+        return writeParquetFile(ParquetWriterOptions.builder().setNormalizeShreddedVariants(true).build(), messageType, ImmutableMap.of(), ImmutableList.of(new Page(builder.build())));
     }
 }

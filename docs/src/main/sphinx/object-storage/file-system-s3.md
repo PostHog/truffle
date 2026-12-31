@@ -82,6 +82,11 @@ support:
 * - `s3.streaming.part-size`
   - Part size for S3 streaming upload. Values between `5MB` and `256MB` are
     valid. Defaults to `32MB`.
+* - `s3.streaming.max-concurrent-uploads`
+  - Maximum number of parts each S3 output stream uploads at the same time.
+    Each part in flight holds its buffer in memory. Uploads across all streams
+    are limited to about three quarters of `s3.max-connections`. Defaults to
+    `2`.
 * - `s3.requester-pays`
   - Switch to activate billing transfer cost to the requester. Defaults to
     `false`.
@@ -157,6 +162,15 @@ fails at startup.
 * - `s3.role-session-name`
   - Role session name to use when connecting to S3. Defaults to
     `trino-filesystem`.
+* - `s3.role-session-duration`
+  - Requested session duration for `IAM_ROLE`, `WEB_IDENTITY`, and IAM roles
+    selected through security mappings. Defaults to `1h`; accepts `15m` to
+    `12h`. AWS also enforces the role's maximum session duration, and role
+    chaining cannot exceed `1h`. This does not configure sessions obtained
+    through the default credentials chain.
+* - `s3.presigned-uri.lifetime-validation.enabled`
+  - Enable presigned URI lifetime validation for spooling segments, as
+    described in [](prop-spooling-presigned-uri-lifetime). Defaults to `false`.
 * - `s3.external-id`
   - External ID for the IAM role trust policy when connecting to S3.
 * - `s3.auth-type`

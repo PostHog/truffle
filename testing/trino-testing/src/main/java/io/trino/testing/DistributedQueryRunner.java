@@ -35,6 +35,7 @@ import io.trino.connector.CoordinatorDynamicCatalogManager;
 import io.trino.cost.StatsCalculator;
 import io.trino.execution.FailureInjector.InjectedFailureType;
 import io.trino.execution.QueryManager;
+import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.metadata.SessionPropertyManager;
@@ -78,12 +79,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -103,6 +108,7 @@ import static java.lang.System.getenv;
 import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
+import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public final class DistributedQueryRunner
@@ -116,6 +122,7 @@ public final class DistributedQueryRunner
     private Function<Map<String, String>, TestingTrinoServer> createNewCoordinator;
     private Consumer<Map<String, String>> createNewWorker;
     private final InMemorySpanExporter spanExporter = InMemorySpanExporter.create();
+    private final Optional<V2DeclineRecorder> v2DeclineRecorder;
     private final List<TestingTrinoServer> servers = new CopyOnWriteArrayList<>();
     private final List<FunctionBundle> functionBundles = new CopyOnWriteArrayList<>(ImmutableList.of(CustomFunctionBundle.CUSTOM_FUNCTIONS));
     private final List<Plugin> plugins = new CopyOnWriteArrayList<>();
@@ -147,10 +154,14 @@ public final class DistributedQueryRunner
             Optional<List<SystemAccessControl>> systemAccessControls,
             List<EventListener> eventListeners,
             List<AutoCloseable> extraCloseables,
-            TestingTrinoClientFactory testingTrinoClientFactory)
+            TestingTrinoClientFactory testingTrinoClientFactory,
+            Optional<V2DeclineRecorder.Mode> v2Declines)
             throws Exception
     {
         requireNonNull(defaultSession, "defaultSession is null");
+        this.v2DeclineRecorder = v2Declines.map(mode -> new V2DeclineRecorder(
+                mode,
+                () -> getCoordinator().getInstance(Key.get(QueryManagerConfig.class)).getRetryPolicy().name()));
 
         long start = System.nanoTime();
         setupLogging();
@@ -200,9 +211,7 @@ public final class DistributedQueryRunner
                     Optional.of(ImmutableList.of()),
                     ImmutableList.of());
 
-            for (int i = 0; i < workerCount; i++) {
-                createNewWorker.accept(Map.of());
-            }
+            startWorkers(workerCount);
             refreshNodes();
         }
         catch (Exception e) {
@@ -229,16 +238,18 @@ public final class DistributedQueryRunner
     {
         requireNonNull(resource, "resource is null");
         checkState(!closed, "already closed");
-        closer.register(() -> {
-            try {
-                resource.close();
-            }
-            catch (Exception e) {
-                throwIfUnchecked(e);
-                throwIfInstanceOf(e, IOException.class);
-                throw new RuntimeException(e);
-            }
-        });
+        synchronized (closer) {
+            closer.register(() -> {
+                try {
+                    resource.close();
+                }
+                catch (Exception e) {
+                    throwIfUnchecked(e);
+                    throwIfInstanceOf(e, IOException.class);
+                    throw new RuntimeException(e);
+                }
+            });
+        }
     }
 
     private TestingTrinoServer createServer(
@@ -258,20 +269,24 @@ public final class DistributedQueryRunner
                     .buildOrThrow();
         }
 
-        TestingTrinoServer server = closer.register(createTestingTrinoServer(
+        SpanProcessor spanProcessor = SimpleSpanProcessor.create(spanExporter);
+        TestingTrinoServer server = createTestingTrinoServer(
                 coordinator,
                 extraProperties,
                 environment,
                 additionalModule,
                 baseDataDir,
-                SimpleSpanProcessor.create(spanExporter),
+                v2DeclineRecorder.map(recorder -> SpanProcessor.composite(spanProcessor, recorder)).orElse(spanProcessor),
                 systemAccessControlConfiguration,
                 systemAccessControls,
                 eventListeners,
                 newServer -> {
                     functionBundles.forEach(newServer::addFunctions);
                     plugins.forEach(newServer::installPlugin);
-                }));
+                });
+        synchronized (closer) {
+            closer.register(server);
+        }
         servers.add(server);
 
         return server;
@@ -310,9 +325,6 @@ public final class DistributedQueryRunner
         long start = System.nanoTime();
         ImmutableMap.Builder<String, String> propertiesBuilder = ImmutableMap.<String, String>builder()
                 .put("query.client.timeout", "10m")
-                // Use few threads in tests to preserve resources on CI
-                .put("exchange.http-client.min-threads", "1") // default 8
-                .put("exchange.page-buffer-client.max-callback-threads", "5") // default 25
                 .put("exchange.http-client.idle-timeout", "1h")
                 .put("task.max-index-memory", "16kB") // causes index joins to fault load
                 // Purge finished-task info quickly so per-task stats are not retained, preserving memory on CI.
@@ -323,12 +335,6 @@ public final class DistributedQueryRunner
         if (coordinator) {
             propertiesBuilder.put("node-scheduler.include-coordinator", "true");
             propertiesBuilder.put("join-distribution-type", "PARTITIONED");
-
-            // Use few threads in tests to preserve resources on CI
-            propertiesBuilder.put("catalog-prune.http-client.min-threads", "1"); // default 8
-            propertiesBuilder.put("memory-manager.http-client.min-threads", "1"); // default 8
-            propertiesBuilder.put("scheduler.http-client.min-threads", "1"); // default 8
-            propertiesBuilder.put("worker-info.http-client.min-threads", "1"); // default 8
         }
         HashMap<String, String> properties = new HashMap<>(propertiesBuilder.buildOrThrow());
         properties.putAll(extraProperties);
@@ -354,10 +360,38 @@ public final class DistributedQueryRunner
 
     public void addServers(int nodeCount)
     {
-        for (int i = 0; i < nodeCount; i++) {
-            createNewWorker.accept(Map.of());
-        }
+        startWorkers(nodeCount);
         refreshNodes();
+    }
+
+    private void startWorkers(int count)
+    {
+        if (count <= 0) {
+            return;
+        }
+        if (count == 1) {
+            createNewWorker.accept(Map.of());
+            return;
+        }
+        List<Future<?>> futures;
+        // Closing the executor waits for all worker tasks to finish (and register with closer) before inspecting futures
+        try (ExecutorService executor = newVirtualThreadPerTaskExecutor()) {
+            futures = IntStream.range(0, count)
+                    .<Future<?>>mapToObj(_ -> executor.submit(() -> createNewWorker.accept(Map.of())))
+                    .toList();
+        }
+        for (Future<?> future : futures) {
+            try {
+                future.get();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            catch (ExecutionException e) {
+                throw new RuntimeException(e);
+            }
+        }
     }
 
     public void addCoordinator(Map<String, String> extraProperties)
@@ -594,6 +628,9 @@ public final class DistributedQueryRunner
             spansValid = concurrentQueries.incrementAndGet() == 1;
             try {
                 spanExporter.reset();
+                if (v2DeclineRecorder.isPresent()) {
+                    return v2DeclineRecorder.get().execute(session, sql, () -> trinoClient.execute(session, sql));
+                }
                 return trinoClient.execute(session, sql);
             }
             finally {
@@ -768,12 +805,14 @@ public final class DistributedQueryRunner
         private ImmutableList.Builder<AutoCloseable> extraCloseables = ImmutableList.builder();
         private TestingTrinoClientFactory testingTrinoClientFactory = TestingTrinoClient::new;
         private Optional<String> encoding = Optional.empty();
+        private final Optional<V2DeclineRecorder.Mode> v2Declines;
 
         protected Builder(Session defaultSession)
         {
             this.defaultSession = requireNonNull(defaultSession, "defaultSession is null");
             String tracingEnabled = requireNonNullElse(getenv("TESTS_TRACING_ENABLED"), "false");
             this.withTracing = parseBoolean(tracingEnabled) || tracingEnabled.equals("1");
+            this.v2Declines = V2DeclineRecorder.mode();
         }
 
         @CanIgnoreReturnValue
@@ -991,6 +1030,10 @@ public final class DistributedQueryRunner
                 });
             }
 
+            if (v2Declines.isPresent()) {
+                extraProperties = V2DeclineRecorder.enableV2(extraProperties, coordinatorProperties);
+            }
+
             Optional<FactoryConfiguration> systemAccessControlConfiguration = this.systemAccessControlConfiguration;
             Optional<List<SystemAccessControl>> systemAccessControls = this.systemAccessControls;
             if (systemAccessControlConfiguration.isEmpty() && systemAccessControls.isEmpty()) {
@@ -1009,7 +1052,8 @@ public final class DistributedQueryRunner
                     systemAccessControls,
                     eventListeners,
                     extraCloseables.build(),
-                    testingTrinoClientFactory);
+                    testingTrinoClientFactory,
+                    v2Declines);
             extraCloseables = null;
 
             try {

@@ -121,6 +121,7 @@ import io.trino.server.protocol.ExecutingStatementResource;
 import io.trino.server.protocol.ProtocolQueryFactory;
 import io.trino.server.protocol.QueryInfoUrlFactory;
 import io.trino.server.remotetask.RemoteTaskStats;
+import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
 import io.trino.server.ui.WebUiModule;
 import io.trino.server.ui.WorkerResource;
 import io.trino.spi.VersionEmbedder;
@@ -135,6 +136,7 @@ import io.trino.sql.planner.PlanOptimizers;
 import io.trino.sql.planner.PlanOptimizersFactory;
 import io.trino.sql.planner.RuleStatsRecorder;
 import io.trino.sql.planner.SplitSourceFactory;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
 import io.trino.sql.rewrite.DescribeInputRewrite;
 import io.trino.sql.rewrite.DescribeOutputRewrite;
 import io.trino.sql.rewrite.ExplainRewrite;
@@ -154,6 +156,7 @@ import static com.google.inject.multibindings.Multibinder.newSetBinder;
 import static io.airlift.bootstrap.ClosingBinder.closingBinder;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.concurrent.Threads.threadsNamed;
+import static io.airlift.concurrent.Threads.virtualThreadsNamed;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
@@ -163,6 +166,7 @@ import static io.trino.util.Executors.decorateWithVersion;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
+import static java.util.concurrent.Executors.newThreadPerTaskExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
@@ -348,6 +352,14 @@ public class CoordinatorModule
         // dynamic filtering service
         binder.bind(DynamicFilterService.class).in(Scopes.SINGLETON);
 
+        // runtime constraint payloads, which tasks fetch rather than receive in task updates
+        binder.bind(RuntimeConstraintPayloadStore.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(RuntimeConstraintPayloadStore.class).withGeneratedName();
+        jaxrsBinder(binder).bind(RuntimeConstraintPayloadResource.class);
+
+        // runtime constraint service
+        binder.bind(RuntimeConstraintService.class).in(Scopes.SINGLETON);
+
         // language functions
         binder.bind(LanguageFunctionManager.class).in(Scopes.SINGLETON);
         binder.bind(InitializeLanguageFunctionManager.class).asEagerSingleton();
@@ -388,6 +400,7 @@ public class CoordinatorModule
         jsonCodecBinder(binder).bindJsonCodec(TaskUpdateRequest.class);
         jsonCodecBinder(binder).bindJsonCodec(FailTaskRequest.class);
         jsonCodecBinder(binder).bindJsonCodec(VersionedDynamicFilterDomains.class);
+        jsonCodecBinder(binder).bindJsonCodec(RuntimeConstraintContributionBatch.class);
         binder.bind(RemoteTaskFactory.class).to(HttpRemoteTaskFactory.class).in(Scopes.SINGLETON);
         newExporter(binder).export(RemoteTaskFactory.class).withGeneratedName();
 
@@ -412,9 +425,11 @@ public class CoordinatorModule
                 .toInstance(newSingleThreadScheduledExecutor(threadsNamed("stage-scheduler")));
 
         // query execution
-        binder.bind(QueryExecutionMBean.class).in(Scopes.SINGLETON);
-        newExporter(binder).export(QueryExecutionMBean.class)
-                .as(generator -> generator.generatedNameOf(QueryExecution.class));
+        if (!buildConfigObject(QueryManagerConfig.class).isQueryExecutorVirtualThreadsEnabled()) {
+            binder.bind(QueryExecutionMBean.class).in(Scopes.SINGLETON);
+            newExporter(binder).export(QueryExecutionMBean.class)
+                    .as(generator -> generator.generatedNameOf(QueryExecution.class));
+        }
 
         binder.bind(SplitSourceFactory.class).in(Scopes.SINGLETON);
         binder.bind(SplitSchedulerStats.class).in(Scopes.SINGLETON);
@@ -477,6 +492,9 @@ public class CoordinatorModule
     @QueryExecutorInternal
     public static ExecutorService createQueryExecutor(QueryManagerConfig queryManagerConfig)
     {
+        if (queryManagerConfig.isQueryExecutorVirtualThreadsEnabled()) {
+            return newThreadPerTaskExecutor(virtualThreadsNamed("query-execution#v%s"));
+        }
         ThreadPoolExecutor queryExecutor = new ThreadPoolExecutor(
                 queryManagerConfig.getQueryExecutorPoolSize(),
                 queryManagerConfig.getQueryExecutorPoolSize(),

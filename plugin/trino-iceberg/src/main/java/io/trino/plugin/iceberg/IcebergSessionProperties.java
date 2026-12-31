@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.orc.OrcWriteValidation.OrcWriteValidationMode;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
@@ -43,8 +44,10 @@ import static io.trino.plugin.base.session.PropertyMetadataUtil.durationProperty
 import static io.trino.plugin.base.session.PropertyMetadataUtil.validateMaxDataSize;
 import static io.trino.plugin.base.session.PropertyMetadataUtil.validateMinDataSize;
 import static io.trino.plugin.hive.parquet.ParquetReaderConfig.PARQUET_READER_MAX_SMALL_FILE_THRESHOLD;
+import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_DICTIONARY_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MAX_PAGE_VALUE_COUNT;
+import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_DICTIONARY_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_PAGE_SIZE;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_PAGE_VALUE_COUNT;
 import static io.trino.plugin.hive.parquet.ParquetWriterConfig.PARQUET_WRITER_MIN_ROW_GROUP_ROW_COUNT;
@@ -88,14 +91,19 @@ public final class IcebergSessionProperties
     private static final String PARQUET_SMALL_FILE_THRESHOLD = "parquet_small_file_threshold";
     private static final String PARQUET_IGNORE_STATISTICS = "parquet_ignore_statistics";
     private static final String PARQUET_VECTORIZED_DECODING_ENABLED = "parquet_vectorized_decoding_enabled";
+    static final String PARQUET_PREFETCH_ENABLED = "parquet_prefetch_enabled";
     private static final String PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT = "parquet_writer_row_group_max_row_count";
+    private static final String PARQUET_WRITER_PAGE_INDEX_ENABLED = "parquet_writer_page_index_enabled";
     private static final String PARQUET_WRITER_PAGE_SIZE = "parquet_writer_page_size";
+    private static final String PARQUET_WRITER_DICTIONARY_PAGE_SIZE = "parquet_writer_dictionary_page_size";
     private static final String PARQUET_WRITER_PAGE_VALUE_COUNT = "parquet_writer_page_value_count";
     private static final String PARQUET_WRITER_BATCH_SIZE = "parquet_writer_batch_size";
     private static final String PARQUET_WRITER_DELTA_LENGTH_BYTE_ARRAY_ENCODING_ENABLED = "parquet_writer_delta_length_byte_array_encoding_enabled";
+    private static final String PARQUET_VARIANT_SHREDDING_MODE = "parquet_variant_shredding_mode";
     public static final String DYNAMIC_FILTERING_WAIT_TIMEOUT = "dynamic_filtering_wait_timeout";
     private static final String STATISTICS_ENABLED = "statistics_enabled";
     private static final String PROJECTION_PUSHDOWN_ENABLED = "projection_pushdown_enabled";
+    public static final String AGGREGATION_PUSHDOWN_ENABLED = "aggregation_pushdown_enabled";
     private static final String IDLE_WRITER_MIN_FILE_SIZE = "idle_writer_min_file_size";
     public static final String COLLECT_EXTENDED_STATISTICS_ON_WRITE = "collect_extended_statistics_on_write";
     private static final String HIVE_CATALOG_NAME = "hive_catalog_name";
@@ -265,6 +273,11 @@ public final class IcebergSessionProperties
                         "Enable using Java Vector API for faster decoding of parquet files",
                         parquetReaderConfig.isVectorizedDecodingEnabled(),
                         false))
+                .add(booleanProperty(
+                        PARQUET_PREFETCH_ENABLED,
+                        "Read Parquet column data from object storage ahead of its use",
+                        icebergConfig.isParquetPrefetchEnabled(),
+                        false))
                 .add(integerProperty(
                         PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT,
                         "Parquet: The maximum row count of row groups created by the Parquet writer",
@@ -285,6 +298,20 @@ public final class IcebergSessionProperties
                             validateMinDataSize(PARQUET_WRITER_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MIN_PAGE_SIZE));
                             validateMaxDataSize(PARQUET_WRITER_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MAX_PAGE_SIZE));
                         },
+                        false))
+                .add(dataSizeProperty(
+                        PARQUET_WRITER_DICTIONARY_PAGE_SIZE,
+                        "Parquet: Writer dictionary page size",
+                        parquetWriterConfig.getDictionaryPageSize(),
+                        value -> {
+                            validateMinDataSize(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MIN_DICTIONARY_PAGE_SIZE));
+                            validateMaxDataSize(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MAX_DICTIONARY_PAGE_SIZE));
+                        },
+                        false))
+                .add(booleanProperty(
+                        PARQUET_WRITER_PAGE_INDEX_ENABLED,
+                        "Write Parquet column and offset indexes for data pages",
+                        parquetWriterConfig.isPageIndexEnabled(),
                         false))
                 .add(integerProperty(
                         PARQUET_WRITER_PAGE_VALUE_COUNT,
@@ -308,6 +335,12 @@ public final class IcebergSessionProperties
                         "Parquet: Use DELTA_LENGTH_BYTE_ARRAY encoding for binary and string columns",
                         parquetWriterConfig.isDeltaLengthByteArrayEncodingEnabled(),
                         false))
+                .add(enumProperty(
+                        PARQUET_VARIANT_SHREDDING_MODE,
+                        "Parquet: Shredding of variant columns, which overrides the table property and the catalog default",
+                        VariantShreddingMode.class,
+                        null,
+                        false))
                 .add(durationProperty(
                         DYNAMIC_FILTERING_WAIT_TIMEOUT,
                         "Duration to wait for completion of dynamic filters during split generation",
@@ -320,8 +353,13 @@ public final class IcebergSessionProperties
                         false))
                 .add(booleanProperty(
                         PROJECTION_PUSHDOWN_ENABLED,
-                        "Read only required fields from a row type",
+                        "Read only required fields of ROW and VARIANT columns",
                         icebergConfig.isProjectionPushdownEnabled(),
+                        false))
+                .add(booleanProperty(
+                        AGGREGATION_PUSHDOWN_ENABLED,
+                        "Answer count, min, and max aggregations from table metadata when the file statistics are exact",
+                        icebergConfig.isAggregationPushdownEnabled(),
                         false))
                 .add(dataSizeProperty(
                         IDLE_WRITER_MIN_FILE_SIZE,
@@ -343,7 +381,7 @@ public final class IcebergSessionProperties
                 .add(doubleProperty(
                         MINIMUM_ASSIGNED_SPLIT_WEIGHT,
                         "Minimum assigned split weight",
-                        icebergConfig.getMinimumAssignedSplitWeight(),
+                        icebergConfig.getMinimumAssignedSplitWeight().toDouble(),
                         false))
                 .add(durationProperty(
                         EXPIRE_SNAPSHOTS_MIN_RETENTION,
@@ -468,9 +506,14 @@ public final class IcebergSessionProperties
         return session.getProperty(ORC_STRING_STATISTICS_LIMIT, DataSize.class);
     }
 
+    public static double getOrcWriterValidatePercentage(ConnectorSession session)
+    {
+        return session.getProperty(ORC_WRITER_VALIDATE_PERCENTAGE, Double.class);
+    }
+
     public static boolean isOrcWriterValidate(ConnectorSession session)
     {
-        double percentage = session.getProperty(ORC_WRITER_VALIDATE_PERCENTAGE, Double.class);
+        double percentage = getOrcWriterValidatePercentage(session);
         if (percentage == 0.0) {
             return false;
         }
@@ -545,9 +588,24 @@ public final class IcebergSessionProperties
         return session.getProperty(PARQUET_VECTORIZED_DECODING_ENABLED, Boolean.class);
     }
 
+    public static boolean isParquetPrefetchEnabled(ConnectorSession session)
+    {
+        return session.getProperty(PARQUET_PREFETCH_ENABLED, Boolean.class);
+    }
+
+    public static boolean isParquetWriterPageIndexEnabled(ConnectorSession session)
+    {
+        return session.getProperty(PARQUET_WRITER_PAGE_INDEX_ENABLED, Boolean.class);
+    }
+
     public static DataSize getParquetWriterPageSize(ConnectorSession session)
     {
         return session.getProperty(PARQUET_WRITER_PAGE_SIZE, DataSize.class);
+    }
+
+    public static DataSize getParquetWriterDictionaryPageSize(ConnectorSession session)
+    {
+        return session.getProperty(PARQUET_WRITER_DICTIONARY_PAGE_SIZE, DataSize.class);
     }
 
     public static int getParquetWriterPageValueCount(ConnectorSession session)
@@ -568,6 +626,12 @@ public final class IcebergSessionProperties
     public static boolean getParquetWriterDeltaLengthByteArrayEncodingEnabled(ConnectorSession session)
     {
         return session.getProperty(PARQUET_WRITER_DELTA_LENGTH_BYTE_ARRAY_ENCODING_ENABLED, Boolean.class);
+    }
+
+    /// Returns empty if the mode is not set for the session.
+    public static Optional<VariantShreddingMode> getParquetVariantShreddingMode(ConnectorSession session)
+    {
+        return Optional.ofNullable(session.getProperty(PARQUET_VARIANT_SHREDDING_MODE, VariantShreddingMode.class));
     }
 
     public static boolean useParquetBloomFilter(ConnectorSession session)
@@ -598,6 +662,11 @@ public final class IcebergSessionProperties
     public static boolean isProjectionPushdownEnabled(ConnectorSession session)
     {
         return session.getProperty(PROJECTION_PUSHDOWN_ENABLED, Boolean.class);
+    }
+
+    public static boolean isAggregationPushdownEnabled(ConnectorSession session)
+    {
+        return session.getProperty(AGGREGATION_PUSHDOWN_ENABLED, Boolean.class);
     }
 
     public static long getIdleWriterMinFileSize(ConnectorSession session)

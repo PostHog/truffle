@@ -24,6 +24,8 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.connector.SchemaTablePrefix;
+import io.trino.spi.connector.TableColumnsMetadata;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
 import org.junit.jupiter.api.Test;
@@ -65,6 +67,18 @@ public class TestJmxMetadata
     {
         assertThat(metadata.listTables(SESSION, Optional.of(JMX_SCHEMA_NAME))).contains(RUNTIME_TABLE);
         assertThat(metadata.listTables(SESSION, Optional.of(HISTORY_SCHEMA_NAME))).contains(RUNTIME_HISTORY_TABLE);
+    }
+
+    @Test
+    public void testStreamTableColumnsSkipsMissingTable()
+    {
+        assertThat(metadata.streamTableColumns(SESSION, new SchemaTablePrefix(JMX_SCHEMA_NAME, RUNTIME_TABLE.getTableName())))
+                .toIterable()
+                .extracting(TableColumnsMetadata::getTable)
+                .containsExactly(RUNTIME_TABLE);
+        // the same lookup an unfiltered listing makes for an MBean unregistered after its name was listed
+        assertThat(metadata.streamTableColumns(SESSION, new SchemaTablePrefix(JMX_SCHEMA_NAME, "missing:type=missing"))).isExhausted();
+        assertThat(metadata.streamTableColumns(SESSION, new SchemaTablePrefix(HISTORY_SCHEMA_NAME, "missing:type=missing"))).isExhausted();
     }
 
     @Test
@@ -178,6 +192,6 @@ public class TestJmxMetadata
 
     private static Node createTestingNode(String hostname)
     {
-        return new InternalNode(hostname, URI.create(format("http://%s:8080", hostname)), NodeVersion.UNKNOWN, false);
+        return new InternalNode(hostname, hostname + "-instance", URI.create(format("http://%s:8080", hostname)), NodeVersion.UNKNOWN, false);
     }
 }

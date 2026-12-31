@@ -60,7 +60,7 @@ public class TopNRankingOperator
         private final boolean generateRanking;
         private boolean closed;
         private final FlatHashStrategyCompiler hashStrategyCompiler;
-        private final PageWithPositionComparator comparator;
+        private final PageOrdering ordering;
         private final BlockTypeOperators blockTypeOperators;
         private final Optional<DataSize> maxPartialMemory;
 
@@ -78,7 +78,7 @@ public class TopNRankingOperator
                 int expectedPositions,
                 Optional<DataSize> maxPartialMemory,
                 FlatHashStrategyCompiler hashStrategyCompiler,
-                PageWithPositionComparator comparator,
+                PageOrdering ordering,
                 BlockTypeOperators blockTypeOperators)
         {
             this.operatorId = operatorId;
@@ -96,7 +96,7 @@ public class TopNRankingOperator
             this.generateRanking = !partial;
             this.expectedPositions = expectedPositions;
             this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
-            this.comparator = requireNonNull(comparator, "comparator is null");
+            this.ordering = requireNonNull(ordering, "ordering is null");
             this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
             this.maxPartialMemory = requireNonNull(maxPartialMemory, "maxPartialMemory is null");
         }
@@ -119,7 +119,7 @@ public class TopNRankingOperator
                     expectedPositions,
                     maxPartialMemory,
                     hashStrategyCompiler,
-                    comparator,
+                    ordering,
                     blockTypeOperators);
         }
 
@@ -146,7 +146,7 @@ public class TopNRankingOperator
                     expectedPositions,
                     maxPartialMemory,
                     hashStrategyCompiler,
-                    comparator,
+                    ordering,
                     blockTypeOperators);
         }
     }
@@ -177,7 +177,7 @@ public class TopNRankingOperator
             int expectedPositions,
             Optional<DataSize> maxPartialMemory,
             FlatHashStrategyCompiler hashStrategyCompiler,
-            PageWithPositionComparator comparator,
+            PageOrdering ordering,
             BlockTypeOperators blockTypeOperators)
     {
         requireNonNull(maxPartialMemory, "maxPartialMemory is null");
@@ -207,7 +207,7 @@ public class TopNRankingOperator
                 sortChannels,
                 maxRankingPerPartition,
                 generateRanking,
-                comparator,
+                ordering,
                 blockTypeOperators,
                 groupByChannels,
                 getGroupByHashSupplier(
@@ -244,7 +244,7 @@ public class TopNRankingOperator
             List<Integer> sortChannels,
             int maxRankingPerPartition,
             boolean generateRanking,
-            PageWithPositionComparator comparator,
+            PageOrdering ordering,
             BlockTypeOperators blockTypeOperators,
             int[] groupByChannels,
             Supplier<GroupByHash> groupByHashSupplier)
@@ -252,7 +252,7 @@ public class TopNRankingOperator
         if (rankingType == RankingType.ROW_NUMBER) {
             return () -> new GroupedTopNRowNumberBuilder(
                     sourceTypes,
-                    comparator,
+                    ordering,
                     maxRankingPerPartition,
                     generateRanking,
                     groupByChannels,
@@ -265,7 +265,7 @@ public class TopNRankingOperator
             PageWithPositionEqualsAndHash equalsAndHash = new SimplePageWithPositionEqualsAndHash(sortTypes, sortChannels, blockTypeOperators);
             return () -> new GroupedTopNRankBuilder(
                     sourceTypes,
-                    comparator,
+                    ordering,
                     equalsAndHash,
                     maxRankingPerPartition,
                     generateRanking,
@@ -300,8 +300,29 @@ public class TopNRankingOperator
     @Override
     public boolean needsInput()
     {
-        // still has more input, has not started flushing yet, and has no unfinished work
-        return !finishing && outputIterator == null && !isBuilderFull() && unfinishedWork == null;
+        // still has more input and has not started flushing yet
+        if (finishing || outputIterator != null || isBuilderFull()) {
+            return false;
+        }
+        if (unfinishedWork == null) {
+            return true;
+        }
+        // input resumes while the next operator is blocked and does not take output
+        // the resumed work can start a memory wait after the driver has checked for one
+        return processUnfinishedWork() && operatorContext.isWaitingForMemory().isDone();
+    }
+
+    private boolean processUnfinishedWork()
+    {
+        if (unfinishedWork == null) {
+            return true;
+        }
+        boolean finished = unfinishedWork.process();
+        updateMemoryReservation();
+        if (finished) {
+            unfinishedWork = null;
+        }
+        return finished;
     }
 
     @Override
@@ -326,13 +347,8 @@ public class TopNRankingOperator
     @Override
     public Page getOutput()
     {
-        if (unfinishedWork != null) {
-            boolean finished = unfinishedWork.process();
-            updateMemoryReservation();
-            if (!finished) {
-                return null;
-            }
-            unfinishedWork = null;
+        if (!processUnfinishedWork()) {
+            return null;
         }
 
         if (!finishing && (!partial || !isBuilderFull()) && outputIterator == null) {

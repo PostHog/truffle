@@ -14,7 +14,10 @@
 package io.trino.spi.block;
 
 import io.airlift.slice.DynamicSliceOutput;
+import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
+import io.trino.spi.variant.Variant;
 import it.unimi.dsi.fastutil.Hash.Strategy;
 import it.unimi.dsi.fastutil.objects.Object2LongOpenCustomHashMap;
 import org.junit.jupiter.api.Test;
@@ -128,6 +131,38 @@ final class TestBlockRetainedSizeBreakdown
         checkRetainedSize(block, false);
     }
 
+    @Test
+    public void testVariantBlock()
+    {
+        VariantBlockBuilder blockBuilder = new VariantBlockBuilder(null, EXPECTED_ENTRIES);
+        for (int i = 0; i < EXPECTED_ENTRIES; i++) {
+            blockBuilder.writeEntry(Variant.ofInt(i));
+        }
+        checkRetainedSize(blockBuilder.build(), false);
+    }
+
+    @Test
+    public void testMapBlock()
+    {
+        MapType mapType = new MapType(BIGINT, BIGINT, new TypeOperators());
+        MapBlockBuilder blockBuilder = new MapBlockBuilder(mapType, null, EXPECTED_ENTRIES);
+        for (int i = 0; i < EXPECTED_ENTRIES; i++) {
+            int value = i;
+            blockBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                BIGINT.writeLong(keyBuilder, value);
+                BIGINT.writeLong(valueBuilder, value * 2L);
+            });
+        }
+        MapBlock mapBlock = blockBuilder.buildValueBlock();
+        assertThat(mapBlock.isHashTablesPresent()).isFalse();
+        checkRetainedSize(mapBlock, false);
+
+        // Trigger lazy hash table build and re-verify retained size breakdown
+        assertThat(mapBlock.getMap(0).seekKeyExact(0L)).isEqualTo(0);
+        assertThat(mapBlock.isHashTablesPresent()).isTrue();
+        checkRetainedSize(mapBlock, false);
+    }
+
     private static final class ObjectStrategy
             implements Strategy<Object>
     {
@@ -144,7 +179,7 @@ final class TestBlockRetainedSizeBreakdown
         }
     }
 
-    private static void checkRetainedSize(Block block, boolean getRegionCreateNewObjects)
+    static void checkRetainedSize(Block block, boolean getRegionCreateNewObjects)
     {
         AtomicLong objectSize = new AtomicLong();
         Object2LongOpenCustomHashMap<Object> trackedObjects = new Object2LongOpenCustomHashMap<>(new ObjectStrategy());

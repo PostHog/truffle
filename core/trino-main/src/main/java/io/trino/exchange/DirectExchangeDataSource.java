@@ -51,6 +51,12 @@ public class DirectExchangeDataSource
     }
 
     @Override
+    public void throwIfFailed()
+    {
+        directExchangeClient.throwIfFailed();
+    }
+
+    @Override
     public ListenableFuture<Void> isBlocked()
     {
         return directExchangeClient.isBlocked();
@@ -60,7 +66,7 @@ public class DirectExchangeDataSource
     public void addInput(ExchangeInput input)
     {
         DirectExchangeInput exchangeInput = (DirectExchangeInput) input;
-        directExchangeClient.addLocation(exchangeInput.getTaskId(), URI.create(exchangeInput.getLocation()));
+        directExchangeClient.addLocation(exchangeInput.getTaskId(), URI.create(exchangeInput.getLocation()), exchangeInput.getNodeInstanceId());
     }
 
     @Override

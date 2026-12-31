@@ -75,7 +75,7 @@ public class BenchmarkResourceUsageTimeSeriesRecorder
         {
             ticker = new TestingTicker();
             ticker.increment(System.currentTimeMillis(), TimeUnit.MILLISECONDS);
-            recorder = new ResourceUsageTimeSeriesRecorder(ticker);
+            recorder = new ResourceUsageTimeSeriesRecorder();
             tickerDelay = new int[OPERATIONS];
             cpuTime = new long[OPERATIONS];
             wallTime = new long[OPERATIONS];
@@ -95,7 +95,7 @@ public class BenchmarkResourceUsageTimeSeriesRecorder
         ResourceUsageTimeSeriesRecorder recorder = data.recorder;
         for (int i = 0; i < OPERATIONS; i++) {
             data.ticker.increment(data.tickerDelay[i], TimeUnit.MILLISECONDS);
-            recorder.record(data.wallTime[i], data.cpuTime[i]);
+            recorder.record(data.ticker.read(), data.wallTime[i], data.cpuTime[i]);
         }
         return recorder;
     }
@@ -188,8 +188,7 @@ public class BenchmarkResourceUsageTimeSeriesRecorder
             ImmutableMap.Builder<String, Metric<?>> metricsBuilder = ImmutableMap.<String, Metric<?>>builder().putAll(ImmutableMap.of(
                     "Input rows distribution", new TDigestHistogram(radomTDigest(random)),
                     "CPU time distribution (s)", new TDigestHistogram(radomTDigest(random)),
-                    "Scheduled time distribution (s)", new TDigestHistogram(radomTDigest(random)),
-                    "Blocked time distribution (s)", new TDigestHistogram(radomTDigest(random))));
+                    "Scheduled time distribution (s)", new TDigestHistogram(radomTDigest(random))));
             if (resourceTimeSeries) {
                 metricsBuilder.put("CPU and scheduled time usage over time", randomSnapshot(random, true, true));
             }

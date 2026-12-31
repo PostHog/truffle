@@ -20,11 +20,11 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSourceId;
-import io.trino.parquet.variant.VariantShreddingSchema.ArrayValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectValue;
-import io.trino.parquet.variant.VariantShreddingSchema.PrimitiveValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ShreddedValue;
-import io.trino.parquet.variant.VariantShreddingSchema.TypedValue;
+import io.trino.parquet.variant.VariantGroupLayout.ArrayValue;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectValue;
+import io.trino.parquet.variant.VariantGroupLayout.PrimitiveValue;
+import io.trino.parquet.variant.VariantGroupLayout.ShreddedValue;
+import io.trino.parquet.variant.VariantGroupLayout.TypedValue;
 import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -109,7 +109,7 @@ import static java.util.Objects.requireNonNull;
 
 /// Builds VARIANT values from the columns of a shredded VARIANT group.
 ///
-/// The input is a block of [VariantShreddingSchema#physicalType()], or its columns as
+/// The input is a block of [VariantGroupLayout#physicalType()], or its columns as
 /// [ShreddedVariantColumns]. For each row, the assembler merges `value` and `typed_value`
 /// as the [specification](https://github.com/apache/parquet-format/blob/master/VariantShredding.md)
 /// describes.
@@ -119,7 +119,7 @@ import static java.util.Objects.requireNonNull;
 /// that read the whole variant.
 ///
 /// With [VariantPaths], it builds only the parts of each value that the paths read, from a
-/// schema [pruned][VariantShreddingSchema#prune(VariantPaths)] to those paths. For data
+/// schema [pruned][VariantGroupLayout#prune(VariantPaths)] to those paths. For data
 /// that follows the specification, the result reads the same value or fails with the same
 /// error as the whole value for every path:
 ///
@@ -163,7 +163,7 @@ public final class ShreddedVariantAssembler
     private static final int NEEDS_METADATA = 2;
     private static final byte NULL_HEADER = primitiveHeader(NULL);
 
-    private final VariantShreddingSchema schema;
+    private final VariantGroupLayout schema;
     private final Optional<ValuePlan> prunedPlan;
     private final Slice prunedMetadata;
     private final boolean alwaysNewMetadata;
@@ -173,7 +173,7 @@ public final class ShreddedVariantAssembler
     private final VariantResidualLookup lookup = new VariantResidualLookup();
     private long rowsWithNewMetadata;
 
-    public ShreddedVariantAssembler(VariantShreddingSchema schema, ParquetDataSourceId dataSourceId)
+    public ShreddedVariantAssembler(VariantGroupLayout schema, ParquetDataSourceId dataSourceId)
     {
         this(schema, Optional.empty(), false, dataSourceId);
     }
@@ -182,7 +182,7 @@ public final class ShreddedVariantAssembler
     /// @param paths the parts of the values to build, or empty to build whole values
     /// @param topLevelVariantNullIsSqlNull whether a top-level variant null is read as SQL
     ///         NULL, for writers that store SQL NULL as a variant null
-    public ShreddedVariantAssembler(VariantShreddingSchema schema, Optional<VariantPaths> paths, boolean topLevelVariantNullIsSqlNull, ParquetDataSourceId dataSourceId)
+    public ShreddedVariantAssembler(VariantGroupLayout schema, Optional<VariantPaths> paths, boolean topLevelVariantNullIsSqlNull, ParquetDataSourceId dataSourceId)
     {
         this.schema = requireNonNull(schema, "schema is null");
         requireNonNull(paths, "paths is null");

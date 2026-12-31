@@ -19,6 +19,8 @@ import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
 
 import java.util.Optional;
 
+/// @param columnIndexPredicate the only predicate of the row group, for just the columns that the store has a column index
+///         for. It is empty if there are several predicates, because a row can match any of them.
 public record RowGroupInfo(
         PrunedBlockMetadata prunedBlockMetadata,
         long fileRowOffset,

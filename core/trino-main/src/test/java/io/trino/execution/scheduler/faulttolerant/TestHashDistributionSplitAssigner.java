@@ -66,9 +66,9 @@ public class TestHashDistributionSplitAssigner
     private static final PlanNodeId REPLICATED_1 = new PlanNodeId("replicated-1");
     private static final PlanNodeId REPLICATED_2 = new PlanNodeId("replicated-2");
 
-    private static final InternalNode NODE_1 = new InternalNode("node1", URI.create("http://localhost:8081"), NodeVersion.UNKNOWN, false);
-    private static final InternalNode NODE_2 = new InternalNode("node2", URI.create("http://localhost:8082"), NodeVersion.UNKNOWN, false);
-    private static final InternalNode NODE_3 = new InternalNode("node3", URI.create("http://localhost:8083"), NodeVersion.UNKNOWN, false);
+    private static final InternalNode NODE_1 = new InternalNode("node1", "node1-instance", URI.create("http://localhost:8081"), NodeVersion.UNKNOWN, false);
+    private static final InternalNode NODE_2 = new InternalNode("node2", "node2-instance", URI.create("http://localhost:8082"), NodeVersion.UNKNOWN, false);
+    private static final InternalNode NODE_3 = new InternalNode("node3", "node3-instance", URI.create("http://localhost:8083"), NodeVersion.UNKNOWN, false);
 
     @Test
     public void testEmpty()
@@ -716,9 +716,7 @@ public class TestHashDistributionSplitAssigner
                     partitioningScheme,
                     partitionedSources,
                     sourceDataSizeEstimates,
-                    targetPartitionSizeInBytes,
-                    taskTargetMinCount,
-                    taskTargetMaxCount,
+                    new TaskSizing.Hash(targetPartitionSizeInBytes, taskTargetMinCount, taskTargetMaxCount),
                     splittableSources::contains,
                     mergeAllowed);
             HashDistributionSplitAssigner assigner = new HashDistributionSplitAssigner(
@@ -873,9 +871,7 @@ public class TestHashDistributionSplitAssigner
                     partitioningScheme,
                     partitionedSources,
                     sourceDataSizeEstimates,
-                    targetPartitionSizeInBytes,
-                    targetMinTaskCount,
-                    Integer.MAX_VALUE,
+                    new TaskSizing.Hash(targetPartitionSizeInBytes, targetMinTaskCount, Integer.MAX_VALUE),
                     splittableSources::contains,
                     mergeAllowed);
             Set<PartitionMapping> actualGroups = extractMappings(actual);

@@ -16,18 +16,22 @@ package io.trino.plugin.hoglake;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
 import io.trino.spi.Page;
+import io.trino.spi.PageSortBuffer;
 import io.trino.spi.PageSorter;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.DoubleType;
 import io.trino.spi.type.RealType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 
@@ -49,11 +53,22 @@ class TestHoglakeSorting
         Block repeated = RunLengthEncodedBlock.create(one, 1000);
         Block dictionary = DictionaryBlock.create(1000, one, new int[1000]);
         for (Block input : List.of(repeated, dictionary)) {
-            PageSorter checkingSorter = (_, pages, _, _, _) -> {
-                Block key = pages.getFirst().getBlock(1);
-                assertThat(key.getRetainedSizeInBytes()).isLessThan(20_000);
-                assertThat(key.getPositionCount()).isEqualTo(1000);
-                return pages.iterator();
+            PageSorter checkingSorter = new PageSorter()
+            {
+                @Override
+                public PageSortBuffer createSortBuffer(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders)
+                {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public Iterator<Page> sort(List<Type> types, List<Page> pages, List<Integer> sortChannels, List<SortOrder> sortOrders, int expectedPositions)
+                {
+                    Block key = pages.getFirst().getBlock(1);
+                    assertThat(key.getRetainedSizeInBytes()).isLessThan(20_000);
+                    assertThat(key.getPositionCount()).isEqualTo(1000);
+                    return pages.iterator();
+                }
             };
             HoglakeSorting.sort(
                     checkingSorter,
@@ -66,7 +81,7 @@ class TestHoglakeSorting
     @Test
     void floatingOrderMatchesNativeHoglakeInBothDirections()
     {
-        for (io.trino.spi.type.Type type : List.of(RealType.REAL, DoubleType.DOUBLE)) {
+        for (Type type : List.of(RealType.REAL, DoubleType.DOUBLE)) {
             var key = new HoglakeColumnHandle("k", 1, type, true);
             var tie = new HoglakeColumnHandle("tie", 2, BIGINT, true);
             var values = type.createBlockBuilder(null, 8);

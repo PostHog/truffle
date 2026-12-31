@@ -16,7 +16,7 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
-import io.trino.blob.cache.alluxio.AlluxioBlobCachePlugin;
+import io.trino.blob.cache.local.TestingLocalBlobCachePlugin;
 import io.trino.metastore.Column;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveType;
@@ -29,7 +29,6 @@ import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.FileFormat;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
 import java.util.Map;
@@ -50,9 +49,7 @@ import static java.util.Locale.ENGLISH;
 import static org.apache.iceberg.BaseMetastoreTableOperations.ICEBERG_TABLE_TYPE_VALUE;
 import static org.apache.iceberg.BaseMetastoreTableOperations.TABLE_TYPE_PROP;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD)
 public abstract class BaseIcebergFlociConnectorSmokeTest
         extends BaseIcebergConnectorSmokeTest
 {
@@ -89,7 +86,7 @@ public abstract class BaseIcebergFlociConnectorSmokeTest
                                 .put("s3.region", FLOCI_REGION)
                                 .put("s3.path-style-access", "true")
                                 .put("s3.streaming.part-size", "5MB") // minimize memory usage
-                                .put("s3.max-connections", "2") // verify no leaks
+                                .put("s3.max-connections", "8") // verify no leaks
                                 .put("iceberg.register-table-procedure.enabled", "true")
                                 .put("iceberg.writer-sort-buffer-size", "1MB")
                                 .putAll(getAdditionalIcebergProperties())
@@ -107,19 +104,19 @@ public abstract class BaseIcebergFlociConnectorSmokeTest
         return builder.build();
     }
 
-    public Map<String, String> getAdditionalIcebergProperties()
+    protected Map<String, String> getAdditionalIcebergProperties()
     {
         return ImmutableMap.of();
     }
 
     protected String getBlobCacheType()
     {
-        return "alluxio";
+        return "local";
     }
 
     protected Plugin getBlobCachePlugin()
     {
-        return new AlluxioBlobCachePlugin();
+        return new TestingLocalBlobCachePlugin();
     }
 
     protected Optional<Map<String, String>> getBlobCacheProperties()

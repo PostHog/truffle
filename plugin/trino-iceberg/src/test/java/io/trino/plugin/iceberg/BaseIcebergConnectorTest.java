@@ -13,10 +13,6 @@
  */
 package io.trino.plugin.iceberg;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.json.JsonMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -79,11 +75,15 @@ import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.util.JsonUtil;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import tools.jackson.core.json.JsonFactory;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -136,6 +136,7 @@ import static io.trino.SystemSessionProperties.TASK_MAX_WRITER_COUNT;
 import static io.trino.SystemSessionProperties.TASK_MIN_WRITER_COUNT;
 import static io.trino.SystemSessionProperties.TASK_SCALE_WRITERS_ENABLED;
 import static io.trino.SystemSessionProperties.USE_PREFERRED_WRITE_PARTITIONING;
+import static io.trino.plugin.base.util.JsonUtils.jsonFactoryBuilder;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_GC_DISABLED;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
@@ -154,6 +155,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.TRINO_QUERY_ID_NAME;
 import static io.trino.plugin.iceberg.IcebergUtil.TRINO_USER_NAME;
 import static io.trino.plugin.iceberg.IcebergUtil.getCompressionPropertyName;
 import static io.trino.plugin.iceberg.IcebergUtil.getLatestMetadataLocation;
+import static io.trino.spi.StandardErrorCode.DUPLICATE_COLUMN_NAME;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -201,6 +203,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.offset;
 import static org.assertj.core.api.Fail.fail;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
+import static tools.jackson.core.TokenStreamFactory.Feature.FAIL_ON_SYMBOL_HASH_OVERFLOW;
+import static tools.jackson.core.TokenStreamFactory.Feature.INTERN_PROPERTY_NAMES;
 
 public abstract class BaseIcebergConnectorTest
         extends BaseConnectorTest
@@ -208,6 +213,11 @@ public abstract class BaseIcebergConnectorTest
     private static final DateTimeFormatter SQL_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss");
     private static final String ICEBERG_TIMESTAMP_PRECISION_FAILURE = "Timestamp precision \\(3\\) not supported for Iceberg. Use \"timestamp\\(6\\)\"(?: or \"timestamp\\(9\\)\")? instead";
     private static final Pattern WITH_CLAUSE_EXTRACTOR = Pattern.compile(".*(WITH\\s*\\([^)]*\\))\\s*$", Pattern.DOTALL);
+
+    private static final JsonFactory JSON_FACTORY = jsonFactoryBuilder()
+            .configure(INTERN_PROPERTY_NAMES, false)
+            .configure(FAIL_ON_SYMBOL_HASH_OVERFLOW, false)
+            .build();
 
     protected final IcebergFileFormat format;
     protected final int formatVersion;
@@ -479,6 +489,24 @@ public abstract class BaseIcebergConnectorTest
 
         assertQuery("SELECT part FROM " + tableName, "VALUES cast('NaN' as double)");
         assertQuery("SELECT id FROM " + tableName + " WHERE is_nan(part)", "VALUES 1");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testPartitionedByNegativeZero()
+    {
+        String tableName = "test_partitioned_by_negative_zero" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " WITH(partitioning = ARRAY['real_part', 'double_part']) AS SELECT 1 AS id, real '-0.0' AS real_part, double '-0.0' AS double_part", 1);
+
+        // Dividing by negative zero, unlike positive zero, gives negative infinity
+        assertThat(query("SELECT 1 / real_part, 1 / double_part FROM " + tableName))
+                .matches("VALUES (real '-Infinity', double '-Infinity')");
+        assertQuery("SELECT id FROM " + tableName + " WHERE real_part = 0 AND double_part = 0", "VALUES 1");
+
+        assertUpdate("INSERT INTO " + tableName + " VALUES (2, real '-0.0', double '-0.0')", 1);
+        assertUpdate("DELETE FROM " + tableName + " WHERE id = 1", 1);
+        assertQuery("SELECT id FROM " + tableName, "VALUES 2");
 
         assertUpdate("DROP TABLE " + tableName);
     }
@@ -2248,10 +2276,17 @@ public abstract class BaseIcebergConnectorTest
         assertQueryFails("CREATE TABLE " + tableName + " AS SELECT cast(NULL AS row(a row(x int, \"X\" int))) col", "Field name 'x' specified more than once");
 
         try (TestTable table = newTrinoTable("test_duplicated_field_names_", "(id int)")) {
-            assertQueryFails("ALTER TABLE " + table.getName() + " ADD COLUMN col row(x int, \"X\" int)", ".* Field name 'x' specified more than once");
+            assertThat(query("ALTER TABLE " + table.getName() + " ADD COLUMN col row(x int, \"X\" int)"))
+                    .failure()
+                    .hasErrorCode(DUPLICATE_COLUMN_NAME)
+                    .hasMessage("Field name 'x' specified more than once");
 
             assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN col row(\"X\" int)");
             assertQueryFails("ALTER TABLE " + table.getName() + " ADD COLUMN col.x int", "line 1:1: Field 'x' already exists");
+            assertThat(query("ALTER TABLE " + table.getName() + " ADD COLUMN col.y row(x int, \"X\" int)"))
+                    .failure()
+                    .hasErrorCode(DUPLICATE_COLUMN_NAME)
+                    .hasMessage("Field name 'x' specified more than once");
 
             assertQueryFails("ALTER TABLE " + table.getName() + " ALTER COLUMN col SET DATA TYPE row(x int, \"X\" int)", "Field name 'x' specified more than once");
         }
@@ -3968,6 +4003,25 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testTruncateVarcharStrictRange()
+    {
+        assertUpdate("CREATE TABLE test_truncate_varchar_strict_range (d VARCHAR, b BIGINT) WITH (partitioning = ARRAY['truncate(d, 30)'])");
+        assertUpdate("INSERT INTO test_truncate_varchar_strict_range VALUES ('abcdefghijklmnopqrst', 1), ('abcdefghijklmnopqrstu', 2), ('x', 3)", 3);
+
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d > 'abcdefghijklmnopqrst'"))
+                .isNotFullyPushedDown(FilterNode.class)
+                .matches("VALUES BIGINT '2', BIGINT '3'");
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d < 'abcdefghijklmnopqrstu'"))
+                .isNotFullyPushedDown(FilterNode.class)
+                .matches("VALUES BIGINT '1'");
+        assertThat(query("SELECT b FROM test_truncate_varchar_strict_range WHERE d <= 'abcdefghijklmnopqrst'"))
+                .isFullyPushedDown()
+                .matches("VALUES BIGINT '1'");
+
+        assertUpdate("DROP TABLE test_truncate_varchar_strict_range");
+    }
+
+    @Test
     public void testTruncateTextTransform()
     {
         assertUpdate("CREATE TABLE test_truncate_text_transform (d VARCHAR, b BIGINT) WITH (partitioning = ARRAY['truncate(d, 2)'])");
@@ -4039,7 +4093,7 @@ public abstract class BaseIcebergConnectorTest
         testTruncateIntegerTransform("bigint");
     }
 
-    public void testTruncateIntegerTransform(String dataType)
+    private void testTruncateIntegerTransform(String dataType)
     {
         String table = format("test_truncate_%s_transform", dataType);
         assertUpdate(format("CREATE TABLE %s (d %s, b BIGINT) WITH (partitioning = ARRAY['truncate(d, 10)'])", table, dataType));
@@ -4412,6 +4466,21 @@ public abstract class BaseIcebergConnectorTest
         assertQuery("SELECT sum(col2) FROM test_metadata_delete_simple", "SELECT 701");
         assertQuery("SELECT count(*) FROM \"test_metadata_delete_simple$partitions\"", "SELECT 2");
         assertUpdate("DROP TABLE test_metadata_delete_simple");
+    }
+
+    @Test
+    void testPartitionPredicateExcludesNullPartition()
+    {
+        try (TestTable table = newTrinoTable("test_null_partition_predicate", "(id integer, region varchar) WITH (partitioning = ARRAY['region'])", ImmutableList.of("1, 'EU'", "2, 'US'", "3, NULL"))) {
+            assertQuery("SELECT id FROM " + table.getName() + " WHERE region <> 'US'", "VALUES 1");
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE region <> 'US'", 1);
+            assertQuery("SELECT id FROM " + table.getName(), "VALUES 2, 3");
+        }
+        try (TestTable table = newTrinoTable("test_null_partition_predicate", "(id integer, ts timestamp(6) with time zone) WITH (partitioning = ARRAY['day(ts)'])", ImmutableList.of("1, TIMESTAMP '2024-06-01 10:00 UTC'", "2, TIMESTAMP '2023-01-01 10:00 UTC'", "3, NULL"))) {
+            assertQuery("SELECT id FROM " + table.getName() + " WHERE ts < TIMESTAMP '2024-01-01 00:00 UTC'", "VALUES 2");
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE ts < TIMESTAMP '2024-01-01 00:00 UTC'", 1);
+            assertQuery("SELECT id FROM " + table.getName(), "VALUES 1, 3");
+        }
     }
 
     @Test
@@ -5270,8 +5339,10 @@ public abstract class BaseIcebergConnectorTest
         assertUpdate("DELETE FROM test_metadata_optimization WHERE b = 6", 1);
         assertQuery(session, "SELECT DISTINCT b FROM test_metadata_optimization", "VALUES (9)");
 
-        // TODO: assert behavior after deleting the last row of a partition, once row-level deletes are supported.
-        // i.e. a query like 'DELETE FROM test_metadata_optimization WHERE b = 6 AND a = 5'
+        // Assert behavior after deleting the last row of a partition with a row-level delete
+        assertUpdate("INSERT INTO test_metadata_optimization VALUES (11, 12, 13), (14, 12, 15)", 2);
+        assertUpdate("DELETE FROM test_metadata_optimization WHERE b = 12 AND a = 11", 1);
+        assertQuery(session, "SELECT DISTINCT b, c FROM test_metadata_optimization", "VALUES (9, 10), (12, 15)");
 
         assertUpdate("DROP TABLE test_metadata_optimization");
     }
@@ -5505,6 +5576,38 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testSplitPruningForFilterThroughProjection()
+    {
+        // The derived table carries its own WHERE clause, so the constraint is derived through both
+        // the projection and the residual filter the connector cannot fully enforce. Primary
+        // coverage is in TestDeriveTableScanConstraintThroughProject.
+        String tableName = "test_split_pruning_through_projection";
+
+        assertUpdate("DROP TABLE IF EXISTS " + tableName);
+
+        assertUpdate("CREATE TABLE " + tableName + " (id BIGINT, part INTEGER) WITH (partitioning = ARRAY['part'])");
+        assertUpdate("INSERT INTO " + tableName + " VALUES (1, 10), (2, 20), (3, 30), (4, 40)", 4);
+
+        verifySplitCount("SELECT * FROM (SELECT id, CAST(part AS bigint) AS p FROM " + tableName + " WHERE id IS NOT NULL)" +
+                " WHERE p BETWEEN 5 AND 15 OR p BETWEEN 25 AND 35", 2);
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testSplitPruningOnDataColumnForFilterThroughProjection()
+    {
+        try (TestTable table = newTrinoTable("test_split_pruning_data_column_through_projection", "(a integer, b integer)")) {
+            for (int a : List.of(1, 2, 5, 10)) {
+                assertUpdate("INSERT INTO " + table.getName() + " VALUES (" + a + ", 1)", 1);
+            }
+            int expectedSplitCount = supportsIcebergFileStatistics("integer") ? 2 : 4;
+            verifySplitCount("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + ") WHERE e = 2 OR e BETWEEN 4 AND 7", expectedSplitCount);
+            verifySplitCount("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE b > 0) WHERE e = 2 OR e BETWEEN 4 AND 7", expectedSplitCount);
+        }
+    }
+
+    @Test
     public void testAllAvailableTypes()
     {
         assertUpdate("CREATE TABLE test_all_types (" +
@@ -5624,7 +5727,7 @@ public abstract class BaseIcebergConnectorTest
                             "  ('a_timestamp', NULL, 1e0, 0.5e0, NULL, " + (format == ORC ? "'2021-07-24 03:43:57.987000', '2021-07-24 03:43:57.987999'" : "'2021-07-24 03:43:57.987654', '2021-07-24 03:43:57.987654'") + "), " +
                             "  ('a_timestamptz', NULL, 1e0, 0.5e0, NULL, '2021-07-24 04:43:57.987 UTC', '2021-07-24 04:43:57.987 UTC'), " +
                             "  ('a_uuid', NULL, 1e0, 0.5e0, NULL, NULL, NULL), " +
-                            "  ('a_variant', NULL, NULL, " + (format == ORC ? "0.5e0" : "NULL") + ", NULL, NULL, NULL), " +
+                            "  ('a_variant', NULL, NULL, 0.5e0, NULL, NULL, NULL), " +
                             "  ('a_row', NULL, NULL, " + (format == ORC ? "0.5" : "NULL") + ", NULL, NULL, NULL), " +
                             "  ('an_array', NULL, NULL, " + (format == ORC ? "0.5" : "NULL") + ", NULL, NULL, NULL), " +
                             "  ('a_map', NULL, NULL, " + (format == ORC ? "0.5" : "NULL") + ", NULL, NULL, NULL), " +
@@ -5675,7 +5778,7 @@ public abstract class BaseIcebergConnectorTest
                             "  ('a_timestamp', NULL, 1e0, 0.5e0, NULL, " + (format == ORC ? "'2021-07-24 03:43:57.987000', '2021-07-24 03:43:57.987999'" : "'2021-07-24 03:43:57.987654', '2021-07-24 03:43:57.987654'") + "), " +
                             "  ('a_timestamptz', NULL, 1e0, 0.5e0, NULL, '2021-07-24 04:43:57.987 UTC', '2021-07-24 04:43:57.987 UTC'), " +
                             "  ('a_uuid', NULL, 1e0, 0.5e0, NULL, NULL, NULL), " +
-                            "  ('a_variant', NULL, NULL, " + (format == ORC ? "0.5e0" : "NULL") + ", NULL, NULL, NULL), " +
+                            "  ('a_variant', NULL, NULL, 0.5e0, NULL, NULL, NULL), " +
                             "  ('a_row', NULL, NULL, " + (format == ORC ? "0.5" : "NULL") + ", NULL, NULL, NULL), " +
                             "  ('an_array', NULL, NULL, " + (format == ORC ? "0.5" : "NULL") + ", NULL, NULL, NULL), " +
                             "  ('a_map', NULL, NULL, " + (format == ORC ? "0.5" : "NULL") + ", NULL, NULL, NULL), " +
@@ -5987,30 +6090,35 @@ public abstract class BaseIcebergConnectorTest
     @Test
     public void testSplitPruningForFilterOnNonPartitionColumn()
     {
-        for (DataMappingTestSetup testSetup : testDataMappingSmokeTestDataProvider()) {
-            if (testSetup.isUnsupportedType()) {
-                return;
-            }
-            try (TestTable table = newTrinoTable("test_split_pruning_non_partitioned", "(row_id int, col " + testSetup.getTrinoTypeName() + ")")) {
-                String tableName = table.getName();
+        WideDataMappingTable wideTable = createWideDataMappingTable();
+        try (TestTable table = newTrinoTable("test_split_pruning_non_partitioned", "(row_id int, " + wideTable.columns() + ")")) {
+            String tableName = table.getName();
+            // Insert separately to ensure two files with one value each
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, " + wideTable.sampleValues() + ")", 1);
+            assertUpdate("INSERT INTO " + tableName + " VALUES (2, " + wideTable.highValues() + ")", 1);
+            assertQuery("select count(*) from \"" + tableName + "$files\"", "VALUES 2");
+            verifySplitCount("SELECT row_id FROM " + tableName, 2);
+
+            List<DataMappingTestSetup> setups = wideTable.setups();
+            for (int i = 0; i < setups.size(); i++) {
+                DataMappingTestSetup testSetup = setups.get(i);
+                String typeName = testSetup.getTrinoTypeName();
+                String column = "col_" + i;
                 String sampleValue = testSetup.getSampleValueLiteral();
                 String highValue = testSetup.getHighValueLiteral();
-                // Insert separately to ensure two files with one value each
-                assertUpdate("INSERT INTO " + tableName + " VALUES (1, " + sampleValue + ")", 1);
-                assertUpdate("INSERT INTO " + tableName + " VALUES (2, " + highValue + ")", 1);
-                assertQuery("select count(*) from \"" + tableName + "$files\"", "VALUES 2");
 
-                int expectedSplitCount = supportsIcebergFileStatistics(testSetup.getTrinoTypeName()) ? 1 : 2;
-                verifySplitCount("SELECT row_id FROM " + tableName, 2);
-                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE col = " + sampleValue, expectedSplitCount);
-                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE col = " + highValue, expectedSplitCount);
+                int expectedSplitCount = supportsIcebergFileStatistics(typeName) ? 1 : 2;
+                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE " + column + " = " + sampleValue, expectedSplitCount, typeName + ": = " + sampleValue);
+                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE " + column + " = " + highValue, expectedSplitCount, typeName + ": = " + highValue);
 
                 // ORC max timestamp statistics are truncated to millisecond precision and then appended with 999 microseconds.
                 // Therefore, sampleValue and highValue are within the max timestamp & there will be 2 splits.
-                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE col > " + sampleValue,
-                        (format == ORC && testSetup.getTrinoTypeName().contains("timestamp") ? 2 : expectedSplitCount));
-                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE col < " + highValue,
-                        (format == ORC && testSetup.getTrinoTypeName().contains("timestamp(6)") ? 2 : expectedSplitCount));
+                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE " + column + " > " + sampleValue,
+                        (format == ORC && typeName.contains("timestamp") ? 2 : expectedSplitCount),
+                        typeName + ": > " + sampleValue);
+                verifySplitCount("SELECT row_id FROM " + tableName + " WHERE " + column + " < " + highValue,
+                        (format == ORC && typeName.contains("timestamp(6)") ? 2 : expectedSplitCount),
+                        typeName + ": < " + highValue);
             }
         }
     }
@@ -6049,28 +6157,50 @@ public abstract class BaseIcebergConnectorTest
     @Test
     public void testSplitPruningFromDataFileStatistics()
     {
-        for (DataMappingTestSetup testSetup : testDataMappingSmokeTestDataProvider()) {
-            if (testSetup.isUnsupportedType()) {
-                return;
-            }
-            try (TestTable table = newTrinoTable(
-                    "test_split_pruning_data_file_statistics",
-                    // Random double is needed to make sure rows are different. Otherwise compression may deduplicate rows, resulting in only one row group
-                    "(col " + testSetup.getTrinoTypeName() + ", r double) WITH (parquet_writer_row_group_size = '256B')")) {
-                String tableName = table.getName();
-                String values =
-                        Stream.concat(
-                                        nCopies(100, testSetup.getSampleValueLiteral()).stream(),
-                                        nCopies(100, testSetup.getHighValueLiteral()).stream())
-                                .map(value -> "(" + value + ", rand())")
-                                .collect(joining(", "));
-                assertUpdate(withSmallRowGroups(getSession()), "INSERT INTO " + tableName + " VALUES " + values, 200);
+        WideDataMappingTable wideTable = createWideDataMappingTable();
+        try (TestTable table = newTrinoTable(
+                "test_split_pruning_data_file_statistics",
+                // Random double is needed to make sure rows are different. Otherwise compression may deduplicate rows, resulting in only one row group
+                "(" + wideTable.columns() + ", r double) WITH (parquet_writer_row_group_size = '256B')")) {
+            String tableName = table.getName();
+            String values =
+                    Stream.concat(
+                                    nCopies(100, wideTable.sampleValues()).stream(),
+                                    nCopies(100, wideTable.highValues()).stream())
+                            .map(row -> "(" + row + ", rand())")
+                            .collect(joining(", "));
+            assertUpdate(withSmallRowGroups(getSession()), "INSERT INTO " + tableName + " VALUES " + values, 200);
 
-                String query = "SELECT * FROM " + tableName + " WHERE col = " + testSetup.getSampleValueLiteral();
-                verifyPredicatePushdownDataRead(query, supportsRowGroupStatistics(testSetup.getTrinoTypeName()));
+            List<DataMappingTestSetup> setups = wideTable.setups();
+            for (int i = 0; i < setups.size(); i++) {
+                DataMappingTestSetup testSetup = setups.get(i);
+                String typeName = testSetup.getTrinoTypeName();
+                String column = "col_" + i;
+                String sampleValue = testSetup.getSampleValueLiteral();
+                String query = "SELECT " + column + ", r FROM " + tableName + " WHERE " + column + " = " + sampleValue;
+                verifyPredicatePushdownDataRead(query, supportsRowGroupStatistics(typeName), typeName + ": = " + sampleValue);
             }
         }
     }
+
+    private WideDataMappingTable createWideDataMappingTable()
+    {
+        List<DataMappingTestSetup> setups = testDataMappingSmokeTestDataProvider().stream()
+                .filter(testSetup -> !testSetup.isUnsupportedType())
+                .collect(toImmutableList());
+        String columns = IntStream.range(0, setups.size())
+                .mapToObj(i -> format("col_%d %s", i, setups.get(i).getTrinoTypeName()))
+                .collect(joining(", "));
+        String sampleValues = setups.stream()
+                .map(DataMappingTestSetup::getSampleValueLiteral)
+                .collect(joining(", "));
+        String highValues = setups.stream()
+                .map(DataMappingTestSetup::getHighValueLiteral)
+                .collect(joining(", "));
+        return new WideDataMappingTable(setups, columns, sampleValues, highValues);
+    }
+
+    private record WideDataMappingTable(List<DataMappingTestSetup> setups, String columns, String sampleValues, String highValues) {}
 
     protected abstract boolean supportsRowGroupStatistics(String typeName);
 
@@ -6092,25 +6222,35 @@ public abstract class BaseIcebergConnectorTest
 
     private void verifySplitCount(String query, int expectedSplitCount)
     {
-        MaterializedResultWithPlan selectAllPartitionsResult = getDistributedQueryRunner().executeWithPlan(getSession(), query);
-        assertEqualsIgnoreOrder(selectAllPartitionsResult.result().getMaterializedRows(), computeActual(withoutPredicatePushdown(getSession()), query).getMaterializedRows());
-        verifySplitCount(selectAllPartitionsResult.queryId(), expectedSplitCount);
+        verifySplitCount(query, expectedSplitCount, query);
     }
 
-    private void verifyPredicatePushdownDataRead(@Language("SQL") String query, boolean supportsPushdown)
+    private void verifySplitCount(String query, int expectedSplitCount, String description)
+    {
+        MaterializedResultWithPlan selectAllPartitionsResult = getDistributedQueryRunner().executeWithPlan(getSession(), query);
+        assertEqualsIgnoreOrder(selectAllPartitionsResult.result().getMaterializedRows(), computeActual(withoutPredicatePushdown(getSession()), query).getMaterializedRows());
+        verifySplitCount(selectAllPartitionsResult.queryId(), expectedSplitCount, description);
+    }
+
+    private void verifyPredicatePushdownDataRead(@Language("SQL") String query, boolean supportsPushdown, String description)
     {
         MaterializedResultWithPlan resultWithPredicatePushdown = getDistributedQueryRunner().executeWithPlan(getSession(), query);
         MaterializedResultWithPlan resultWithoutPredicatePushdown = getDistributedQueryRunner().executeWithPlan(
                 withoutPredicatePushdown(getSession()),
                 query);
+        assertEqualsIgnoreOrder(
+                resultWithPredicatePushdown.result().getMaterializedRows(),
+                resultWithoutPredicatePushdown.result().getMaterializedRows());
 
-        DataSize withPushdownDataSize = getOperatorStats(resultWithPredicatePushdown.queryId()).getInputDataSize();
-        DataSize withoutPushdownDataSize = getOperatorStats(resultWithoutPredicatePushdown.queryId()).getInputDataSize();
+        // Positions are compared rather than data size, because without pushdown the engine skips loading
+        // the columns of a row group that the page value bounds prove to have no matching rows
+        long withPushdownPositions = getOperatorStats(resultWithPredicatePushdown.queryId()).getInputPositions();
+        long withoutPushdownPositions = getOperatorStats(resultWithoutPredicatePushdown.queryId()).getInputPositions();
         if (supportsPushdown) {
-            assertThat(withPushdownDataSize).isLessThan(withoutPushdownDataSize);
+            assertThat(withPushdownPositions).as("%s", description).isLessThan(withoutPushdownPositions);
         }
         else {
-            assertThat(withPushdownDataSize).isEqualTo(withoutPushdownDataSize);
+            assertThat(withPushdownPositions).as("%s", description).isEqualTo(withoutPushdownPositions);
         }
     }
 
@@ -6123,18 +6263,23 @@ public abstract class BaseIcebergConnectorTest
 
     private void verifySplitCount(QueryId queryId, long expectedSplitCount)
     {
+        verifySplitCount(queryId, expectedSplitCount, queryId.toString());
+    }
+
+    private void verifySplitCount(QueryId queryId, long expectedSplitCount, String description)
+    {
         checkArgument(expectedSplitCount >= 0);
         OperatorStats operatorStats = getOperatorStats(queryId);
         if (expectedSplitCount > 0) {
-            assertThat(operatorStats.getTotalDrivers()).isEqualTo(expectedSplitCount);
-            assertThat(operatorStats.getPhysicalInputPositions()).isGreaterThan(0);
-            assertThat(operatorStats.getPhysicalInputReadTime().getValue()).isGreaterThan(0);
+            assertThat(operatorStats.getTotalDrivers()).as("%s", description).isEqualTo(expectedSplitCount);
+            assertThat(operatorStats.getPhysicalInputPositions()).as("%s", description).isGreaterThan(0);
+            assertThat(operatorStats.getPhysicalInputReadTime().getValue()).as("%s", description).isGreaterThan(0);
         }
         else {
             // expectedSplitCount == 0
-            assertThat(operatorStats.getTotalDrivers()).isEqualTo(1);
-            assertThat(operatorStats.getPhysicalInputPositions()).isEqualTo(0);
-            assertThat(operatorStats.getPhysicalInputReadTime().toMillis()).isEqualTo(0);
+            assertThat(operatorStats.getTotalDrivers()).as("%s", description).isEqualTo(1);
+            assertThat(operatorStats.getPhysicalInputPositions()).as("%s", description).isEqualTo(0);
+            assertThat(operatorStats.getPhysicalInputReadTime().toMillis()).as("%s", description).isEqualTo(0);
         }
     }
 
@@ -6225,6 +6370,162 @@ public abstract class BaseIcebergConnectorTest
         try (TestTable table = newTrinoTable("test_projection_between_symmetric", "(value integer, bounds row(low integer, high integer))")) {
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (5, ROW(0, 10)), (5, ROW(10, 0)), (20, ROW(0, 10))", 3);
             assertQuery("SELECT value + 1 BETWEEN SYMMETRIC bounds.low AND bounds.high FROM " + table.getName(), "VALUES true, true, false");
+        }
+    }
+
+    @Test
+    public void testProjectionPushdownWithOverlappingNestedFields()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_projection_pushdown_overlapping_",
+                "(id INT, a ROW(b INT, c ROW(d INT, e VARCHAR, f ROW(g INT, h INT)), i INT))",
+                ImmutableList.of(
+                        "1, ROW(2, ROW(3, 'x', ROW(4, 5)), 6)",
+                        "11, ROW(12, ROW(13, 'y', NULL), 16)",
+                        "21, NULL"))) {
+            // Fields of one row in an order different from the declared order
+            assertThat(query("SELECT a.i, a.c.f.h, a.c.d, id, a.b FROM " + table.getName()))
+                    .matches("VALUES (6, 5, 3, 1, 2), (16, NULL, 13, 11, 12), (NULL, NULL, NULL, 21, NULL)");
+            // A nested field together with the row fields that contain it
+            assertThat(query("SELECT a.c.f.g, CAST(a.c AS JSON), a.i, CAST(a AS JSON) FROM " + table.getName() + " WHERE a.c.e = 'x'"))
+                    .matches("VALUES (4, JSON '{\"d\":3,\"e\":\"x\",\"f\":{\"g\":4,\"h\":5}}', 6, JSON '{\"b\":2,\"c\":{\"d\":3,\"e\":\"x\",\"f\":{\"g\":4,\"h\":5}},\"i\":6}')");
+            assertThat(query("SELECT a.c.f.h, a.c.f, a.c.e FROM " + table.getName() + " WHERE a.c.d = 3"))
+                    .matches("VALUES (5, CAST(ROW(4, 5) AS ROW(g INT, h INT)), VARCHAR 'x')");
+            // The filter reads a field the output drops
+            assertThat(query("SELECT a.i, a.c.f.g FROM " + table.getName() + " WHERE a.c.d = 3 AND a.b = 2"))
+                    .matches("VALUES (6, 4)");
+            // Nested fields of a table with row-level deletes
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE a.c.d = 3", 1);
+            assertThat(query("SELECT a.c.e, a.i, a.c.d FROM " + table.getName()))
+                    .matches("VALUES (VARCHAR 'y', 16, 13), (NULL, NULL, NULL)");
+        }
+    }
+
+    @Test
+    public void testProjectionPushdownWithNestedSchemaEvolution()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_projection_pushdown_evolution_",
+                "(id INT, a ROW(b INT, c ROW(d INT, e VARCHAR), f VARCHAR))",
+                ImmutableList.of("1, ROW(10, ROW(100, 'x'), 'k1')"))) {
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN a.g INT");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN a.c.h INT");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, ROW(20, ROW(200, 'y', 2000), 'k2', 2))", 1);
+            // Added fields together with fields of the first file
+            assertQuery("SELECT id, a.g, a.c.h, a.b, a.c.d FROM " + table.getName(), "VALUES (1, NULL, NULL, 10, 100), (2, 2, 2000, 20, 200)");
+            assertQuery("SELECT a.c.d, a.f FROM " + table.getName() + " WHERE a.g IS NULL AND a.c.h IS NULL", "VALUES (100, 'k1')");
+
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN a.f TO renamed");
+            assertUpdate("ALTER TABLE " + table.getName() + " ALTER COLUMN a.b SET DATA TYPE BIGINT");
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN a.c.e");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN a.c.e VARCHAR");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, ROW(30, ROW(300, 3000, 'z'), 'k3', 3))", 1);
+            // Renamed, widened and re-added fields
+            assertQuery(
+                    "SELECT id, a.renamed, a.b, a.c.e, a.c.d FROM " + table.getName(),
+                    "VALUES (1, 'k1', 10, NULL, 100), (2, 'k2', 20, NULL, 200), (3, 'k3', 30, 'z', 300)");
+            assertQuery("SELECT a.c.e, a.g, a.c.h FROM " + table.getName() + " WHERE a.renamed <> 'k1' AND a.b >= 20", "VALUES (NULL, 2, 2000), ('z', 3, 3000)");
+            // The whole row together with its fields
+            assertThat(query("SELECT a.c.e, CAST(a AS JSON), a.g FROM " + table.getName() + " WHERE a.c.d = 300"))
+                    .matches("VALUES (VARCHAR 'z', JSON '{\"b\":30,\"c\":{\"d\":300,\"h\":3000,\"e\":\"z\"},\"renamed\":\"k3\",\"g\":3}', 3)");
+        }
+    }
+
+    @Test
+    public void testProjectionPushdownWithNestedFieldsTimeTravel()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_projection_pushdown_time_travel_",
+                "(id INT, a ROW(b INT, c ROW(d INT, e VARCHAR), f VARCHAR))",
+                ImmutableList.of("1, ROW(10, ROW(100, 'x'), 'k1')"))) {
+            long firstSnapshotId = getCurrentSnapshotId(table.getName());
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN a.b");
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN a.f TO renamed");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN a.c.g INT");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, ROW(ROW(200, 'y', 2000), 'k2'))", 1);
+            long secondSnapshotId = getCurrentSnapshotId(table.getName());
+
+            // The first snapshot is read with its own fields
+            assertQuery("SELECT id, a.f, a.b, a.c.e, a.c.d FROM " + table.getName() + " FOR VERSION AS OF " + firstSnapshotId, "VALUES (1, 'k1', 10, 'x', 100)");
+            assertQuery("SELECT a.c.d, a.b FROM " + table.getName() + " FOR VERSION AS OF " + firstSnapshotId + " WHERE a.f = 'k1' AND a.c.e = 'x'", "VALUES (100, 10)");
+            assertQuery(
+                    "SELECT id, a.renamed, a.c.g, a.c.d FROM " + table.getName() + " FOR VERSION AS OF " + secondSnapshotId,
+                    "VALUES (1, 'k1', NULL, 100), (2, 'k2', 2000, 200)");
+            // Both snapshots in one query
+            assertQuery(
+                    "SELECT new.id, old.a.b, new.a.c.g, old.a.c.d, new.a.renamed " +
+                            "FROM " + table.getName() + " FOR VERSION AS OF " + firstSnapshotId + " old " +
+                            "JOIN " + table.getName() + " new ON old.a.c.d = new.a.c.d",
+                    "VALUES (1, 10, NULL, 100, 'k1')");
+        }
+    }
+
+    @Test
+    public void testProjectionPushdownWithNestedPartitionField()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_projection_pushdown_nested_partition_",
+                "(id INT, a ROW(b INT, part VARCHAR, c ROW(d INT, inner_part INT, e VARCHAR))) WITH (partitioning = ARRAY['\"a.part\"', '\"a.c.inner_part\"'])",
+                ImmutableList.of(
+                        "1, ROW(10, 'p1', ROW(100, 1000, 'x'))",
+                        "2, ROW(20, 'p2', ROW(200, 2000, 'y'))",
+                        "3, ROW(30, 'p1', ROW(300, NULL, 'z'))"))) {
+            // Partition fields together with fields read from the file
+            assertQuery(
+                    "SELECT a.part, a.b, a.c.inner_part, id, a.c.e FROM " + table.getName(),
+                    "VALUES ('p1', 10, 1000, 1, 'x'), ('p2', 20, 2000, 2, 'y'), ('p1', 30, NULL, 3, 'z')");
+            assertQuery("SELECT a.c.d, a.part FROM " + table.getName() + " WHERE a.part = 'p1' AND a.b > 10", "VALUES (300, 'p1')");
+            assertQuery("SELECT a.b, a.c.e FROM " + table.getName() + " WHERE a.c.inner_part = 2000", "VALUES (20, 'y')");
+            // A partition field together with the rows that contain it
+            assertThat(query("SELECT a.c.inner_part, CAST(a.c AS JSON), a.part, CAST(a AS JSON) FROM " + table.getName() + " WHERE a.c.d = 100"))
+                    .matches("VALUES (1000, JSON '{\"d\":100,\"inner_part\":1000,\"e\":\"x\"}', VARCHAR 'p1', JSON '{\"b\":10,\"part\":\"p1\",\"c\":{\"d\":100,\"inner_part\":1000,\"e\":\"x\"}}')");
+            // Nested fields of a partitioned table with row-level deletes
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE a.c.d = 100", 1);
+            assertQuery("SELECT a.part, a.c.e, a.b FROM " + table.getName(), "VALUES ('p2', 'y', 20), ('p1', 'z', 30)");
+        }
+    }
+
+    @Test
+    public void testReadArrayOfRowsWithoutReadableFields()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_array_of_rows_without_readable_fields_",
+                "(id INT, " +
+                        "items ARRAY(ROW(x INT)), " +
+                        "array_first ROW(items ARRAY(ROW(x INT)), id INT, unused INT), " +
+                        "array_last ROW(id INT, items ARRAY(ROW(x INT))))")) {
+            assertUpdate(
+                    "INSERT INTO " + table.getName() + " VALUES " +
+                            "(1, NULL, ROW(NULL, 42, 0), ROW(42, NULL)), " +
+                            "(2, ARRAY[ROW(7), ROW(8)], ROW(ARRAY[ROW(7), ROW(8)], 43, 0), ROW(43, ARRAY[ROW(7), ROW(8)]))",
+                    2);
+            for (String array : ImmutableList.of("items", "array_first.items", "array_last.items")) {
+                assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN " + array + ".element.y INT");
+                assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN " + array + ".element.x");
+            }
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN array_first.a INT");
+
+            String nullItems = "CAST(NULL AS ARRAY(ROW(y INT)))";
+            String items;
+            if (format == PARQUET) {
+                // Parquet reads an array as NULL when the file has no field of its elements
+                items = nullItems;
+            }
+            else {
+                items = "CAST(ARRAY[ROW(NULL), ROW(NULL)] AS ARRAY(ROW(y INT)))";
+            }
+            String arrayFirstType = "ROW(items ARRAY(ROW(y INT)), id INT, unused INT, a INT)";
+            String arrayLastType = "ROW(id INT, items ARRAY(ROW(y INT)))";
+
+            assertThat(query("SELECT id, items FROM " + table.getName()))
+                    .matches("VALUES (1, %s), (2, %s)".formatted(nullItems, items));
+            assertThat(query("SELECT array_first FROM " + table.getName()))
+                    .matches("VALUES ROW(CAST(ROW(%s, 42, 0, NULL) AS %s)), ROW(CAST(ROW(%s, 43, 0, NULL) AS %s))".formatted(nullItems, arrayFirstType, items, arrayFirstType));
+            assertThat(query("SELECT array_last FROM " + table.getName()))
+                    .matches("VALUES ROW(CAST(ROW(42, %s) AS %s)), ROW(CAST(ROW(43, %s) AS %s))".formatted(nullItems, arrayLastType, items, arrayLastType));
+            // The array is the last field read from the row
+            assertThat(query("SELECT array_first.id, array_first.a, array_first.items FROM " + table.getName()))
+                    .matches("VALUES (42, CAST(NULL AS INT), %s), (43, CAST(NULL AS INT), %s)".formatted(nullItems, items));
         }
     }
 
@@ -9837,6 +10138,33 @@ public abstract class BaseIcebergConnectorTest
         }
     }
 
+    @Test // regression test for https://github.com/trinodb/trino/issues/32466
+    public void testColumnTypeEvolutionTimeTravelWithStatistics()
+    {
+        testColumnTypeEvolutionTimeTravelWithStatistics("INT", "BIGINT", "1", "2");
+        testColumnTypeEvolutionTimeTravelWithStatistics("DECIMAL(5, 3)", "DECIMAL(38, 3)", "1.0", "2.0");
+        testColumnTypeEvolutionTimeTravelWithStatistics("REAL", "DOUBLE", "1.0", "2.0");
+    }
+
+    private void testColumnTypeEvolutionTimeTravelWithStatistics(String initialType, String newType, String lowValue, String highValue)
+    {
+        try (TestTable table = newTrinoTable("test_stats_type_change_time_travel", "(x %s)".formatted(initialType), List.of("1", "2"))) {
+            String snapshot = table.getName() + " FOR VERSION AS OF " + getCurrentSnapshotId(table.getName());
+            assertUpdate("ALTER TABLE " + table.getName() + " ALTER COLUMN x SET DATA TYPE " + newType);
+
+            // Avro files have no column bounds
+            assertThat(query("SHOW STATS FOR (SELECT * FROM " + snapshot + ")"))
+                    .result()
+                    .projected("column_name", "low_value", "high_value")
+                    .skippingTypesCheck()
+                    .matches(format == AVRO ?
+                            "VALUES ('x', NULL, NULL), (NULL, NULL, NULL)" :
+                            "VALUES ('x', '%s', '%s'), (NULL, NULL, NULL)".formatted(lowValue, highValue));
+            assertThat(query("SELECT a.x FROM " + snapshot + " a JOIN " + snapshot + " b ON a.x = b.x"))
+                    .matches("VALUES CAST(1 AS %1$s), CAST(2 AS %1$s)".formatted(initialType));
+        }
+    }
+
     @Test
     public void testAlterTableWithUnsupportedProperties()
     {
@@ -10051,10 +10379,10 @@ public abstract class BaseIcebergConnectorTest
         String tableLocation = getTableLocation(tableName);
         String metadataFileLocation = getLatestMetadataLocation(fileSystem, tableLocation);
 
-        JsonMapper mapper = new JsonMapper(JsonUtil.factory());
+        JsonMapper mapper = new JsonMapper(JSON_FACTORY);
         JsonNode jsonNode = mapper.readValue(fileSystem.newInputFile(Location.of(metadataFileLocation)).newStream(), JsonNode.class);
         ArrayNode fieldsNode = (ArrayNode) jsonNode.get("schemas").get(0).get("fields");
-        ObjectNode newFieldNode = fieldsNode.get(0).deepCopy();
+        JsonNode newFieldNode = fieldsNode.get(0).deepCopy();
         // Add duplicate field to produce validation error while reading the metadata file
         fieldsNode.add(newFieldNode);
 
@@ -10078,7 +10406,7 @@ public abstract class BaseIcebergConnectorTest
 
         // Simulate a sort order written by another engine with a transform unknown to Trino
         String metadataFileLocation = getLatestMetadataLocation(fileSystem, getTableLocation(tableName));
-        JsonMapper mapper = new JsonMapper(JsonUtil.factory());
+        JsonMapper mapper = new JsonMapper(JSON_FACTORY);
         JsonNode jsonNode = mapper.readValue(fileSystem.newInputFile(Location.of(metadataFileLocation)).newStream(), JsonNode.class);
         for (JsonNode sortOrder : jsonNode.get("sort-orders")) {
             for (JsonNode field : sortOrder.get("fields")) {
@@ -10589,29 +10917,56 @@ public abstract class BaseIcebergConnectorTest
     @Test
     public void testTypeCoercionOnCreateTableAsSelect()
     {
-        for (TypeCoercionTestSetup setup : typeCoercionOnCreateTableAsSelectProvider()) {
-            try (TestTable testTable = newTrinoTable(
-                    "test_coercion_show_create_table",
-                    format("AS SELECT %s a", setup.sourceValueLiteral))) {
-                assertThat(getColumnType(testTable.getName(), "a")).isEqualTo(setup.newColumnType);
-                assertThat(query("SELECT * FROM " + testTable.getName()))
-                        .as("source value: %s, new type: %s, new value: %s", setup.sourceValueLiteral, setup.newColumnType, setup.newValueLiteral)
-                        .skippingTypesCheck()
-                        .matches("SELECT " + setup.newValueLiteral);
-            }
-        }
+        testTypeCoercionOnCreateTableAsSelect(true);
     }
 
     @Test
     public void testTypeCoercionOnCreateTableAsSelectWithNoData()
     {
-        for (TypeCoercionTestSetup setup : typeCoercionOnCreateTableAsSelectProvider()) {
-            try (TestTable testTable = newTrinoTable(
-                    "test_coercion_show_create_table",
-                    format("AS SELECT %s a WITH NO DATA", setup.sourceValueLiteral))) {
-                assertThat(getColumnType(testTable.getName(), "a")).isEqualTo(setup.newColumnType);
+        testTypeCoercionOnCreateTableAsSelect(false);
+    }
+
+    private void testTypeCoercionOnCreateTableAsSelect(boolean withData)
+    {
+        List<TypeCoercionTestSetup> setups = typeCoercionOnCreateTableAsSelectProvider();
+        String selectItems = IntStream.range(0, setups.size())
+                .mapToObj(i -> format("%s c%d", setups.get(i).sourceValueLiteral(), i))
+                .collect(joining(", "));
+        try (TestTable testTable = newTrinoTable(
+                "test_coercion_show_create_table",
+                "AS SELECT " + selectItems + (withData ? "" : " WITH NO DATA"))) {
+            assertColumnTypes(testTable.getName(), setups);
+            if (withData) {
+                MaterializedRow actualRow = getOnlyElement(computeActual("SELECT * FROM " + testTable.getName()).getMaterializedRows());
+                MaterializedRow expectedRow = getOnlyElement(computeActual("SELECT " + setups.stream()
+                        .map(TypeCoercionTestSetup::newValueLiteral)
+                        .collect(joining(", "))).getMaterializedRows());
+                assertThat(actualRow.getFieldCount()).isEqualTo(setups.size());
+                assertSoftly(softly -> {
+                    for (int i = 0; i < setups.size(); i++) {
+                        TypeCoercionTestSetup setup = setups.get(i);
+                        softly.assertThat(actualRow.getField(i))
+                                .as("source value: %s, new type: %s, new value: %s", setup.sourceValueLiteral(), setup.newColumnType(), setup.newValueLiteral())
+                                .isEqualTo(expectedRow.getField(i));
+                    }
+                });
             }
         }
+    }
+
+    private void assertColumnTypes(String tableName, List<TypeCoercionTestSetup> setups)
+    {
+        Map<String, String> actualTypes = computeActual("DESCRIBE " + tableName).getMaterializedRows().stream()
+                .collect(toImmutableMap(row -> (String) row.getField(0), row -> (String) row.getField(1)));
+        assertThat(actualTypes).hasSize(setups.size());
+        assertSoftly(softly -> {
+            for (int i = 0; i < setups.size(); i++) {
+                TypeCoercionTestSetup setup = setups.get(i);
+                softly.assertThat(actualTypes.get("c" + i))
+                        .as("source value: %s, new type: %s", setup.sourceValueLiteral(), setup.newColumnType())
+                        .isEqualTo(setup.newColumnType());
+            }
+        });
     }
 
     private List<TypeCoercionTestSetup> typeCoercionOnCreateTableAsSelectProvider()
@@ -11036,7 +11391,7 @@ public abstract class BaseIcebergConnectorTest
                     "INSERT INTO " + table.getName() + " SELECT * FROM nation",
                     queryStats -> {
                         TableFinishInfo info = getTableFinishInfo(queryStats);
-                        assertThat(info.getConnectorOutputMetadata()).contains("\"added-records\" : \"25\"");
+                        assertThat(info.getConnectorOutputMetadata()).contains("\"added-records\":\"25\"");
                     },
                     _ -> {});
         }
@@ -11047,7 +11402,7 @@ public abstract class BaseIcebergConnectorTest
                 "CREATE TABLE " + tableName + " AS SELECT * FROM nation",
                 queryStats -> {
                     TableFinishInfo info = getTableFinishInfo(queryStats);
-                    assertThat(info.getConnectorOutputMetadata()).contains("\"added-records\" : \"25\"");
+                    assertThat(info.getConnectorOutputMetadata()).contains("\"added-records\":\"25\"");
                 },
                 _ -> {});
         assertUpdate("DROP TABLE " + tableName);
@@ -11059,7 +11414,7 @@ public abstract class BaseIcebergConnectorTest
                 "REFRESH MATERIALIZED VIEW " + materializedViewName,
                 queryStats -> {
                     TableFinishInfo info = getTableFinishInfo(queryStats);
-                    assertThat(info.getConnectorOutputMetadata()).contains("\"added-records\" : \"25\"");
+                    assertThat(info.getConnectorOutputMetadata()).contains("\"added-records\":\"25\"");
                 },
                 _ -> {});
         assertUpdate("DROP MATERIALIZED VIEW " + materializedViewName);
@@ -11503,6 +11858,36 @@ public abstract class BaseIcebergConnectorTest
     {
         return computeActual("SELECT key, value FROM \"" + tableName + "$properties\"").getMaterializedRows().stream()
                 .collect(toImmutableMap(row -> (String) row.getField(0), row -> (String) row.getField(1)));
+    }
+
+    @Test
+    public void testExpireSnapshotsAndRemoveOrphanFilesPreservesLivePositionDeletes()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_expire_orphan_live_deletes_", "(id integer, val varchar) WITH (format_version = 2)")) {
+            String tableName = table.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a'), (2, 'b'), (3, 'c')", 3);
+            assertUpdate("INSERT INTO " + tableName + " VALUES (4, 'd')", 1);
+            assertUpdate("DELETE FROM " + tableName + " WHERE id = 2", 1);
+
+            List<String> deleteFiles = computeActual("SELECT file_path FROM \"" + tableName + "$files\" WHERE content = 1")
+                    .getOnlyColumn()
+                    .map(String.class::cast)
+                    .collect(toImmutableList());
+            assertThat(deleteFiles).hasSize(1);
+
+            String tableLocation = getTableLocation(tableName);
+            String orphanFile = tableLocation + "/data/orphan_file_" + randomNameSuffix();
+            createFile(orphanFile);
+            assertThat(fileSystem.newInputFile(Location.of(orphanFile)).exists()).isTrue();
+
+            assertUpdate(prepareCleanUpSession(), "ALTER TABLE " + tableName + " EXECUTE expire_snapshots(retention_threshold => '0s')");
+            assertUpdate(prepareCleanUpSession(), "ALTER TABLE " + tableName + " EXECUTE remove_orphan_files(retention_threshold => '0s')");
+
+            assertThat(fileSystem.newInputFile(Location.of(orphanFile)).exists()).isFalse();
+            assertThat(fileSystem.newInputFile(Location.of(getOnlyElement(deleteFiles))).exists()).isTrue();
+            assertQuery("SELECT * FROM " + tableName, "VALUES (1, 'a'), (3, 'c'), (4, 'd')");
+        }
     }
 
     private static List<HiveCompressionCodec> getCompressionCodecs(Optional<HiveCompressionCodec> codecToExclude)

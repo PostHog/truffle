@@ -24,6 +24,7 @@ import io.trino.metadata.TestingMetadataManager;
 import io.trino.plugin.base.util.JsonTypeUtil;
 import io.trino.security.AllowAllAccessControl;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.PlannerContext;
@@ -48,6 +49,7 @@ import java.util.function.Consumer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FILTER_CONJUNCTION_INDEPENDENCE_FACTOR;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DecimalType.createDecimalType;
@@ -727,6 +729,29 @@ public class TestFilterStatsCalculator
     }
 
     @Test
+    public void testInWithConstantValueAndConstantItem()
+    {
+        assertExpression(new In(new Constant(DOUBLE, 2.0), ImmutableList.of(new Reference(DOUBLE, "x"), new Constant(DOUBLE, 7.0))))
+                .outputRowsCount(18.75);
+        assertExpression(new In(new Constant(DOUBLE, 2.0), ImmutableList.of(new Reference(DOUBLE, "x"), new Constant(DOUBLE, null))))
+                .outputRowsCount(18.75);
+        assertExpression(new In(new Constant(DOUBLE, null), ImmutableList.of(new Reference(DOUBLE, "x"), new Constant(DOUBLE, 7.0))))
+                .outputRowsCount(0);
+        assertExpression(new In(new Constant(BIGINT, 5L), ImmutableList.of(new Cast(new Reference(MEDIUM_VARCHAR_TYPE, "mediumVarchar"), BIGINT), new Constant(BIGINT, 5L))))
+                .outputRowsCount(1000);
+
+        ArrayType arrayType = new ArrayType(DOUBLE);
+        PlanNodeStatsEstimate arrayInput = PlanNodeStatsEstimate.buildFrom(standardInputStatistics)
+                .addSymbolStatistics(new Symbol(arrayType, "a"), SymbolStatsEstimate.builder().setDistinctValuesCount(40).setNullsFraction(0.25).build())
+                .build();
+        assertExpression(
+                new In(new Constant(arrayType, createDoublesBlock((Double) null)),
+                        ImmutableList.of(new Reference(arrayType, "a"), new Constant(arrayType, createDoublesBlock(7.0)))),
+                arrayInput)
+                .outputRowsCount(18.75);
+    }
+
+    @Test
     public void testSymbolEqualsSameSymbolFilter()
     {
         assertExpression(comparison(EQUAL, new Reference(DOUBLE, "x"), new Reference(DOUBLE, "x")))
@@ -909,6 +934,85 @@ public class TestFilterStatsCalculator
         assertExpression(not(new In(ref, ImmutableList.of(a, b))), input).outputRowsCountUnknown();
     }
 
+    @Test
+    public void testInWithNonConstantValueList()
+    {
+        Symbol untouched = new Symbol(DOUBLE, "untouched");
+        SymbolStatsEstimate untouchedStats = SymbolStatsEstimate.builder()
+                .setAverageRowSize(8.0)
+                .setDistinctValuesCount(10.0)
+                .setLowValue(0.0)
+                .setHighValue(100.0)
+                .setNullsFraction(0.1)
+                .build();
+        PlanNodeStatsEstimate input = PlanNodeStatsEstimate.buildFrom(standardInputStatistics)
+                .addSymbolStatistics(untouched, untouchedStats)
+                .build();
+
+        assertExpression(
+                new In(new Reference(DOUBLE, "x"),
+                        ImmutableList.of(
+                                new Constant(DOUBLE, 1.5),
+                                new Reference(DOUBLE, "y"),
+                                new Call(ADD_DOUBLE, ImmutableList.of(new Reference(DOUBLE, "z"), new Constant(DOUBLE, 1.0))))),
+                input)
+                .outputRowsCount(45.0)
+                .symbolStats("x", symbolStats -> symbolStats
+                        .averageRowSize(4.0)
+                        .lowValue(-10.0)
+                        .highValue(10.0)
+                        .distinctValuesCount(15.375)
+                        .nullsFraction(0.0))
+                .symbolStats("y", symbolStats -> symbolStats.isEqualTo(yStats))
+                .symbolStats("z", symbolStats -> symbolStats.isEqualTo(zStats))
+                .symbolStats("untouched", symbolStats -> symbolStats.isEqualTo(untouchedStats));
+    }
+
+    @Test
+    public void testAndSymbollessTermPlacedLast()
+    {
+        Session factorSession = Session.builder(session)
+                .setSystemProperty(FILTER_CONJUNCTION_INDEPENDENCE_FACTOR, "0.75")
+                .build();
+        PlanNodeStatsEstimate input = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(10_000.0)
+                .addSymbolStatistics(new Symbol(DOUBLE, "x"), SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(100.0)
+                        .setLowValue(0.0)
+                        .setHighValue(100.0)
+                        .setNullsFraction(0.0)
+                        .build())
+                .addSymbolStatistics(new Symbol(DOUBLE, "y"), SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(50.0)
+                        .setLowValue(0.0)
+                        .setHighValue(100.0)
+                        .setNullsFraction(0.1)
+                        .build())
+                .addSymbolStatistics(new Symbol(DOUBLE, "id"), SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(10_000.0)
+                        .setLowValue(NEGATIVE_INFINITY)
+                        .setHighValue(POSITIVE_INFINITY)
+                        .setNullsFraction(0.0)
+                        .build())
+                .build();
+
+        Expression xFilter = comparison(GREATER_THAN, new Reference(DOUBLE, "x"), new Constant(DOUBLE, 10.0));
+        Expression yFilter = comparison(LESS_THAN, new Reference(DOUBLE, "y"), new Constant(DOUBLE, 40.0));
+        Expression symbolless = new Constant(BOOLEAN, null);
+
+        PlanNodeStatsEstimate trailingSymbolless = filterStats(
+                new Logical(AND, ImmutableList.of(xFilter, yFilter, symbolless)),
+                factorSession,
+                input);
+
+        assertExpression(
+                new Logical(AND, ImmutableList.of(symbolless, xFilter, yFilter)),
+                factorSession,
+                input)
+                .equalTo(trailingSymbolless)
+                .symbolStats("id", symbolStats -> symbolStats.distinctValuesCount(900.0));
+    }
+
     private PlanNodeStatsAssertion assertExpression(Expression expression)
     {
         return assertExpression(expression, session);
@@ -926,15 +1030,20 @@ public class TestFilterStatsCalculator
 
     private PlanNodeStatsAssertion assertExpression(Expression expression, Session session, PlanNodeStatsEstimate inputStatistics)
     {
+        return PlanNodeStatsAssertion.assertThat(filterStats(expression, session, inputStatistics));
+    }
+
+    private PlanNodeStatsEstimate filterStats(Expression expression, Session session, PlanNodeStatsEstimate inputStatistics)
+    {
         TransactionManager transactionManager = new TestingTransactionManager();
         Metadata metadata = TestingMetadataManager.builder().withTransactionManager(transactionManager).build();
         return transaction(transactionManager, metadata, new AllowAllAccessControl())
                 .singleStatement()
                 .execute(session, transactionSession -> {
-                    return PlanNodeStatsAssertion.assertThat(statsCalculator.filterStats(
+                    return statsCalculator.filterStats(
                             inputStatistics,
                             expression,
-                            transactionSession));
+                            transactionSession);
                 });
     }
 

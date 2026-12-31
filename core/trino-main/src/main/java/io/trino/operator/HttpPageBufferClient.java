@@ -42,6 +42,7 @@ import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PagesSerdeUtil;
 import io.trino.execution.buffer.SerializedPagesDecoder;
 import io.trino.server.remotetask.Backoff;
+import io.trino.server.remotetask.NodeInstanceMismatchException;
 import io.trino.server.remotetask.RetryableResponseException;
 import io.trino.spi.TrinoException;
 import io.trino.spi.TrinoTransportException;
@@ -49,7 +50,6 @@ import jakarta.annotation.Nullable;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -71,6 +71,7 @@ import static com.google.common.base.Strings.isNullOrEmpty;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpStatus.NO_CONTENT;
 import static io.airlift.http.client.HttpStatus.OK;
+import static io.airlift.http.client.HttpStatus.PRECONDITION_FAILED;
 import static io.airlift.http.client.HttpStatus.SERVICE_UNAVAILABLE;
 import static io.airlift.http.client.HttpStatus.familyForStatusCode;
 import static io.airlift.http.client.Request.Builder.prepareDelete;
@@ -84,6 +85,7 @@ import static io.trino.operator.HttpPageBufferClient.PagesResponse.createEmptyPa
 import static io.trino.operator.HttpPageBufferClient.PagesResponse.createPagesResponse;
 import static io.trino.server.InternalHeaders.TRINO_BUFFER_COMPLETE_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_MAX_SIZE_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_PAGE_NEXT_TOKEN_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_PAGE_TOKEN_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_TASK_FAILED_HEADER;
@@ -103,28 +105,9 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 @ThreadSafe
 public final class HttpPageBufferClient
-        implements Closeable
+        implements PageBufferClient
 {
     private static final Logger log = Logger.get(HttpPageBufferClient.class);
-
-    /**
-     * For each request, the addPage method will be called zero or more times,
-     * followed by either requestComplete or clientFinished (if buffer complete).  If the client is
-     * closed, requestComplete or bufferFinished may never be called.
-     * <p>
-     * <b>NOTE:</b> Implementations of this interface are not allowed to perform
-     * blocking operations.
-     */
-    public interface ClientCallback
-    {
-        boolean addPages(HttpPageBufferClient client, List<Slice> pages);
-
-        void requestComplete(HttpPageBufferClient client);
-
-        void clientFinished(HttpPageBufferClient client);
-
-        void clientFailed(HttpPageBufferClient client, Throwable cause);
-    }
 
     private final String selfAddress;
     private final HttpClient httpClient;
@@ -147,9 +130,13 @@ public final class HttpPageBufferClient
     @GuardedBy("this")
     private long token;
     @GuardedBy("this")
+    private long unacknowledgedToken;
+    @GuardedBy("this")
     private boolean scheduled;
     @GuardedBy("this")
     private boolean completed;
+    @GuardedBy("this")
+    private String nodeInstanceId;
     @GuardedBy("this")
     private String taskInstanceId;
     private volatile long lastRequestStartNanos;
@@ -181,6 +168,7 @@ public final class HttpPageBufferClient
             boolean acknowledgePages,
             TaskId remoteTaskId,
             URI location,
+            String nodeInstanceId,
             ClientCallback clientCallback,
             ScheduledExecutorService scheduledExecutor,
             Executor pageBufferClientCallbackExecutor)
@@ -194,6 +182,7 @@ public final class HttpPageBufferClient
                 acknowledgePages,
                 remoteTaskId,
                 location,
+                nodeInstanceId,
                 clientCallback,
                 scheduledExecutor,
                 Ticker.systemTicker(),
@@ -210,6 +199,7 @@ public final class HttpPageBufferClient
             boolean acknowledgePages,
             TaskId remoteTaskId,
             URI location,
+            String nodeInstanceId,
             ClientCallback clientCallback,
             ScheduledExecutorService scheduledExecutor,
             Ticker ticker,
@@ -223,6 +213,7 @@ public final class HttpPageBufferClient
         this.acknowledgePages = acknowledgePages;
         this.remoteTaskId = requireNonNull(remoteTaskId, "remoteTaskId is null");
         this.location = requireNonNull(location, "location is null");
+        this.nodeInstanceId = requireNonNull(nodeInstanceId, "nodeInstanceId is null");
         this.clientCallback = requireNonNull(clientCallback, "clientCallback is null");
         this.scheduledExecutor = requireNonNull(scheduledExecutor, "scheduledExecutor is null");
         this.pageBufferClientCallbackExecutor = requireNonNull(pageBufferClientCallbackExecutor, "pageBufferClientCallbackExecutor is null");
@@ -232,6 +223,7 @@ public final class HttpPageBufferClient
         this.ticker = ticker;
     }
 
+    @Override
     public synchronized PageBufferClientStatus getStatus()
     {
         String state;
@@ -273,11 +265,13 @@ public final class HttpPageBufferClient
                 httpRequestState);
     }
 
+    @Override
     public TaskId getRemoteTaskId()
     {
         return remoteTaskId;
     }
 
+    @Override
     public long getAverageRequestSizeInBytes()
     {
         return averageRequestSizeInBytes;
@@ -286,6 +280,12 @@ public final class HttpPageBufferClient
     public synchronized boolean isRunning()
     {
         return future != null;
+    }
+
+    @Override
+    public synchronized boolean isCompleted()
+    {
+        return completed;
     }
 
     @Override
@@ -313,6 +313,7 @@ public final class HttpPageBufferClient
         destroyTaskResults();
     }
 
+    @Override
     public synchronized void scheduleRequest()
     {
         if (closed || (future != null) || scheduled) {
@@ -363,11 +364,14 @@ public final class HttpPageBufferClient
 
     private synchronized void sendGetResults()
     {
-        URI uri = HttpUriBuilder.uriBuilderFrom(location).appendPath(String.valueOf(token)).build();
+        long requestToken = token;
+        URI uri = HttpUriBuilder.uriBuilderFrom(location).appendPath(String.valueOf(requestToken)).build();
+        String requestNodeInstanceId = nodeInstanceId;
         lastRequestStartNanos = ticker.read();
         HttpResponseFuture<PagesResponse> resultFuture = httpClient.executeAsync(
                 prepareGet()
                         .setHeader(TRINO_MAX_SIZE_HEADER, maxResponseSize.toString())
+                        .setHeader(TRINO_NODE_INSTANCE_ID_HEADER, requestNodeInstanceId)
                         .setUri(uri).build(),
                 new PageResponseHandler(dataIntegrityVerification != DataIntegrityVerification.NONE, maxResponseContentLength));
 
@@ -388,7 +392,6 @@ public final class HttpPageBufferClient
                         throw new TrinoException(REMOTE_TASK_FAILED, format("Remote task failed: %s", remoteTaskId));
                     }
 
-                    boolean shouldAcknowledge = false;
                     synchronized (HttpPageBufferClient.this) {
                         if (taskInstanceId == null) {
                             taskInstanceId = result.getTaskInstanceId();
@@ -406,36 +409,10 @@ public final class HttpPageBufferClient
                         if (result.getToken() == token) {
                             pages = result.getPages();
                             token = result.getNextToken();
-                            shouldAcknowledge = pages.size() > 0;
                         }
                         else {
                             pages = ImmutableList.of();
                         }
-                    }
-
-                    if (shouldAcknowledge && acknowledgePages) {
-                        // Acknowledge token without handling the response.
-                        // The next request will also make sure the token is acknowledged.
-                        // This is to fast release the pages on the buffer side.
-                        URI uri = HttpUriBuilder.uriBuilderFrom(location).appendPath(String.valueOf(result.getNextToken())).appendPath("acknowledge").build();
-                        httpClient.executeAsync(prepareGet().setUri(uri).build(), new ResponseHandler<Void, RuntimeException>()
-                        {
-                            @Override
-                            public Void handleException(Request request, Exception exception)
-                            {
-                                log.debug(exception, "Acknowledge request failed: %s", uri);
-                                return null;
-                            }
-
-                            @Override
-                            public Void handle(Request request, Response response)
-                            {
-                                if (familyForStatusCode(response.getStatusCode()) != HttpStatus.Family.SUCCESSFUL) {
-                                    log.debug("Unexpected acknowledge response code: %s", response.getStatusCode());
-                                }
-                                return null;
-                            }
-                        });
                     }
 
                     // add pages:
@@ -467,6 +444,7 @@ public final class HttpPageBufferClient
                 long responseSize = pages.stream().mapToLong(Slice::length).sum();
                 requestSucceeded(responseSize);
 
+                int requestsScheduledBeforeCallback;
                 synchronized (HttpPageBufferClient.this) {
                     // client is complete, acknowledge it by sending it a delete in the next request
                     if (result.isClientComplete()) {
@@ -475,9 +453,23 @@ public final class HttpPageBufferClient
                     if (future == resultFuture) {
                         future = null;
                     }
+                    unacknowledgedToken = (!pages.isEmpty() && acknowledgePages && !completed) ? result.getNextToken() : 0;
+                    requestsScheduledBeforeCallback = requestsScheduled.get();
                     lastUpdate = Instant.now();
                 }
                 clientCallback.requestComplete(HttpPageBufferClient.this);
+
+                if (!pages.isEmpty() && acknowledgePages) {
+                    synchronized (HttpPageBufferClient.this) {
+                        // Skip the explicit acknowledge when requestComplete scheduled a follow-up request:
+                        // the next GET acknowledges these pages, and a DELETE destroys the buffer.
+                        if (closed || completed || requestsScheduled.get() != requestsScheduledBeforeCallback || unacknowledgedToken != result.getNextToken()) {
+                            return;
+                        }
+                        unacknowledgedToken = 0;
+                    }
+                    sendAcknowledge(result.getNextToken(), requestNodeInstanceId);
+                }
             }
 
             @Override
@@ -490,16 +482,21 @@ public final class HttpPageBufferClient
 
                 if (t instanceof ChecksumVerificationException) {
                     switch (dataIntegrityVerification) {
-                        case NONE -> {
+                        case NONE, ABORT -> {
                             // In case of NONE, failure is possible in case of inconsistent cluster configuration, so we should not retry.
-                        }
-                        case ABORT -> {
                             // TrinoException will not be retried
                             t = new TrinoException(GENERIC_INTERNAL_ERROR, format("Checksum verification failure on %s when reading from %s: %s", selfAddress, uri, t.getMessage()), t);
                         }
                         case RETRY -> log.warn("Checksum verification failure on %s when reading from %s, may be retried: %s", selfAddress, uri, t.getMessage());
                         default -> throw new AssertionError("Unsupported option: " + dataIntegrityVerification);
                     }
+                }
+
+                if (t instanceof NodeInstanceMismatchException mismatch && canRedirectToRestartedNode(mismatch)) {
+                    // the current instance of the remote node is up, so retry right away
+                    backoff.success();
+                    handleFailure(new RetryableResponseException(PRECONDITION_FAILED, uri), resultFuture);
+                    return;
                 }
 
                 t = rewriteException(t);
@@ -514,8 +511,43 @@ public final class HttpPageBufferClient
                     t = new PageTransportTimeoutException(fromUri(uri), message, t);
                 }
                 handleFailure(t, resultFuture);
+                if (!(t instanceof TrinoException) && acknowledgePages && requestToken > 0) {
+                    synchronized (HttpPageBufferClient.this) {
+                        // This GET may have failed before reaching the server, so send a best-effort
+                        // acknowledge for pages whose explicit acknowledge was skipped.
+                        if (closed || completed || unacknowledgedToken != requestToken) {
+                            return;
+                        }
+                        unacknowledgedToken = 0;
+                    }
+                    sendAcknowledge(requestToken, requestNodeInstanceId);
+                }
             }
         }, pageBufferClientCallbackExecutor);
+    }
+
+    private void sendAcknowledge(long nextToken, String requestNodeInstanceId)
+    {
+        // Acknowledge early so the remote buffer can release the pages before the next GET.
+        URI uri = HttpUriBuilder.uriBuilderFrom(location).appendPath(String.valueOf(nextToken)).appendPath("acknowledge").build();
+        httpClient.executeAsync(prepareGet().setHeader(TRINO_NODE_INSTANCE_ID_HEADER, requestNodeInstanceId).setUri(uri).build(), new ResponseHandler<Void, RuntimeException>()
+        {
+            @Override
+            public Void handleException(Request request, Exception exception)
+            {
+                log.debug(exception, "Acknowledge request failed: %s", uri);
+                return null;
+            }
+
+            @Override
+            public Void handle(Request request, Response response)
+            {
+                if (familyForStatusCode(response.getStatusCode()) != HttpStatus.Family.SUCCESSFUL) {
+                    log.debug("Unexpected acknowledge response code: %s", response.getStatusCode());
+                }
+                return null;
+            }
+        });
     }
 
     @VisibleForTesting
@@ -528,7 +560,7 @@ public final class HttpPageBufferClient
 
     private synchronized void destroyTaskResults()
     {
-        HttpResponseFuture<StatusResponse> resultFuture = httpClient.executeAsync(prepareDelete().setUri(location).build(), createStatusResponseHandler());
+        HttpResponseFuture<StatusResponse> resultFuture = httpClient.executeAsync(prepareDelete().setHeader(TRINO_NODE_INSTANCE_ID_HEADER, nodeInstanceId).setUri(location).build(), createStatusResponseHandler());
         future = resultFuture;
         Futures.addCallback(resultFuture, new FutureCallback<>()
         {
@@ -542,7 +574,8 @@ public final class HttpPageBufferClient
                     return;
                 }
 
-                if (result != null && result.getStatusCode() != NO_CONTENT.code()) {
+                // When the remote node has been restarted, the buffer is gone and there is nothing to close
+                if (result != null && result.getStatusCode() != NO_CONTENT.code() && result.getStatusCode() != PRECONDITION_FAILED.code()) {
                     onFailure(new TrinoTransportException(
                             REMOTE_BUFFER_CLOSE_FAILED,
                             fromUri(location),
@@ -591,6 +624,20 @@ public final class HttpPageBufferClient
         // By design, clientCallback must not be called when holding a lock on HttpPageBufferClient.this.
         // This check enforce the requirement and help reason about this invariant locally.
         assert !Thread.holdsLock(lock) : "Cannot execute this method while holding a lock";
+    }
+
+    private synchronized boolean canRedirectToRestartedNode(NodeInstanceMismatchException mismatch)
+    {
+        // Pages already read from the previous instance would be produced again or lost, so only a client which has read nothing is redirected.
+        // The coordinator then creates the source task on the current instance, or aborts it there so that this client fails.
+        if (token != 0 || mismatch.actualNodeInstanceId().isEmpty()) {
+            return false;
+        }
+        log.debug("Node instance %s is gone before any pages were read from %s. Redirecting to node instance %s", nodeInstanceId, location, mismatch.actualNodeInstanceId().get());
+        nodeInstanceId = mismatch.actualNodeInstanceId().get();
+        // the task on the current instance is a different one
+        taskInstanceId = null;
+        return true;
     }
 
     private void handleFailure(Throwable t, HttpResponseFuture<?> expectedFuture)
@@ -704,6 +751,11 @@ public final class HttpPageBufferClient
                 // like other transport errors, instead of failing the client
                 if (response.getStatusCode() == SERVICE_UNAVAILABLE.code()) {
                     throw new RetryableResponseException(SERVICE_UNAVAILABLE, uri);
+                }
+
+                // the request was addressed to a server instance which is no longer there, so the remote task is gone, unless it never ran there
+                if (response.getStatusCode() == PRECONDITION_FAILED.code()) {
+                    throw new NodeInstanceMismatchException(uri, response.getHeader(TRINO_NODE_INSTANCE_ID_HEADER));
                 }
 
                 // otherwise we must have gotten an OK response, everything else is considered fatal

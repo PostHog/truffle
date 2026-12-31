@@ -25,11 +25,10 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static com.google.common.collect.MoreCollectors.onlyElement;
-import static com.google.common.collect.MoreCollectors.toOptional;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.matching.Pattern.any;
 import static io.trino.matching.Pattern.typeOf;
+import static io.trino.matching.Property.property;
 import static io.trino.matching.example.rel.Patterns.filter;
 import static io.trino.matching.example.rel.Patterns.plan;
 import static io.trino.matching.example.rel.Patterns.project;
@@ -140,12 +139,12 @@ public class TestMatcher
 
         ProjectNode tree = new ProjectNode(new FilterNode(new ScanNode("orders"), null));
 
-        Match match = assertMatch(pattern, tree);
+        Captures match = assertMatch(pattern, tree);
         // notice the concrete type despite no casts:
-        FilterNode capturedFilter = match.capture(filter);
+        FilterNode capturedFilter = match.get(filter);
         assertThat(tree.getSource()).isEqualTo(capturedFilter);
-        assertThat(((FilterNode) tree.getSource()).getSource()).isEqualTo(match.capture(scan));
-        assertThat("orders").isEqualTo(match.capture(name));
+        assertThat(((FilterNode) tree.getSource()).getSource()).isEqualTo(match.get(scan));
+        assertThat("orders").isEqualTo(match.get(name));
     }
 
     @Test
@@ -154,10 +153,7 @@ public class TestMatcher
         Capture<Void> impossible = newCapture();
         Pattern<Void> pattern = typeOf(Void.class).capturedAs(impossible);
 
-        Optional<Match> match = pattern.match(42)
-                .collect(toOptional());
-
-        assertThat(match).isEmpty();
+        assertNoMatch(pattern, 42);
     }
 
     @Test
@@ -166,10 +162,9 @@ public class TestMatcher
         Pattern<?> pattern = any();
         Capture<?> unknownCapture = newCapture();
 
-        Match match = pattern.match(42)
-                .collect(onlyElement());
+        Captures match = assertMatch(pattern, 42);
 
-        assertThatThrownBy(() -> match.capture(unknownCapture))
+        assertThatThrownBy(() -> match.get(unknownCapture))
                 .isInstanceOf(NoSuchElementException.class)
                 .hasMessageContaining("unknown Capture");
     }
@@ -193,8 +188,7 @@ public class TestMatcher
                         }).equalTo(true));
 
         AtomicBoolean wasContextUsed = new AtomicBoolean();
-        assertThat(pattern.match("object", wasContextUsed)
-                .collect(onlyElement())).isNotNull();
+        assertThat(pattern.matches("object", wasContextUsed)).isTrue();
         assertThat(wasContextUsed.get()).isEqualTo(true);
     }
 
@@ -208,21 +202,43 @@ public class TestMatcher
                 });
 
         AtomicBoolean wasContextUsed = new AtomicBoolean();
-        assertThat(pattern.match("object", wasContextUsed)
-                .collect(onlyElement())).isNotNull();
+        assertThat(pattern.matches("object", wasContextUsed)).isTrue();
         assertThat(wasContextUsed.get()).isEqualTo(true);
     }
 
-    private <T> Match assertMatch(Pattern<T> pattern, T object)
+    @Test
+    public void printsCustomPatternAsLiteralLines()
     {
-        return pattern.match(object)
-                .collect(onlyElement());
+        Pattern<String> custom = new CustomPattern<>(Optional.empty())
+        {
+            @Override
+            public <C> MatchCursor accept(Object object, Captures captures, C context)
+            {
+                return MatchCursor.empty();
+            }
+
+            @Override
+            public String print()
+            {
+                return "custom(100%)\n\tlabel(%n)";
+            }
+        };
+
+        assertThat(typeOf(String.class).with(property("value", (String value) -> value).matching(custom)))
+                .hasToString("typeOf(String)\nwith(value)\n\tcustom(100%)\n\t\tlabel(%n)\n");
     }
 
-    private <T> void assertNoMatch(Pattern<T> pattern, Object expectedNoMatch)
+    private <T> Captures assertMatch(Pattern<T> pattern, Object object)
     {
-        Optional<Match> match = pattern.match(expectedNoMatch)
-                .collect(toOptional());
-        assertThat(match).isEmpty();
+        MatchCursor cursor = pattern.matchCursor(object);
+        assertThat(cursor.matches()).isTrue();
+        Captures captures = cursor.current();
+        assertThat(cursor.matches()).isFalse();
+        return captures;
+    }
+
+    private <T> void assertNoMatch(Pattern<T> pattern, Object object)
+    {
+        assertThat(pattern.matches(object, null)).isFalse();
     }
 }

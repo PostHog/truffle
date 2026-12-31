@@ -40,7 +40,7 @@ public interface ShreddedVariantColumns
     /// The top-level `typed_value` column. Only a group whose schema has it has it.
     Block typedValue();
 
-    /// The columns of a block of [VariantShreddingSchema#physicalType()].
+    /// The columns of a block of [VariantGroupLayout#physicalType()].
     static ShreddedVariantColumns of(Block group)
     {
         return new RowColumns(group);

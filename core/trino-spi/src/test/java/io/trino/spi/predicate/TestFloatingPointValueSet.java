@@ -13,7 +13,6 @@
  */
 package io.trino.spi.predicate;
 
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import io.airlift.json.JsonMapperProvider;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.TestingBlockEncodingSerde;
@@ -23,6 +22,7 @@ import io.trino.spi.type.TestingTypeManager;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -261,6 +261,68 @@ public class TestFloatingPointValueSet
     }
 
     @Test
+    public void testLazyRangeView()
+    {
+        for (Type type : List.of(DOUBLE, REAL, NUMBER)) {
+            IntFunction<Object> value = finiteValue(type);
+            SortedRangeSet input = SortedRangeSet.of(
+                    Range.lessThan(type, value.apply(0)),
+                    Range.greaterThan(type, value.apply(1)));
+            FloatingPointValueSet values = new FloatingPointValueSet(input, false);
+            SortedRangeSet ordered = values.getOrderedValues();
+            assertThat(ordered.getSpan().isLowUnbounded()).isFalse();
+            assertThat(ordered.getSpan().isHighUnbounded()).isFalse();
+            long initialSize = values.getRetainedSizeInBytes();
+            int hash = values.hashCode();
+            SortedRangeSet ranges = values.asRanges().orElseThrow();
+            assertThat(ranges).isEqualTo(input);
+            assertThat(values.asRanges().orElseThrow()).isSameAs(ranges);
+            assertThat(values.hashCode()).isEqualTo(hash);
+            assertThat(values.getRetainedSizeInBytes()).isEqualTo(initialSize);
+            assertThat(FloatingPointValueSet.orderedRanges(values)).isEqualTo(input.getOrderedRanges());
+            assertThat(values.getRetainedSizeInBytes()).isEqualTo(initialSize);
+            assertThat(values).isEqualTo(new FloatingPointValueSet(input, false));
+        }
+    }
+
+    @Test
+    public void testUnchangedResults()
+    {
+        for (Type type : List.of(DOUBLE, REAL, NUMBER)) {
+            ValueSet values = ValueSet.of(type, finiteValue(type).apply(1), nanValue(type));
+            ValueSet all = ValueSet.all(type);
+            ValueSet none = ValueSet.none(type);
+            assertThat(values.union(values)).isSameAs(values);
+            assertThat(values.intersect(values)).isSameAs(values);
+            assertThat(values.union(none)).isSameAs(values);
+            assertThat(none.union(values)).isSameAs(values);
+            assertThat(values.union(all)).isSameAs(all);
+            assertThat(all.union(values)).isSameAs(all);
+            assertThat(values.intersect(all)).isSameAs(values);
+            assertThat(all.intersect(values)).isSameAs(values);
+            assertThat(values.intersect(none)).isSameAs(none);
+            assertThat(none.intersect(values)).isSameAs(none);
+            assertThat(values.union(List.of())).isSameAs(values);
+            assertThatThrownBy(() -> all.union(ValueSet.all(BIGINT))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> none.intersect(ValueSet.none(BIGINT))).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    public void testExpansionLimits()
+    {
+        for (Type type : List.of(DOUBLE, REAL, NUMBER)) {
+            ValueSet values = ValueSet.of(type, finiteValue(type).apply(1), finiteValue(type).apply(2));
+            assertThat(values.tryExpandRanges(1)).isEmpty();
+            assertThat(values.tryExpandRanges(2)).hasValueSatisfying(expanded -> assertThat(ValueSet.copyOf(type, expanded)).isEqualTo(values));
+            ValueSet withNaN = values.union(ValueSet.of(type, nanValue(type)));
+            assertThat(withNaN.tryExpandRanges(2)).isEmpty();
+            assertThat(withNaN.tryExpandRanges(3)).hasValueSatisfying(expanded -> assertThat(ValueSet.copyOf(type, expanded)).isEqualTo(withNaN));
+            assertThat(ValueSet.of(type, nanValue(type)).tryExpandRanges(0)).isEmpty();
+        }
+    }
+
+    @Test
     public void testSerialization()
             throws Exception
     {
@@ -273,7 +335,13 @@ public class TestFloatingPointValueSet
                 .get();
         for (Type type : List.of(DOUBLE, REAL, NUMBER)) {
             Object nan = nanValue(type);
-            for (Domain domain : List.of(Domain.none(type), Domain.all(type), Domain.singleValue(type, nan), Domain.singleValue(type, nan).complement())) {
+            for (Domain domain : List.of(
+                    Domain.none(type),
+                    Domain.all(type),
+                    Domain.singleValue(type, nan),
+                    Domain.singleValue(type, nan).complement(),
+                    Domain.create(ValueSet.ofRanges(Range.lessThan(type, finiteValue(type).apply(0))), true),
+                    Domain.multipleValues(type, List.of(finiteValue(type).apply(1), nan)))) {
                 assertThat(mapper.readValue(mapper.writeValueAsBytes(domain), Domain.class)).isEqualTo(domain);
             }
         }
@@ -281,5 +349,68 @@ public class TestFloatingPointValueSet
         String oldValues = mapper.writerFor(ValueSet.class).writeValueAsString(SortedRangeSet.all(DOUBLE));
         Domain restored = mapper.readValue("{\"values\":" + oldValues + ",\"nullAllowed\":false}", Domain.class);
         assertThat(restored).isEqualTo(Domain.notNull(DOUBLE));
+    }
+
+    @Test
+    public void testSubtractLargeDiscreteAndSpecialValues()
+    {
+        List<Double> largeValues = new ArrayList<>(1_000);
+        for (int i = 0; i < 1_000; i++) {
+            largeValues.add((double) (i * 2));
+        }
+        ValueSet large = ValueSet.copyOf(DOUBLE, largeValues);
+        ValueSet largeWithNaN = large.union(ValueSet.of(DOUBLE, Double.NaN));
+        ValueSet smallWithNegativeZeroAndNaN = ValueSet.of(DOUBLE, Double.NEGATIVE_INFINITY, -0.0, 2.0, 3.0, Double.POSITIVE_INFINITY, Double.NaN);
+
+        assertThat(smallWithNegativeZeroAndNaN.subtract(large)).isEqualTo(smallWithNegativeZeroAndNaN.intersect(large.complement()));
+        assertThat(smallWithNegativeZeroAndNaN.subtract(largeWithNaN)).isEqualTo(smallWithNegativeZeroAndNaN.intersect(largeWithNaN.complement()));
+        assertThat(largeWithNaN.subtract(smallWithNegativeZeroAndNaN)).isEqualTo(largeWithNaN.intersect(smallWithNegativeZeroAndNaN.complement()));
+        assertThat(large.subtract(large)).isEqualTo(ValueSet.none(DOUBLE));
+        assertThat(largeWithNaN.subtract(large)).isEqualTo(ValueSet.of(DOUBLE, Double.NaN));
+
+        // -0.0 equals 0.0 under subtract
+        assertThat(ValueSet.of(DOUBLE, -0.0).subtract(ValueSet.of(DOUBLE, 0.0))).isEqualTo(ValueSet.none(DOUBLE));
+        assertThat(ValueSet.of(DOUBLE, 0.0, 1.0).subtract(ValueSet.of(DOUBLE, -0.0))).isEqualTo(ValueSet.of(DOUBLE, 1.0));
+    }
+
+    @Test
+    public void testIntersectAllPreservesNaNAndInfinities()
+    {
+        for (Type type : List.of(DOUBLE, REAL, NUMBER)) {
+            IntFunction<Object> value = finiteValue(type);
+            Object nan = nanValue(type);
+            Range orderedSpan = FloatingPointValueSet.allOrderedValues(type).getSpan();
+            Object negativeInfinity = orderedSpan.getLowBoundedValue();
+            Object positiveInfinity = orderedSpan.getHighBoundedValue();
+            List<FloatingPointValueSet> notEquals = new ArrayList<>();
+            for (int i = 0; i < 50; i++) {
+                notEquals.add((FloatingPointValueSet) ValueSet.of(type, value.apply(i)).complement());
+            }
+            FloatingPointValueSet expected = notEquals.getFirst();
+            for (int i = 1; i < notEquals.size(); i++) {
+                expected = expected.intersect(notEquals.get(i));
+            }
+            FloatingPointValueSet actual = FloatingPointValueSet.intersectAll(notEquals);
+            assertThat(actual).isEqualTo(expected);
+            assertThat(actual.containsValue(nan)).isTrue();
+            assertThat(actual.containsValue(negativeInfinity)).isTrue();
+            assertThat(actual.containsValue(positiveInfinity)).isTrue();
+            assertThat(actual.containsValue(value.apply(0))).isFalse();
+            assertThat(actual.containsValue(value.apply(50))).isTrue();
+
+            // Intersecting disjoint ordered sets that all allow NaN preserves NaN
+            List<FloatingPointValueSet> onlyNaNOverlap = List.of(
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(1), nan),
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(2), nan),
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(3), nan));
+            assertThat(FloatingPointValueSet.intersectAll(onlyNaNOverlap)).isEqualTo(ValueSet.of(type, nan));
+
+            // Last operand without NaN clears NaN membership
+            List<FloatingPointValueSet> clearedNaN = List.of(
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(1), nan),
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(2), nan),
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(3)));
+            assertThat(FloatingPointValueSet.intersectAll(clearedNaN)).isEqualTo(ValueSet.none(type));
+        }
     }
 }

@@ -14,36 +14,63 @@
 
 package io.trino.plugin.iceberg.procedure;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.filesystem.local.LocalOutputFile;
+import io.trino.orc.OrcWriter;
+import io.trino.orc.OrcWriterOptions;
+import io.trino.orc.OrcWriterStats;
+import io.trino.orc.OutputStreamOrcDataSink;
 import io.trino.plugin.hive.TestingHivePlugin;
 import io.trino.plugin.iceberg.IcebergFileFormat;
 import io.trino.plugin.iceberg.TestingIcebergPlugin;
+import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlock;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.RowBlock;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.Type;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.trino.orc.OrcWriteValidation.OrcWriteValidationMode.BOTH;
+import static io.trino.orc.metadata.CompressionKind.NONE;
+import static io.trino.orc.metadata.OrcType.createRootOrcType;
 import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RowType.field;
+import static io.trino.spi.type.RowType.rowType;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD) // Uses file metastore sharing location between catalogs
+@SequentialMethods // Uses file metastore sharing location between catalogs
 public class TestIcebergMigrateProcedure
         extends AbstractTestQueryFramework
 {
@@ -74,6 +101,7 @@ public class TestIcebergMigrateProcedure
         queryRunner.createCatalog("hive", "hive", Map.of(
                 "hive.security", "allow-all",
                 "hive.metastore", "file",
+                "hive.non-managed-table-writes-enabled", "true",
                 // Intentionally sharing the file metastore directory with Iceberg
                 "hive.metastore.catalog.dir", "local:///iceberg_data"));
 
@@ -113,58 +141,128 @@ public class TestIcebergMigrateProcedure
         assertUpdate("DROP TABLE " + tableName);
     }
 
+    @Test
+    public void testMigrateExternalTable()
+            throws Exception
+    {
+        String tableName = "test_migrate_external_" + randomNameSuffix();
+        String hiveTableName = "hive.tpch." + tableName;
+        String icebergTableName = "iceberg.tpch." + tableName;
+        Path externalDir = dataDirectory.resolve("external_" + tableName);
+        boolean migrated = false;
+
+        assertUpdate("CREATE TABLE " + hiveTableName + " WITH (format = 'PARQUET', external_location = 'local:///iceberg_data/external_" + tableName + "') AS SELECT * FROM (VALUES 1, 2) t(x)", 2);
+        try {
+            try (var files = Files.list(externalDir)) {
+                assertThat(files).isNotEmpty();
+            }
+
+            assertThat(query("CALL iceberg.system.migrate('tpch', '" + tableName + "')"))
+                    .matches("VALUES (VARCHAR 'added_data_files_count', BIGINT '1')");
+            migrated = true;
+            assertQuery("SELECT * FROM " + icebergTableName, "VALUES 1, 2");
+
+            // After migration, Iceberg owns the table and DROP TABLE deletes the underlying data files
+            assertUpdate("DROP TABLE " + icebergTableName);
+            assertThat(Files.exists(externalDir)).isFalse();
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + (migrated ? icebergTableName : hiveTableName));
+        }
+    }
+
+    @Test
+    public void testMigrateTimestampHiveTable()
+    {
+        for (IcebergFileFormat fileFormat : List.of(ORC, PARQUET)) {
+            for (String precision : List.of("MILLISECONDS", "MICROSECONDS", "NANOSECONDS")) {
+                String tableName = "test_migrate_ts_" + fileFormat.name().toLowerCase(Locale.ENGLISH) + "_" + precision.toLowerCase(Locale.ENGLISH) + "_" + randomNameSuffix();
+                String hiveTableName = "hive.tpch." + tableName;
+                String icebergTableName = "iceberg.tpch." + tableName;
+                Session hiveSession = Session.builder(getSession())
+                        .setCatalogSessionProperty("hive", "timestamp_precision", precision)
+                        .build();
+
+                String timestampLiteral = switch (precision) {
+                    case "MILLISECONDS" -> "TIMESTAMP '2021-02-03 04:05:06.123'";
+                    case "MICROSECONDS" -> "TIMESTAMP '2021-02-03 04:05:06.123456'";
+                    default -> "TIMESTAMP '2021-02-03 04:05:06.123456789'";
+                };
+                boolean migrated = false;
+                assertUpdate(
+                        hiveSession,
+                        "CREATE TABLE " + hiveTableName + " WITH (format = '" + fileFormat + "') AS SELECT " + timestampLiteral + " ts",
+                        1);
+                try {
+                    assertThat(query("CALL iceberg.system.migrate('tpch', '" + tableName + "')"))
+                            .matches("VALUES (VARCHAR 'added_data_files_count', BIGINT '1')");
+                    migrated = true;
+                    String expectedType = fileFormat == PARQUET ? "timestamp(6) with time zone" : "timestamp(6)";
+                    assertQuery(
+                            "SELECT data_type FROM iceberg.information_schema.columns WHERE table_schema = 'tpch' AND table_name = '" + tableName + "' AND column_name = 'ts'",
+                            "VALUES '" + expectedType + "'");
+                    String expectedFractional = switch (precision) {
+                        case "MILLISECONDS" -> ".123000";
+                        case "MICROSECONDS" -> ".123456";
+                        default -> ".123457";
+                    };
+                    String expectedValue;
+                    if (fileFormat == PARQUET) {
+                        String expectedUtcDateTime = LocalDateTime.of(2021, 2, 3, 4, 5, 6)
+                                .atZone(ZoneId.systemDefault())
+                                .withZoneSameInstant(ZoneOffset.UTC)
+                                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+                        expectedValue = expectedUtcDateTime + expectedFractional + " UTC";
+                    }
+                    else {
+                        expectedValue = "2021-02-03 04:05:06" + expectedFractional;
+                    }
+                    assertThat(query("SELECT CAST(ts AS varchar) FROM " + icebergTableName))
+                            .matches("VALUES VARCHAR '" + expectedValue + "'");
+                }
+                finally {
+                    assertUpdate("DROP TABLE IF EXISTS " + (migrated ? icebergTableName : hiveTableName));
+                }
+            }
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("fileFormats")
     public void testMigrateTableWithTinyintType(IcebergFileFormat fileFormat)
     {
-        String tableName = "test_migrate_tinyint" + randomNameSuffix();
-        String hiveTableName = "hive.tpch." + tableName;
-        String icebergTableName = "iceberg.tpch." + tableName;
-
-        String createTable = "CREATE TABLE " + hiveTableName + "(col TINYINT) WITH (format = '" + fileFormat + "')";
-        if (fileFormat == AVRO) {
-            assertQueryFails(createTable, "Column 'col' is tinyint, which is not supported by Avro. Use integer instead.");
-            return;
-        }
-
-        assertUpdate(createTable);
-        assertUpdate("INSERT INTO " + hiveTableName + " VALUES NULL, -128, 127", 3);
-
-        assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "')");
-
-        assertThat(getColumnType(tableName, "col")).isEqualTo("integer");
-        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-128), (127)");
-
-        assertUpdate("INSERT INTO " + icebergTableName + " VALUES -2147483648, 2147483647", 2);
-        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-2147483648), (-128), (127), (2147483647)");
-
-        assertUpdate("DROP TABLE " + tableName);
+        testMigrateTableWithWidenedIntegerType(fileFormat, "tinyint", -128, 127);
     }
 
     @ParameterizedTest
     @MethodSource("fileFormats")
     public void testMigrateTableWithSmallintType(IcebergFileFormat fileFormat)
     {
-        String tableName = "test_migrate_smallint" + randomNameSuffix();
+        testMigrateTableWithWidenedIntegerType(fileFormat, "smallint", -32768, 32767);
+    }
+
+    private void testMigrateTableWithWidenedIntegerType(IcebergFileFormat fileFormat, String sourceType, int minValue, int maxValue)
+    {
+        String tableName = "test_migrate_" + sourceType + "_" + randomNameSuffix();
         String hiveTableName = "hive.tpch." + tableName;
         String icebergTableName = "iceberg.tpch." + tableName;
 
-        String createTable = "CREATE TABLE " + hiveTableName + "(col SMALLINT) WITH (format = '" + fileFormat + "')";
+        String createTable = "CREATE TABLE " + hiveTableName + "(col " + sourceType + ") WITH (format = '" + fileFormat + "')";
         if (fileFormat == AVRO) {
-            assertQueryFails(createTable, "Column 'col' is smallint, which is not supported by Avro. Use integer instead.");
+            assertQueryFails(createTable, "Column 'col' is " + sourceType + ", which is not supported by Avro. Use integer instead.");
             return;
         }
 
         assertUpdate(createTable);
-        assertUpdate("INSERT INTO " + hiveTableName + " VALUES NULL, -32768, 32767", 3);
+        assertUpdate("INSERT INTO " + hiveTableName + " VALUES NULL, " + minValue + ", " + maxValue, 3);
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "')");
 
         assertThat(getColumnType(tableName, "col")).isEqualTo("integer");
-        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-32768), (32767)");
+        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (" + minValue + "), (" + maxValue + ")");
 
         assertUpdate("INSERT INTO " + icebergTableName + " VALUES -2147483648, 2147483647", 2);
-        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-2147483648), (-32768), (32767), (2147483647)");
+        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-2147483648), (" + minValue + "), (" + maxValue + "), (2147483647)");
 
         assertUpdate("DROP TABLE " + tableName);
     }
@@ -237,6 +335,39 @@ public class TestIcebergMigrateProcedure
         assertUpdate("DROP TABLE " + tableName);
     }
 
+    @Test
+    public void testMigrateOrcTableWithMixedCaseNestedField()
+            throws Exception
+    {
+        String tableName = "test_migrate_mixed_case_" + randomNameSuffix();
+        Path directory = Files.createDirectory(dataDirectory.resolve("external_" + randomNameSuffix()));
+        List<String> names = ImmutableList.of("a");
+        List<Type> types = ImmutableList.of(new ArrayType(rowType(field("Foo", INTEGER), field("bar", INTEGER))));
+        try (OrcWriter writer = new OrcWriter(
+                OutputStreamOrcDataSink.create(new LocalOutputFile(directory.resolve("data.orc").toFile())),
+                names,
+                types,
+                createRootOrcType(names, types),
+                NONE,
+                new OrcWriterOptions(),
+                ImmutableMap.of(),
+                false,
+                BOTH,
+                new OrcWriterStats())) {
+            Block element = RowBlock.fromFieldBlocks(1, new Block[] {new IntArrayBlock(1, Optional.empty(), new int[] {11}), new IntArrayBlock(1, Optional.empty(), new int[] {21})});
+            writer.write(new Page(ArrayBlock.fromElementBlock(1, Optional.empty(), new int[] {0, 1}, element)));
+        }
+
+        assertUpdate("CREATE TABLE hive.tpch." + tableName + " (a array(row(foo integer, bar integer))) " +
+                "WITH (format = 'ORC', external_location = 'local:///iceberg_data/" + directory.getFileName() + "')");
+        assertThat(query("SELECT a[1].foo, a[1].bar FROM hive.tpch." + tableName)).matches("VALUES (11, 21)");
+
+        assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "')");
+        assertThat(query("SELECT a[1].foo, a[1].bar FROM " + tableName)).matches("VALUES (11, 21)");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
     @ParameterizedTest
     @MethodSource("fileFormats")
     public void testMigrateTableSchemaEvolution(IcebergFileFormat fileFormat)
@@ -252,13 +383,10 @@ public class TestIcebergMigrateProcedure
         assertUpdate("CREATE TABLE " + hiveTableNameOneColumn + " WITH (format='" + fileFormat + "') AS SELECT 1 col1", 1);
         assertUpdate("CREATE TABLE " + hiveTableNameTwoColumns + " WITH (format='" + fileFormat + "') AS SELECT 2 col1, CAST(row(10, 20) AS row(x integer, y integer)) AS nested", 1);
 
-        // Copy the parquet file containing only one column to the table with two columns
-        Path tableNameOneColumnLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameOneColumn));
-        Path tableNameTwoColumnsLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameTwoColumns));
-        try (Stream<Path> files = Files.list(tableNameOneColumnLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.copy(file, tableNameTwoColumnsLocation.resolve(file.getFileName()));
-        }
+        // Copy the file containing only one column to the table with two columns
+        copyOnlyDataFile(
+                Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameOneColumn)),
+                Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameTwoColumns)));
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableNameTwoColumns + "')");
 
@@ -290,12 +418,9 @@ public class TestIcebergMigrateProcedure
         assertUpdate("CREATE TABLE " + hiveTableNameRowOneField + " WITH (format='" + fileFormat + "') AS SELECT CAST(row(1) AS row(x integer)) as nested", 1);
         assertUpdate("CREATE TABLE " + hiveTableNameRowTwoFields + " WITH (format='" + fileFormat + "') AS SELECT CAST(row(10, 20) AS row(x integer, y integer)) AS nested", 1);
 
-        Path tableNameRowOneFieldLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameRowOneField));
-        Path tableNameRowTwoFieldsLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameRowTwoFields));
-        try (Stream<Path> files = Files.list(tableNameRowOneFieldLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.copy(file, tableNameRowTwoFieldsLocation.resolve(file.getFileName()));
-        }
+        copyOnlyDataFile(
+                Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameRowOneField)),
+                Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameRowTwoFields)));
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableNameRowTwoFields + "')");
 
@@ -406,20 +531,8 @@ public class TestIcebergMigrateProcedure
     public void testMigrateTableWithRecursiveDirectory()
             throws Exception
     {
-        String tableName = "test_migrate_" + randomNameSuffix();
-        String hiveTableName = "hive.tpch." + tableName;
+        String tableName = createHiveTableWithNestedDirectory();
         String icebergTableName = "iceberg.tpch." + tableName;
-
-        assertUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x", 1);
-
-        // Copy a file to nested directory
-        Path tableLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableName));
-        Path nestedDirectory = tableLocation.resolve("nested");
-        try (Stream<Path> files = Files.list(tableLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.createDirectory(nestedDirectory);
-            Files.copy(file, nestedDirectory.resolve(file.getFileName()));
-        }
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "', 'true')");
 
@@ -435,20 +548,8 @@ public class TestIcebergMigrateProcedure
     public void testMigrateTableWithoutRecursiveDirectory()
             throws Exception
     {
-        String tableName = "test_migrate_" + randomNameSuffix();
-        String hiveTableName = "hive.tpch." + tableName;
+        String tableName = createHiveTableWithNestedDirectory();
         String icebergTableName = "iceberg.tpch." + tableName;
-
-        assertUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x", 1);
-
-        // Copy a file to nested directory
-        Path tableLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableName));
-        Path nestedDirectory = tableLocation.resolve("nested");
-        try (Stream<Path> files = Files.list(tableLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.createDirectory(nestedDirectory);
-            Files.copy(file, nestedDirectory.resolve(file.getFileName()));
-        }
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "', 'false')");
 
@@ -464,19 +565,8 @@ public class TestIcebergMigrateProcedure
     public void testMigrateTableFailRecursiveDirectory()
             throws Exception
     {
-        String tableName = "test_migrate_" + randomNameSuffix();
+        String tableName = createHiveTableWithNestedDirectory();
         String hiveTableName = "hive.tpch." + tableName;
-
-        assertUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x", 1);
-
-        // Copy a file to nested directory
-        Path tableLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableName));
-        Path nestedDirectory = tableLocation.resolve("nested");
-        try (Stream<Path> files = Files.list(tableLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.createDirectory(nestedDirectory);
-            Files.copy(file, nestedDirectory.resolve(file.getFileName()));
-        }
 
         // The default and explicit 'fail' mode should throw an exception when nested directory exists
         assertQueryFails("CALL iceberg.system.migrate('tpch', '" + tableName + "')", "Failed to migrate table");
@@ -485,6 +575,32 @@ public class TestIcebergMigrateProcedure
         assertQuery("SELECT * FROM " + hiveTableName, "VALUES (1)");
 
         assertUpdate("DROP TABLE " + hiveTableName);
+    }
+
+    private String createHiveTableWithNestedDirectory()
+            throws IOException
+    {
+        String tableName = "test_migrate_" + randomNameSuffix();
+        String hiveTableName = "hive.tpch." + tableName;
+
+        assertUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x", 1);
+
+        // Copy a file to nested directory
+        Path tableLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableName));
+        Path nestedDirectory = tableLocation.resolve("nested");
+        Files.createDirectory(nestedDirectory);
+        copyOnlyDataFile(tableLocation, nestedDirectory);
+
+        return tableName;
+    }
+
+    private static void copyOnlyDataFile(Path sourceDirectory, Path targetDirectory)
+            throws IOException
+    {
+        try (Stream<Path> files = Files.list(sourceDirectory)) {
+            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".") && Files.isRegularFile(path)).collect(onlyElement());
+            Files.copy(file, targetDirectory.resolve(file.getFileName()));
+        }
     }
 
     @Test

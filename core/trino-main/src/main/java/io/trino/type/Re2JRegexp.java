@@ -29,6 +29,8 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 
+// Identity equality is deliberate: RE2 keeps mutable matching state (NFA fallback, DFA state cache), so an
+// instance must not be reused across queries by a cache keyed on expression equality
 public final class Re2JRegexp
 {
     private static final Logger log = Logger.get(Re2JRegexp.class);
@@ -106,8 +108,8 @@ public final class Re2JRegexp
     public Block extractAll(Slice source, long groupIndex)
     {
         Matcher matcher = re2jPattern.matcher(source);
+        validateGroup(groupIndex, matcher.groupCount());
         int group = toIntExact(groupIndex);
-        validateGroup(group, matcher.groupCount());
 
         BlockBuilder blockBuilder = VARCHAR.createBlockBuilder(null, 32);
         while (true) {
@@ -128,8 +130,8 @@ public final class Re2JRegexp
     public Slice extract(Slice source, long groupIndex)
     {
         Matcher matcher = re2jPattern.matcher(source);
+        validateGroup(groupIndex, matcher.groupCount());
         int group = toIntExact(groupIndex);
-        validateGroup(group, matcher.groupCount());
 
         if (!matcher.find()) {
             return null;
@@ -154,7 +156,7 @@ public final class Re2JRegexp
         return blockBuilder.build();
     }
 
-    private static void validateGroup(int group, int groupCount)
+    private static void validateGroup(long group, int groupCount)
     {
         if (group < 0) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Group cannot be negative");

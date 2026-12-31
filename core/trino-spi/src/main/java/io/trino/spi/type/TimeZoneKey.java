@@ -81,7 +81,9 @@ public final class TimeZoneKey
             "Greenwich",
             "Universal",
             "Etc/Universal",
-            "Etc/UCT");
+            "Etc/UCT",
+            "Etc/Greenwich",
+            "Etc/Zulu");
 
     private static final List<String> UTC_OFFSET_PREFIXES = List.of(
             "Etc/GMT",
@@ -201,6 +203,8 @@ public final class TimeZoneKey
     private final String id;
 
     private final short key;
+    // Lazily cached because ZoneId.of is comparatively expensive on hot formatting paths
+    private volatile ZoneId zoneId;
 
     TimeZoneKey(String id, short key)
     {
@@ -218,7 +222,12 @@ public final class TimeZoneKey
 
     public ZoneId getZoneId()
     {
-        return ZoneId.of(id);
+        ZoneId result = zoneId;
+        if (result == null) {
+            result = ZoneId.of(id);
+            zoneId = result;
+        }
+        return result;
     }
 
     @JsonValue
@@ -268,7 +277,7 @@ public final class TimeZoneKey
         for (String prefix : UTC_OFFSET_PREFIXES) {
             if (zoneId.startsWith(prefix)) {
                 int offset = prefix.length();
-                if (offset == zoneId.length() || zoneId.charAt(offset) != '+' && zoneId.charAt(offset) != '-') {
+                if (offset == zoneId.length() || (zoneId.charAt(offset) != '+' && zoneId.charAt(offset) != '-')) {
                     // It must be something like GMT7, or Etc/UTC4, which are invalid. Unsupported timezones are handled by the caller.
                     return zoneId;
                 }
@@ -299,11 +308,12 @@ public final class TimeZoneKey
                     return "UTC";
                 }
 
+                boolean positive = zoneId.charAt(offset) == '+';
                 if (prefix.equals("Etc/GMT")) {
-                    hour = -hour;
+                    positive = !positive;
                 }
 
-                return formatZoneOffset(hour >= 0, abs(hour), minute);
+                return formatZoneOffset(positive, abs(hour), minute);
             }
         }
 

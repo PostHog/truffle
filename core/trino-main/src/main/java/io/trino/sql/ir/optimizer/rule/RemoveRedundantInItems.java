@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
@@ -36,6 +37,7 @@ import java.util.Set;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
+import static io.trino.spi.type.TypeUtils.containsTypeWithNaN;
 import static io.trino.sql.ir.Booleans.NULL_BOOLEAN;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrExpressions.comparison;
@@ -56,6 +58,12 @@ public class RemoveRedundantInItems
     }
 
     @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(In.class);
+    }
+
+    @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {
         if (!(expression instanceof In(Expression value, List<Expression> list))) {
@@ -63,10 +71,14 @@ public class RemoveRedundantInItems
         }
 
         CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
+        if (list.contains(value) && isDeterministic(value) && !containsTypeWithNaN(value.type())) {
+            ResolvedFunction indeterminate = metadata.resolveOperator(charVarcharCoercion, INDETERMINATE, ImmutableList.of(value.type()));
+            return Optional.of(ifExpression(new Call(indeterminate, ImmutableList.of(value)), NULL_BOOLEAN, TRUE));
+        }
+
         List<Expression> cannotFail = new ArrayList<>();
         List<Expression> mayFail = new ArrayList<>();
 
-        boolean exactMatchFound = false;
         boolean removed = false;
         Set<Expression> seen = new HashSet<>();
         for (Expression item : list) {
@@ -82,15 +94,9 @@ public class RemoveRedundantInItems
                 }
 
                 if (isDeterministic(item)) {
-                    exactMatchFound = exactMatchFound || value.equals(item);
                     seen.add(item);
                 }
             }
-        }
-
-        if (exactMatchFound && mayFail.isEmpty()) {
-            ResolvedFunction indeterminate = metadata.resolveOperator(charVarcharCoercion, INDETERMINATE, ImmutableList.of(value.type()));
-            return Optional.of(ifExpression(new Call(indeterminate, ImmutableList.of(value)), NULL_BOOLEAN, TRUE));
         }
 
         if (!removed && list.size() > 1) {

@@ -212,7 +212,6 @@ public class TestHttpRequestSessionContextFactory
                                 CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN,
                                 CALLER_TOKEN_TYPE_CREDENTIAL, JWT_TOKEN_TYPE,
                                 "ordinary", "authenticated-value",
-                                "overridden", "authenticated-value",
                                 "internal$other", "unrelated-value"))
                         .build());
         for (ProtocolHeaders protocolHeaders : List.of(TRINO_HEADERS, createProtocolHeaders("taco"))) {
@@ -226,11 +225,9 @@ public class TestHttpRequestSessionContextFactory
                     if (!originalUser.isEmpty()) {
                         headers.putSingle(protocolHeaders.requestOriginalUser(), originalUser);
                     }
-                    headers.add(protocolHeaders.requestExtraCredential(), "overridden=client-value");
                     headers.add(protocolHeaders.requestExtraCredential(), "client-only=client-value");
                     ImmutableMap.Builder<String, String> expectedCredentials = ImmutableMap.<String, String>builder()
                             .put("ordinary", "authenticated-value")
-                            .put("overridden", "client-value")
                             .put("internal$other", "unrelated-value")
                             .put("client-only", "client-value");
                     if (!user.equals("otherUser") && !originalUser.equals("otherUser")) {
@@ -253,8 +250,7 @@ public class TestHttpRequestSessionContextFactory
                     assertThat(authenticatedIdentity.getExtraCredentials())
                             .containsEntry(HOGLAKE_SESSION_JWT, CALLER_TOKEN)
                             .containsEntry(CALLER_TOKEN_CREDENTIAL, CALLER_ACCESS_TOKEN)
-                            .containsEntry(CALLER_TOKEN_TYPE_CREDENTIAL, JWT_TOKEN_TYPE)
-                            .containsEntry("overridden", "authenticated-value");
+                            .containsEntry(CALLER_TOKEN_TYPE_CREDENTIAL, JWT_TOKEN_TYPE);
                 }
             }
         }
@@ -313,6 +309,57 @@ public class TestHttpRequestSessionContextFactory
                 }
             }
         }
+    }
+
+    @Test
+    public void testAuthenticatedExtraCredentialNameCannotBeOverridden()
+    {
+        MultivaluedMap<String, String> headers = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestExtraCredential(), "myIdentityCredential=attacker")
+                .build());
+        Identity authenticatedIdentity = Identity.forUser("testUser")
+                .withExtraCredentials(ImmutableMap.of("myIdentityCredential", "authenticated"))
+                .build();
+
+        assertThatThrownBy(
+                () -> sessionContextFactory(TRINO_HEADERS)
+                        .createSessionContext(headers, Optional.of("testRemote"), Optional.of(authenticatedIdentity)))
+                .isInstanceOf(WebApplicationException.class)
+                .hasMessage("Invalid extra credential name: myIdentityCredential");
+    }
+
+    @Test
+    public void testClientExtraCredentialsDoNotOverrideAuthenticatedExtraCredentials()
+    {
+        MultivaluedMap<String, String> headers = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestExtraCredential(), "token=client-token")
+                .build());
+        Identity authenticatedIdentity = Identity.forUser("testUser")
+                .withExtraCredentials(ImmutableMap.of("myIdentityCredential", "authenticated"))
+                .build();
+
+        SessionContext context = sessionContextFactory(TRINO_HEADERS)
+                .createSessionContext(headers, Optional.of("testRemote"), Optional.of(authenticatedIdentity));
+
+        assertThat(context.getIdentity().getExtraCredentials())
+                .containsEntry("myIdentityCredential", "authenticated")
+                .containsEntry("token", "client-token");
+    }
+
+    @Test
+    public void testExtraCredentialNameAllowedWhenUnauthenticated()
+    {
+        MultivaluedMap<String, String> headers = new GuavaMultivaluedMap<>(ImmutableListMultimap.<String, String>builder()
+                .put(TRINO_HEADERS.requestUser(), "testUser")
+                .put(TRINO_HEADERS.requestExtraCredential(), "myIdentityCredential=authenticated")
+                .build());
+
+        SessionContext context = sessionContextFactory(TRINO_HEADERS)
+                .createSessionContext(headers, Optional.of("testRemote"), Optional.empty());
+
+        assertThat(context.getIdentity().getExtraCredentials()).containsEntry("myIdentityCredential", "authenticated");
     }
 
     private static AbstractThrowableAssert<?, ? extends Throwable> assertInvalidSession(ProtocolHeaders protocolHeaders, MultivaluedMap<String, String> headers)

@@ -21,11 +21,12 @@ import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
 import io.airlift.units.MaxDataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import io.trino.execution.buffer.CompressionCodec;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import io.trino.sql.analyzer.RegexLibrary;
-import jakarta.validation.constraints.DecimalMax;
-import jakarta.validation.constraints.DecimalMin;
+import io.trino.type.LikeLibrary;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
@@ -39,6 +40,7 @@ import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.sql.analyzer.RegexLibrary.JONI;
+import static io.trino.type.LikeLibrary.TRINO;
 
 @DefunctConfig({
         "analyzer.experimental-syntax-enabled",
@@ -100,6 +102,8 @@ public class FeaturesConfig
      * default value is overwritten for fault tolerant execution in {@link #applyFaultTolerantExecutionDefaults()}}
      */
     private CompressionCodec exchangeCompressionCodec = NONE;
+    private boolean exchangeAdaptiveCompressionEnabled;
+    private boolean exchangePackedBlockEncodingsEnabled;
     private boolean exchangeVectorizedSerdeEnabled = true;
     private boolean pagesIndexEagerCompactionEnabled;
     private int maxRecursionDepth = 10;
@@ -107,26 +111,38 @@ public class FeaturesConfig
     private int re2JDfaStatesLimit = Integer.MAX_VALUE;
     private int re2JDfaRetries = 5;
     private RegexLibrary regexLibrary = JONI;
+    private LikeLibrary likeLibrary = TRINO;
     private boolean spillEnabled;
     private DataSize aggregationOperatorUnspillMemoryLimit = DataSize.of(4, MEGABYTE);
     private List<Path> spillerSpillPaths = ImmutableList.of();
     private Integer spillerThreads;
-    private double spillMaxUsedSpaceThreshold = 0.9;
-    private double memoryRevokingTarget = 0.5;
-    private double memoryRevokingThreshold = 0.9;
+    private Ratio spillMaxUsedSpaceThreshold = Ratio.of(0.9);
+    private Ratio memoryRevokingTarget = Ratio.of(0.5);
+    private Ratio memoryRevokingThreshold = Ratio.of(0.9);
 
     private DataSize filterAndProjectMinOutputPageSize = DataSize.of(500, KILOBYTE);
     private int filterAndProjectMinOutputPageRowCount = 256;
     private int maxGroupingSets = 2048;
+    private boolean concurrentMetadataEnabled = true;
+    private int concurrentMetadataMaxConcurrency = 16;
+    private int concurrentMetadataMaxTotalConcurrency = 64;
 
     private boolean legacyCatalogRoles;
     private boolean incrementalHashArrayLoadFactorEnabled = true;
 
     private boolean hideInaccessibleColumns;
     private boolean forceSpillingJoin;
+    private boolean joinShortCircuitEnabled = true;
 
     private boolean columnarFilterEvaluationEnabled = true;
+    private boolean columnarProjectionEnabled = true;
+    // TODO before enabling the vectorized filter loops by default, measure them on Graviton3, AMD AVX-512 and Intel AVX2 without AVX-512,
+    //  and measure the first pages on AVX2, before the JIT has compiled the loops
+    private boolean vectorizedExpressionsEnabled;
+    private boolean flatAggregationStateEnabled = true;
+    private boolean fusedAggregationUpdateEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
+    private boolean flatSortBufferEnabled = true;
 
     private boolean externalExchangeEncryptionEnabled = true;
 
@@ -221,18 +237,30 @@ public class FeaturesConfig
         return this;
     }
 
-    @Deprecated
     public RegexLibrary getRegexLibrary()
     {
         return regexLibrary;
     }
 
-    @Deprecated
-    @Config("deprecated.regex-library")
-    @LegacyConfig("regex-library")
+    @Config("regex-library")
+    @LegacyConfig("deprecated.regex-library")
+    @ConfigDescription("Regular expression library to use")
     public FeaturesConfig setRegexLibrary(RegexLibrary regexLibrary)
     {
         this.regexLibrary = regexLibrary;
+        return this;
+    }
+
+    public LikeLibrary getLikeLibrary()
+    {
+        return likeLibrary;
+    }
+
+    @Config("like-library")
+    @ConfigDescription("LIKE pattern matching library to use")
+    public FeaturesConfig setLikeLibrary(LikeLibrary likeLibrary)
+    {
+        this.likeLibrary = likeLibrary;
         return this;
     }
 
@@ -291,43 +319,46 @@ public class FeaturesConfig
         return this;
     }
 
-    @DecimalMin("0.0")
-    @DecimalMax("1.0")
-    public double getMemoryRevokingThreshold()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getMemoryRevokingThreshold()
     {
         return memoryRevokingThreshold;
     }
 
     @Config("memory-revoking-threshold")
     @ConfigDescription("Revoke memory when memory pool is filled over threshold")
-    public FeaturesConfig setMemoryRevokingThreshold(double memoryRevokingThreshold)
+    public FeaturesConfig setMemoryRevokingThreshold(Ratio memoryRevokingThreshold)
     {
         this.memoryRevokingThreshold = memoryRevokingThreshold;
         return this;
     }
 
-    @DecimalMin("0.0")
-    @DecimalMax("1.0")
-    public double getMemoryRevokingTarget()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getMemoryRevokingTarget()
     {
         return memoryRevokingTarget;
     }
 
     @Config("memory-revoking-target")
     @ConfigDescription("When revoking memory, try to revoke so much that pool is filled below target at the end")
-    public FeaturesConfig setMemoryRevokingTarget(double memoryRevokingTarget)
+    public FeaturesConfig setMemoryRevokingTarget(Ratio memoryRevokingTarget)
     {
         this.memoryRevokingTarget = memoryRevokingTarget;
         return this;
     }
 
-    public double getSpillMaxUsedSpaceThreshold()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getSpillMaxUsedSpaceThreshold()
     {
         return spillMaxUsedSpaceThreshold;
     }
 
     @Config("spiller-max-used-space-threshold")
-    public FeaturesConfig setSpillMaxUsedSpaceThreshold(double spillMaxUsedSpaceThreshold)
+    @ConfigDescription("Fraction of the disk of a spill path that may be in use")
+    public FeaturesConfig setSpillMaxUsedSpaceThreshold(Ratio spillMaxUsedSpaceThreshold)
     {
         this.spillMaxUsedSpaceThreshold = spillMaxUsedSpaceThreshold;
         return this;
@@ -351,6 +382,32 @@ public class FeaturesConfig
     public FeaturesConfig setExchangeCompressionCodec(CompressionCodec exchangeCompressionCodec)
     {
         this.exchangeCompressionCodec = exchangeCompressionCodec;
+        return this;
+    }
+
+    public boolean isExchangeAdaptiveCompressionEnabled()
+    {
+        return exchangeAdaptiveCompressionEnabled;
+    }
+
+    @Config("exchange.adaptive-compression-enabled")
+    @ConfigDescription("Skip compressing exchange data where earlier data of the same stream did not compress")
+    public FeaturesConfig setExchangeAdaptiveCompressionEnabled(boolean exchangeAdaptiveCompressionEnabled)
+    {
+        this.exchangeAdaptiveCompressionEnabled = exchangeAdaptiveCompressionEnabled;
+        return this;
+    }
+
+    public boolean isExchangePackedBlockEncodingsEnabled()
+    {
+        return exchangePackedBlockEncodingsEnabled;
+    }
+
+    @Config("exchange.packed-block-encodings.enabled")
+    @ConfigDescription("Serialize exchange data with packed block encodings")
+    public FeaturesConfig setExchangePackedBlockEncodingsEnabled(boolean exchangePackedBlockEncodingsEnabled)
+    {
+        this.exchangePackedBlockEncodingsEnabled = exchangePackedBlockEncodingsEnabled;
         return this;
     }
 
@@ -442,6 +499,47 @@ public class FeaturesConfig
         return this;
     }
 
+    public boolean isConcurrentMetadataEnabled()
+    {
+        return concurrentMetadataEnabled;
+    }
+
+    @Config("concurrent-metadata.enabled")
+    @ConfigDescription("Look up the tables of a query and their statistics concurrently, in catalogs that support it")
+    public FeaturesConfig setConcurrentMetadataEnabled(boolean concurrentMetadataEnabled)
+    {
+        this.concurrentMetadataEnabled = concurrentMetadataEnabled;
+        return this;
+    }
+
+    @Min(1)
+    public int getConcurrentMetadataMaxConcurrency()
+    {
+        return concurrentMetadataMaxConcurrency;
+    }
+
+    @Config("concurrent-metadata.max-concurrency")
+    @ConfigDescription("Maximum number of concurrent metadata lookups for a query")
+    public FeaturesConfig setConcurrentMetadataMaxConcurrency(int concurrentMetadataMaxConcurrency)
+    {
+        this.concurrentMetadataMaxConcurrency = concurrentMetadataMaxConcurrency;
+        return this;
+    }
+
+    @Min(1)
+    public int getConcurrentMetadataMaxTotalConcurrency()
+    {
+        return concurrentMetadataMaxTotalConcurrency;
+    }
+
+    @Config("concurrent-metadata.max-total-concurrency")
+    @ConfigDescription("Maximum number of concurrent metadata lookups across all queries")
+    public FeaturesConfig setConcurrentMetadataMaxTotalConcurrency(int concurrentMetadataMaxTotalConcurrency)
+    {
+        this.concurrentMetadataMaxTotalConcurrency = concurrentMetadataMaxTotalConcurrency;
+        return this;
+    }
+
     public boolean isLegacyCatalogRoles()
     {
         return legacyCatalogRoles;
@@ -509,6 +607,19 @@ public class FeaturesConfig
         return this;
     }
 
+    public boolean isJoinShortCircuitEnabled()
+    {
+        return joinShortCircuitEnabled;
+    }
+
+    @Config("join-short-circuit-enabled")
+    @ConfigDescription("Stop reading one side of a join once the other side turns out to be empty")
+    public FeaturesConfig setJoinShortCircuitEnabled(boolean joinShortCircuitEnabled)
+    {
+        this.joinShortCircuitEnabled = joinShortCircuitEnabled;
+        return this;
+    }
+
     public boolean isColumnarFilterEvaluationEnabled()
     {
         return columnarFilterEvaluationEnabled;
@@ -522,6 +633,58 @@ public class FeaturesConfig
         return this;
     }
 
+    public boolean isColumnarProjectionEnabled()
+    {
+        return columnarProjectionEnabled;
+    }
+
+    @Config("experimental.columnar-projection.enabled")
+    @ConfigDescription("Enables columnar evaluation of projections")
+    public FeaturesConfig setColumnarProjectionEnabled(boolean columnarProjectionEnabled)
+    {
+        this.columnarProjectionEnabled = columnarProjectionEnabled;
+        return this;
+    }
+
+    public boolean isVectorizedExpressionsEnabled()
+    {
+        return vectorizedExpressionsEnabled;
+    }
+
+    @Config("experimental.vectorized-expressions.enabled")
+    @ConfigDescription("Evaluates supported filters and projections many rows at a time, with vector instructions where the hardware supports them; requires columnar evaluation")
+    public FeaturesConfig setVectorizedExpressionsEnabled(boolean vectorizedExpressionsEnabled)
+    {
+        this.vectorizedExpressionsEnabled = vectorizedExpressionsEnabled;
+        return this;
+    }
+
+    public boolean isFlatAggregationStateEnabled()
+    {
+        return flatAggregationStateEnabled;
+    }
+
+    @Config("experimental.flat-aggregation-state.enabled")
+    @ConfigDescription("Store eligible fixed-width hash aggregation states in one flat row per group")
+    public FeaturesConfig setFlatAggregationStateEnabled(boolean flatAggregationStateEnabled)
+    {
+        this.flatAggregationStateEnabled = flatAggregationStateEnabled;
+        return this;
+    }
+
+    public boolean isFusedAggregationUpdateEnabled()
+    {
+        return fusedAggregationUpdateEnabled;
+    }
+
+    @Config("experimental.fused-aggregation-update.enabled")
+    @ConfigDescription("Update the flat states of hash aggregations together in generated loops; requires flat aggregation state")
+    public FeaturesConfig setFusedAggregationUpdateEnabled(boolean fusedAggregationUpdateEnabled)
+    {
+        this.fusedAggregationUpdateEnabled = fusedAggregationUpdateEnabled;
+        return this;
+    }
+
     public boolean isAdaptiveFilterReorderingEnabled()
     {
         return adaptiveFilterReorderingEnabled;
@@ -532,6 +695,19 @@ public class FeaturesConfig
     public FeaturesConfig setAdaptiveFilterReorderingEnabled(boolean adaptiveFilterReorderingEnabled)
     {
         this.adaptiveFilterReorderingEnabled = adaptiveFilterReorderingEnabled;
+        return this;
+    }
+
+    public boolean isFlatSortBufferEnabled()
+    {
+        return flatSortBufferEnabled;
+    }
+
+    @Config("experimental.flat-sort-buffer.enabled")
+    @ConfigDescription("Use a flat sort buffer where supported")
+    public FeaturesConfig setFlatSortBufferEnabled(boolean flatSortBufferEnabled)
+    {
+        this.flatSortBufferEnabled = flatSortBufferEnabled;
         return this;
     }
 

@@ -196,6 +196,8 @@ public class BenchmarkColumnarFilterParquetData
                         getCharVarcharCoercion(TEST_SESSION),
                         columnarEvaluationEnabled,
                         true,
+                        true,
+                        false,
                         Optional.of(filterExpression),
                         Optional.empty(),
                         ImmutableList.of(EXTENDED_PRICE),

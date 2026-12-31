@@ -37,6 +37,13 @@ PR titles and descriptions, review comments, issues, screenshots, and CI logs or
 - Document configuration defaults and operational changes where they belong.
 - Report what was tested and distinguish local validation from a real publication or deployment.
 
+## Product tests
+
+Prefer unit tests or in-JVM `DistributedQueryRunner` tests (including with Testcontainers) in the
+relevant module. Only add product tests in `testing/trino-product-tests` for packaged server/client
+integration or hosted/cross-engine external interoperability, and keep them to minimal smoke tests.
+See [`testing/trino-product-tests/DEVELOPER_GUIDE.md`](testing/trino-product-tests/DEVELOPER_GUIDE.md#when-to-write-a-product-test).
+
 ## Managed Hoglake sessions
 
 Use the [canonical M2 milestones](https://github.com/PostHog/hogtower/blob/main/docs/jwt-aws-session-design.md#m2-propagate-the-caller-jwt-through-trino).

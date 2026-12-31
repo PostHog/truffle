@@ -18,7 +18,9 @@ import io.airlift.slice.Slices;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Decimals;
+import io.trino.spi.type.RowType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
@@ -305,6 +307,97 @@ public class TestSimplifyExpressions
 
         assertExtractCommonPredicatesIsIdempotent(new Logical(OR, ImmutableList.of(conjunction, remaining)));
         assertExtractCommonPredicatesIsIdempotent(new Logical(OR, ImmutableList.of(remaining, conjunction)));
+    }
+
+    @Test
+    public void testExtractCommonPredicatesAlternatingTreesUnchanged()
+    {
+        int depth = 10;
+        Expression rightDeep = comparison(EQUAL, new Reference(BIGINT, "c" + depth), new Constant(BIGINT, (long) depth));
+        Expression leftDeep = rightDeep;
+        for (int i = depth - 1; i >= 0; i--) {
+            Expression leaf = comparison(EQUAL, new Reference(BIGINT, "c" + i), new Constant(BIGINT, (long) i));
+            Logical.Operator operator = i % 2 == 0 ? AND : OR;
+            rightDeep = new Logical(operator, ImmutableList.of(leaf, rightDeep));
+            leftDeep = new Logical(operator, ImmutableList.of(leftDeep, leaf));
+        }
+
+        assertThat(extractCommonPredicates(rightDeep)).isEqualTo(rightDeep);
+        assertThat(extractCommonPredicates(leftDeep)).isEqualTo(leftDeep);
+    }
+
+    @Test
+    public void testExtractCommonPredicatesPreservesFirstBranchOrder()
+    {
+        Reference a = new Reference(BOOLEAN, "a");
+        Reference b = new Reference(BOOLEAN, "b");
+        Reference c = new Reference(BOOLEAN, "c");
+        Reference d = new Reference(BOOLEAN, "d");
+        Reference e = new Reference(BOOLEAN, "e");
+        Reference f = new Reference(BOOLEAN, "f");
+        Reference g = new Reference(BOOLEAN, "g");
+        Reference h = new Reference(BOOLEAN, "h");
+
+        // Linear-scan intersection path (smallest branch has <= 4 terms)
+        Expression smallerSecondBranchLinear = new Logical(OR, ImmutableList.of(
+                new Logical(AND, ImmutableList.of(a, b, c, d, e)),
+                new Logical(AND, ImmutableList.of(d, a, f))));
+        assertThat(extractCommonPredicates(smallerSecondBranchLinear)).isEqualTo(new Logical(AND, ImmutableList.of(
+                a,
+                d,
+                new Logical(OR, ImmutableList.of(
+                        new Logical(AND, ImmutableList.of(b, c, e)),
+                        f)))));
+
+        // Set-based intersection path (smallest branch has > 4 terms)
+        Expression smallerSecondBranchSet = new Logical(OR, ImmutableList.of(
+                new Logical(AND, ImmutableList.of(a, b, c, d, e, f, g)),
+                new Logical(AND, ImmutableList.of(e, d, c, b, a, h))));
+        assertThat(extractCommonPredicates(smallerSecondBranchSet)).isEqualTo(new Logical(AND, ImmutableList.of(
+                a,
+                b,
+                c,
+                d,
+                e,
+                new Logical(OR, ImmutableList.of(
+                        new Logical(AND, ImmutableList.of(f, g)),
+                        h)))));
+    }
+
+    @Test
+    public void testExtractCommonPredicatesSimplifiesNestedChildren()
+    {
+        Reference a = new Reference(BOOLEAN, "a");
+        Reference b = new Reference(BOOLEAN, "b");
+        Reference c = new Reference(BOOLEAN, "c");
+        Reference d = new Reference(BOOLEAN, "d");
+
+        Expression nested = new Logical(AND, ImmutableList.of(
+                d,
+                new Logical(OR, ImmutableList.of(
+                        new Logical(AND, ImmutableList.of(a, b)),
+                        new Logical(AND, ImmutableList.of(a, c))))));
+        assertThat(extractCommonPredicates(nested)).isEqualTo(new Logical(AND, ImmutableList.of(
+                d,
+                a,
+                new Logical(OR, ImmutableList.of(b, c)))));
+    }
+
+    @Test
+    public void testExtractCommonPredicatesPreservesNonDeterministic()
+    {
+        Reference a = new Reference(BOOLEAN, "a");
+        Reference b = new Reference(BOOLEAN, "b");
+        ResolvedFunction random = FUNCTIONS.resolveFunction("random", ImmutableList.of());
+        Expression nonDeterministic = comparison(EQUAL, new Call(random, ImmutableList.of()), new Constant(DOUBLE, 0.5));
+
+        Expression nonDeterministicOr = new Logical(OR, ImmutableList.of(
+                new Logical(AND, ImmutableList.of(nonDeterministic, a)),
+                new Logical(AND, ImmutableList.of(nonDeterministic, b))));
+        assertThat(extractCommonPredicates(nonDeterministicOr)).isEqualTo(nonDeterministicOr);
+
+        Expression nonDeterministicDuplicate = new Logical(AND, ImmutableList.of(nonDeterministic, nonDeterministic));
+        assertThat(extractCommonPredicates(nonDeterministicDuplicate)).isEqualTo(nonDeterministicDuplicate);
     }
 
     @Test
@@ -647,6 +740,20 @@ public class TestSimplifyExpressions
         assertSimplifiesNumericTypes(
                 not(comparison(LESS_THAN_OR_EQUAL, new Reference(REAL, "R1"), new Reference(REAL, "R2"))),
                 not(comparison(LESS_THAN_OR_EQUAL, new Reference(REAL, "R1"), new Reference(REAL, "R2"))));
+
+        // Nested NaN: no negation pushdown for inequalities
+        ArrayType doubleArray = new ArrayType(DOUBLE);
+        assertSimplifiesNumericTypes(
+                not(comparison(LESS_THAN, new Reference(doubleArray, "A1"), new Reference(doubleArray, "A2"))),
+                not(comparison(LESS_THAN, new Reference(doubleArray, "A1"), new Reference(doubleArray, "A2"))));
+        RowType realRow = RowType.anonymous(ImmutableList.of(INTEGER, REAL));
+        assertSimplifiesNumericTypes(
+                not(comparison(GREATER_THAN_OR_EQUAL, new Reference(realRow, "W1"), new Reference(realRow, "W2"))),
+                not(comparison(GREATER_THAN_OR_EQUAL, new Reference(realRow, "W1"), new Reference(realRow, "W2"))));
+        ArrayType integerArray = new ArrayType(INTEGER);
+        assertSimplifiesNumericTypes(
+                not(comparison(LESS_THAN, new Reference(integerArray, "A1"), new Reference(integerArray, "A2"))),
+                comparison(GREATER_THAN_OR_EQUAL, new Reference(integerArray, "A1"), new Reference(integerArray, "A2")));
 
         // Multiple negations
         assertSimplifiesNumericTypes(

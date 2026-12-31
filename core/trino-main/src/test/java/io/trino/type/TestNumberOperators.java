@@ -13,12 +13,14 @@
  */
 package io.trino.type;
 
+import io.trino.Session;
 import io.trino.spi.type.SqlDecimal;
 import io.trino.spi.type.SqlNumber;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.sql.query.QueryAssertions.ExpressionAssertProvider;
-import io.trino.testing.QueryFailedException;
+import io.trino.testing.MaterializedResult;
+import io.trino.testing.MaterializedRow;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -26,12 +28,16 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
+import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Strings.nullToEmpty;
+import static io.trino.SystemSessionProperties.COLUMNAR_PROJECTION_ENABLED;
 import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
@@ -62,7 +68,9 @@ import static java.lang.Double.POSITIVE_INFINITY;
 import static java.lang.Double.isFinite;
 import static java.lang.Double.parseDouble;
 import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.math.RoundingMode.HALF_UP;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.offset;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -107,6 +115,7 @@ public class TestNumberOperators
     private final String[] decimals = new String[] {
             "0",
             "3",
+            "10000000",
             "1234",
             "1001",
             "3.14159",
@@ -134,6 +143,11 @@ public class TestNumberOperators
             "3.1416",
             "1234",
     };
+
+    // Bound the width of each single-row DECIMAL projection to avoid oversized plans and bytecode.
+    // DECIMAL uses one wide row instead of multi-row VALUES because multi-row VALUES coerces
+    // operands across rows to a single decimal precision and scale.
+    private static final int DECIMAL_BATCH_SIZE = 24;
 
     private QueryAssertions assertions;
 
@@ -166,32 +180,37 @@ public class TestNumberOperators
     @Test
     void testVerifyArithmeticWithBigDecimal()
     {
-        for (String left : bigDecimals) {
-            BigDecimal leftBigDecimal = new BigDecimal(left);
-            String leftExpression = "NUMBER '%s'".formatted(left);
-            for (String right : bigDecimals) {
-                BigDecimal rightBigDecimal = new BigDecimal(right);
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedArithmeticOperator.values()) {
-                    ExpressionAssertProvider operatorCall = assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression);
+        for (var testedOperator : TestedArithmeticOperator.values()) {
+            List<BinaryInput> inputs = new ArrayList<>();
+            List<SqlNumber> expectedValues = new ArrayList<>();
+            for (String left : bigDecimals) {
+                BigDecimal leftBigDecimal = new BigDecimal(left);
+                String leftExpression = "NUMBER '%s'".formatted(left);
+                for (String right : bigDecimals) {
+                    BigDecimal rightBigDecimal = new BigDecimal(right);
+                    String rightExpression = "NUMBER '%s'".formatted(right);
                     BigDecimal expected;
                     try {
                         expected = testedOperator.bigDecimalReferenceImplementation.apply(leftBigDecimal, rightBigDecimal);
                     }
                     catch (ArithmeticException e) {
                         if (nullToEmpty(e.getMessage()).matches("/ by zero|Division by zero|Division undefined|BigInteger divide by zero")) {
+                            ExpressionAssertProvider operatorCall = assertions.expression("l %s r".formatted(testedOperator.operator))
+                                    .binding("l", leftExpression)
+                                    .binding("r", rightExpression);
                             assertTrinoExceptionThrownBy(operatorCall::evaluate)
                                     .hasErrorCode(DIVISION_BY_ZERO);
                             continue;
                         }
                         throw new RuntimeException("Failed to calculate expected value for %s(%s, %s)".formatted(testedOperator.name(), left, right), e);
                     }
-                    assertThat(operatorCall).as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(number(expected.stripTrailingZeros().toString()));
+                    inputs.add(new BinaryInput(left, right));
+                    expectedValues.add(number(expected.stripTrailingZeros().toString()));
                 }
             }
+
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            assertResults(testedOperator.operator, inputs, actualValues, expectedValues);
         }
     }
 
@@ -201,21 +220,20 @@ public class TestNumberOperators
     @Test
     void testVerifyComparisonWithBigDecimal()
     {
-        for (String left : bigDecimals) {
-            BigDecimal leftBigDecimal = new BigDecimal(left);
-            String leftExpression = "NUMBER '%s'".formatted(left);
-            for (String right : bigDecimals) {
-                BigDecimal rightBigDecimal = new BigDecimal(right);
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedComparisonOperator.values()) {
-                    boolean expected = testedOperator.bigDecimalReferenceImplementation.test(leftBigDecimal, rightBigDecimal);
-                    assertThat(assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression))
-                            .as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(expected);
+        for (var testedOperator : TestedComparisonOperator.values()) {
+            List<BinaryInput> inputs = new ArrayList<>();
+            List<Boolean> expectedValues = new ArrayList<>();
+            for (String left : bigDecimals) {
+                BigDecimal leftBigDecimal = new BigDecimal(left);
+                for (String right : bigDecimals) {
+                    BigDecimal rightBigDecimal = new BigDecimal(right);
+                    inputs.add(new BinaryInput(left, right));
+                    expectedValues.add(testedOperator.bigDecimalReferenceImplementation.test(leftBigDecimal, rightBigDecimal));
                 }
             }
+
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            assertResults(testedOperator.operator, inputs, actualValues, expectedValues);
         }
     }
 
@@ -225,32 +243,35 @@ public class TestNumberOperators
     @Test
     void testVerifyArithmeticWithTrinoDecimal()
     {
-        for (String left : decimals) {
-            String leftExpression = "NUMBER '%s'".formatted(left);
-            for (String right : decimals) {
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedArithmeticOperator.values()) {
-                    ExpressionAssertProvider operatorCall = assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression);
-                    SqlDecimal expected;
-                    try {
-                        expected = (SqlDecimal) assertions.expression("l %s r".formatted(testedOperator.operator))
+        for (var testedOperator : TestedArithmeticOperator.values()) {
+            List<BinaryInput> inputs = new ArrayList<>();
+            for (String left : decimals) {
+                for (String right : decimals) {
+                    if (new BigDecimal(right).signum() == 0 && List.of("/", "%").contains(testedOperator.operator)) {
+                        ExpressionAssertProvider decimalCall = assertions.expression("l %s r".formatted(testedOperator.operator))
                                 .binding("l", "DECIMAL '%s'".formatted(left))
-                                .binding("r", "DECIMAL '%s'".formatted(right))
-                                .evaluate().value();
+                                .binding("r", "DECIMAL '%s'".formatted(right));
+                        assertTrinoExceptionThrownBy(decimalCall::evaluate)
+                                .hasErrorCode(DIVISION_BY_ZERO);
+                        ExpressionAssertProvider numberCall = assertions.expression("l %s r".formatted(testedOperator.operator))
+                                .binding("l", "NUMBER '%s'".formatted(left))
+                                .binding("r", "NUMBER '%s'".formatted(right));
+                        assertTrinoExceptionThrownBy(numberCall::evaluate)
+                                .hasErrorCode(DIVISION_BY_ZERO);
+                        continue;
                     }
-                    catch (QueryFailedException e) {
-                        if (nullToEmpty(e.getMessage()).matches("Division by zero")) {
-                            assertTrinoExceptionThrownBy(operatorCall::evaluate)
-                                    .hasErrorCode(DIVISION_BY_ZERO);
-                            continue;
-                        }
-                        throw new RuntimeException("Failed to calculate expected value for %s(%s, %s)".formatted(testedOperator.name(), left, right), e);
-                    }
-                    assertThat(operatorCall).as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(number(expected.toBigDecimal().stripTrailingZeros().toString()));
+                    inputs.add(new BinaryInput(left, right));
                 }
+            }
+
+            List<Object> expectedDecimals = evaluateDecimalBinaryOperator(testedOperator.operator, inputs);
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            for (int i = 0; i < inputs.size(); i++) {
+                BinaryInput input = inputs.get(i);
+                SqlDecimal expected = (SqlDecimal) expectedDecimals.get(i);
+                assertThat(actualValues.get(i))
+                        .as("%s(NUMBER '%s', NUMBER '%s')", testedOperator.operator, input.left(), input.right())
+                        .isEqualTo(number(expected.toBigDecimal().stripTrailingZeros().toString()));
             }
         }
     }
@@ -261,22 +282,17 @@ public class TestNumberOperators
     @Test
     void testVerifyComparisonWithTrinoDecimal()
     {
+        List<BinaryInput> inputs = new ArrayList<>();
         for (String left : decimals) {
-            String leftExpression = "NUMBER '%s'".formatted(left);
             for (String right : decimals) {
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedComparisonOperator.values()) {
-                    boolean expected = (boolean) assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", "DECIMAL '%s'".formatted(left))
-                            .binding("r", "DECIMAL '%s'".formatted(right))
-                            .evaluate().value();
-                    assertThat(assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression))
-                            .as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(expected);
-                }
+                inputs.add(new BinaryInput(left, right));
             }
+        }
+
+        for (var testedOperator : TestedComparisonOperator.values()) {
+            List<Object> expectedValues = evaluateDecimalBinaryOperator(testedOperator.operator, inputs);
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            assertResults(testedOperator.operator, inputs, actualValues, expectedValues);
         }
     }
 
@@ -286,32 +302,41 @@ public class TestNumberOperators
     @Test
     void testVerifyArithmeticWithTrinoDouble()
     {
+        List<BinaryInput> allInputs = new ArrayList<>();
         for (String left : doubles) {
-            String leftExpression = "NUMBER '%s'".formatted(left);
             for (String right : doubles) {
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedArithmeticOperator.values()) {
+                allInputs.add(new BinaryInput(left, right));
+            }
+        }
+
+        for (var testedOperator : TestedArithmeticOperator.values()) {
+            List<Object> doubleResults = evaluateBinaryOperator(testedOperator.operator, allInputs, "DOUBLE");
+            List<BinaryInput> inputs = new ArrayList<>();
+            List<Double> expectedValues = new ArrayList<>();
+            for (int i = 0; i < allInputs.size(); i++) {
+                BinaryInput input = allInputs.get(i);
+                Double expected = (Double) doubleResults.get(i);
+                if (isFinite(parseDouble(input.left())) && parseDouble(input.right()) == 0.0 && List.of("/", "%").contains(testedOperator.operator) && !isFinite(expected)) {
+                    // For "Division by zero" we align with decimal semantics instead
                     ExpressionAssertProvider operatorCall = assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression);
-                    Double expected = (Double) assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", "DOUBLE '%s'".formatted(left))
-                            .binding("r", "DOUBLE '%s'".formatted(right))
-                            .evaluate().value();
-                    if (isFinite(parseDouble(left)) && parseDouble(right) == 0.0 && List.of("/", "%").contains(testedOperator.operator) && !isFinite(expected)) {
-                        // For "Division by zero" we align with decimal semantics instead
-                        assertTrinoExceptionThrownBy(operatorCall::evaluate)
-                                .hasErrorCode(DIVISION_BY_ZERO);
-                        continue;
-                    }
-                    assertThat(operatorCall)
-                            .as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .satisfies(result -> {
-                                SqlNumber sqlNumber = (SqlNumber) result;
-                                assertThat(parseDouble(sqlNumber.toString()))
-                                        .isEqualTo(expected, offset(1e-4));
-                            });
+                            .binding("l", "NUMBER '%s'".formatted(input.left()))
+                            .binding("r", "NUMBER '%s'".formatted(input.right()));
+                    assertTrinoExceptionThrownBy(operatorCall::evaluate)
+                            .hasErrorCode(DIVISION_BY_ZERO);
+                    continue;
                 }
+                inputs.add(input);
+                expectedValues.add(expected);
+            }
+
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            for (int i = 0; i < inputs.size(); i++) {
+                BinaryInput input = inputs.get(i);
+                Double expected = expectedValues.get(i);
+                SqlNumber sqlNumber = (SqlNumber) actualValues.get(i);
+                assertThat(parseDouble(sqlNumber.toString()))
+                        .as("%s(NUMBER '%s', NUMBER '%s')", testedOperator.operator, input.left(), input.right())
+                        .isEqualTo(expected, offset(1e-4));
             }
         }
     }
@@ -322,24 +347,175 @@ public class TestNumberOperators
     @Test
     void testVerifyComparisonWithTrinoDouble()
     {
+        List<BinaryInput> inputs = new ArrayList<>();
         for (String left : doubles) {
-            String leftExpression = "NUMBER '%s'".formatted(left);
             for (String right : doubles) {
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedComparisonOperator.values()) {
-                    boolean expected = (Boolean) assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", "DOUBLE '%s'".formatted(left))
-                            .binding("r", "DOUBLE '%s'".formatted(right))
-                            .evaluate().value();
-                    assertThat(assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression))
-                            .as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(expected);
-                }
+                inputs.add(new BinaryInput(left, right));
             }
         }
+
+        for (var testedOperator : TestedComparisonOperator.values()) {
+            List<Object> expectedValues = evaluateBinaryOperator(testedOperator.operator, inputs, "DOUBLE");
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            assertResults(testedOperator.operator, inputs, actualValues, expectedValues);
+        }
     }
+
+    private static void assertResults(String operator, List<BinaryInput> inputs, List<Object> actualValues, List<?> expectedValues)
+    {
+        for (int i = 0; i < inputs.size(); i++) {
+            BinaryInput input = inputs.get(i);
+            assertThat(actualValues.get(i))
+                    .as("%s(NUMBER '%s', NUMBER '%s')", operator, input.left(), input.right())
+                    .isEqualTo(expectedValues.get(i));
+        }
+    }
+
+    private List<Object> evaluateBinaryOperator(String operator, List<BinaryInput> inputs, String literalType)
+    {
+        String fullQuery = buildBinaryValuesQuery(operator, inputs, literalType) + "WHERE rand() >= 0";
+        String foldedQuery = buildFoldedBinaryValuesQuery(operator, inputs, literalType);
+        return evaluateInAllModes(
+                operator,
+                inputs,
+                literalType,
+                fullQuery,
+                foldedQuery,
+                result -> extractIndexedResults(result, inputs.size()));
+    }
+
+    private static String buildBinaryValuesQuery(String operator, List<BinaryInput> inputs, String literalType)
+    {
+        String rows = IntStream.range(0, inputs.size())
+                .mapToObj(i -> {
+                    BinaryInput input = inputs.get(i);
+                    return "ROW(%d, %s '%s', %s '%s')".formatted(i, literalType, input.left(), literalType, input.right());
+                })
+                .collect(joining(",\n"));
+        return """
+               SELECT idx, l %s r
+               FROM (
+                   VALUES
+                   %s
+               ) t(idx, l, r)
+               """.formatted(operator, rows);
+    }
+
+    private static String buildFoldedBinaryValuesQuery(String operator, List<BinaryInput> inputs, String literalType)
+    {
+        String rows = IntStream.range(0, inputs.size())
+                .mapToObj(i -> {
+                    BinaryInput input = inputs.get(i);
+                    return "ROW(%d, %s '%s' %s %s '%s')".formatted(i, literalType, input.left(), operator, literalType, input.right());
+                })
+                .collect(joining(",\n"));
+        return """
+               VALUES
+               %s
+               """.formatted(rows);
+    }
+
+    private static List<Object> extractIndexedResults(MaterializedResult result, int expectedSize)
+    {
+        Object[] ordered = new Object[expectedSize];
+        assertThat(result.getRowCount()).isEqualTo(expectedSize);
+        for (MaterializedRow row : result.getMaterializedRows()) {
+            ordered[(Integer) row.getField(0)] = row.getField(1);
+        }
+        List<Object> values = new ArrayList<>(expectedSize);
+        for (Object value : ordered) {
+            values.add(value);
+        }
+        return values;
+    }
+
+    private List<Object> evaluateDecimalBinaryOperator(String operator, List<BinaryInput> inputs)
+    {
+        List<Object> results = new ArrayList<>(inputs.size());
+        for (int start = 0; start < inputs.size(); start += DECIMAL_BATCH_SIZE) {
+            int end = min(start + DECIMAL_BATCH_SIZE, inputs.size());
+            List<BinaryInput> batch = inputs.subList(start, end);
+            List<String> selectItems = new ArrayList<>(batch.size());
+            List<String> values = new ArrayList<>(batch.size() * 2);
+            List<String> columns = new ArrayList<>(batch.size() * 2);
+            for (int slot = 0; slot < batch.size(); slot++) {
+                BinaryInput input = batch.get(slot);
+                selectItems.add("l%d %s r%d".formatted(slot, operator, slot));
+                values.add("DECIMAL '%s'".formatted(input.left()));
+                values.add("DECIMAL '%s'".formatted(input.right()));
+                columns.add("l" + slot);
+                columns.add("r" + slot);
+            }
+            String baseQuery =
+                    """
+                    SELECT %s
+                    FROM (
+                        VALUES ROW(%s)
+                    ) t(%s)
+                    """.formatted(
+                            String.join(", ", selectItems),
+                            String.join(", ", values),
+                            String.join(", ", columns));
+            String fullQuery = baseQuery + "WHERE rand() >= 0";
+
+            results.addAll(evaluateInAllModes(
+                    operator,
+                    batch,
+                    "DECIMAL",
+                    fullQuery,
+                    baseQuery,
+                    result -> result.getMaterializedRows().getFirst().getFields()));
+        }
+        return results;
+    }
+
+    // Mirrors QueryAssertions.ExpressionAssertProvider.evaluate: fullQuery adds "WHERE rand() >= 0"
+    // to prevent constant folding so both columnar and generated projections run, while foldedQuery
+    // exercises constant folding in the interpreter.
+    private List<Object> evaluateInAllModes(
+            String operator,
+            List<BinaryInput> inputs,
+            String literalType,
+            String fullQuery,
+            String foldedQuery,
+            Function<MaterializedResult, List<Object>> extractor)
+    {
+        Session defaultSession = assertions.getDefaultSession();
+        Session columnarSession = assertions.sessionBuilder()
+                .setSystemProperty(COLUMNAR_PROJECTION_ENABLED, "true")
+                .build();
+        Session generatedSession = assertions.sessionBuilder()
+                .setSystemProperty(COLUMNAR_PROJECTION_ENABLED, "false")
+                .build();
+
+        MaterializedResult columnarResult = assertions.getQueryRunner().execute(columnarSession, fullQuery);
+        MaterializedResult generatedResult = assertions.getQueryRunner().execute(generatedSession, fullQuery);
+        MaterializedResult foldedResult = assertions.getQueryRunner().execute(defaultSession, foldedQuery);
+
+        assertThat(generatedResult.getTypes())
+                .as("columnar vs generated type mismatch for %s %s", literalType, operator)
+                .isEqualTo(columnarResult.getTypes());
+        assertThat(foldedResult.getTypes())
+                .as("evaluation engine vs interpreter type mismatch for %s %s", literalType, operator)
+                .isEqualTo(columnarResult.getTypes());
+
+        List<Object> columnar = extractor.apply(columnarResult);
+        List<Object> generated = extractor.apply(generatedResult);
+        List<Object> folded = extractor.apply(foldedResult);
+
+        for (int i = 0; i < inputs.size(); i++) {
+            BinaryInput input = inputs.get(i);
+            assertThat(generated.get(i))
+                    .as("columnar vs generated mismatch for %s '%s' %s %s '%s'", literalType, input.left(), operator, literalType, input.right())
+                    .isEqualTo(columnar.get(i));
+            assertThat(folded.get(i))
+                    .as("evaluation engine vs interpreter mismatch for %s '%s' %s %s '%s'", literalType, input.left(), operator, literalType, input.right())
+                    .isEqualTo(columnar.get(i));
+        }
+        return columnar;
+    }
+
+    private record BinaryInput(String left, String right) {}
 
     @Test
     void testAdd()
@@ -536,14 +712,8 @@ public class TestNumberOperators
                 .isEqualTo(number("-2.469135780246913578E+19"));
 
         // negative numbers
-        assertThat(assertions.operator(SUBTRACT, "NUMBER '12345678901234567890'", "NUMBER '12345678901234567890'"))
-                .isEqualTo(number("0"));
-
         assertThat(assertions.operator(SUBTRACT, "NUMBER '-12345678901234567890'", "NUMBER '-12345678901234567890'"))
                 .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(SUBTRACT, "NUMBER '-12345678901234567890'", "NUMBER '12345678901234567890'"))
-                .isEqualTo(number("-2.469135780246913578E+19"));
 
         assertThat(assertions.operator(SUBTRACT, "NUMBER '12345678901234567890'", "NUMBER '12345678901234567891'"))
                 .isEqualTo(number("-1"));
@@ -687,18 +857,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(MULTIPLY, "NUMBER '.1234567890123456'", "NUMBER '.3'"))
                 .isEqualTo(number("0.03703703670370368"));
 
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '0'", "NUMBER '1'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '0'", "NUMBER '-1'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '1'", "NUMBER '0'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '-1'", "NUMBER '0'"))
-                .isEqualTo(number("0"));
-
         assertThat(assertions.operator(MULTIPLY, "NUMBER '12345678901234567'", "NUMBER '123456789012345670'"))
                 .isEqualTo(number("1.52415787532388345526596755677489E+33"));
 
@@ -752,18 +910,6 @@ public class TestNumberOperators
 
         assertThat(assertions.operator(MULTIPLY, "NUMBER '3'", "NUMBER '.12345678901234567890123456789012345678'"))
                 .isEqualTo(number("0.37037036703703703670370370367037037034"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '0'", "NUMBER '1'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '0'", "NUMBER '-1'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '1'", "NUMBER '0'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '-1'", "NUMBER '0'"))
-                .isEqualTo(number("0"));
 
         assertThat(assertions.operator(MULTIPLY, "NUMBER '3'", "NUMBER '2'"))
                 .isEqualTo(number("6"));
@@ -910,7 +1056,21 @@ public class TestNumberOperators
                 .isEqualTo(number("3"));
 
         assertThat(assertions.operator(DIVIDE, "NUMBER '999999999999999999'", "NUMBER '500000000000000000'"))
-                .isEqualTo(number("2"));
+                .isEqualTo(number("1.999999999999999998"));
+
+        // trailing zeros of an integer count as digits, as they do for decimal division
+        assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '10000000'"))
+                .isEqualTo(number("1E-7"));
+
+        assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '2000000'"))
+                .isEqualTo(number("5E-7"));
+
+        assertThat(assertions.operator(DIVIDE, "NUMBER '10000000'", "NUMBER '1234567'"))
+                .isEqualTo(number("8.10000591"));
+
+        // the result keeps the maximum precision of 200 digits
+        assertThat(assertions.operator(DIVIDE, "NUMBER '1e300'", "NUMBER '3'"))
+                .isEqualTo(number("3." + "3".repeat(199) + "E+299"));
 
         assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '999999999999999999'"))
                 .isEqualTo(number("1E-18"));
@@ -1004,15 +1164,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(DIVIDE, "NUMBER '-500000000000000000000000000000070'", "NUMBER '-50'"))
                 .isEqualTo(number("10000000000000000000000000000001.4"));
 
-        assertThat(assertions.operator(DIVIDE, "NUMBER '-1'", "NUMBER '2'"))
-                .isEqualTo(number("-0.5"));
-
-        assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '-2'"))
-                .isEqualTo(number("-0.5"));
-
-        assertThat(assertions.operator(DIVIDE, "NUMBER '-1'", "NUMBER '3'"))
-                .isEqualTo(number("-0.333333"));
-
         assertThat(assertions.operator(DIVIDE, "NUMBER '0.1'", "NUMBER '.0000000000000000001'"))
                 .isEqualTo(number("1E+18"));
 
@@ -1097,9 +1248,6 @@ public class TestNumberOperators
 
         assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '0.0000000000000000000000000000000000000'")::evaluate)
                 .hasErrorCode(DIVISION_BY_ZERO);
-
-        assertThat(assertions.operator(DIVIDE, "NUMBER '1000'", "NUMBER '25'"))
-                .isEqualTo(number("4E+1"));
 
         assertThat(assertions.operator(DIVIDE, "NUMBER '-Infinity'", "NUMBER '0'"))
                 .isEqualTo(number(NEGATIVE_INFINITY));
@@ -1216,21 +1364,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(MODULO, "NUMBER '-9'", "NUMBER '-3'"))
                 .isEqualTo(number("0"));
 
-        assertThat(assertions.operator(MODULO, "NUMBER '0'", "NUMBER '3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '0'", "NUMBER '-3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7.00000000000000000'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
         assertThat(assertions.operator(MODULO, "NUMBER '-7.00000000000000000'", "NUMBER '3'"))
                 .isEqualTo(number("-1"));
 
@@ -1345,21 +1478,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(MODULO, "NUMBER '-9.000000000000000000000000000000000000'", "NUMBER '-3'"))
                 .isEqualTo(number("0"));
 
-        assertThat(assertions.operator(MODULO, "NUMBER '0'", "NUMBER '3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '0'", "NUMBER '-3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
         assertThat(assertions.operator(MODULO, "NUMBER '-7'", "NUMBER '3'"))
                 .isEqualTo(number("-1"));
 
@@ -1368,18 +1486,6 @@ public class TestNumberOperators
 
         assertThat(assertions.operator(MODULO, "NUMBER '-7'", "NUMBER '-3'"))
                 .isEqualTo(number("-1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '9'", "NUMBER '3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '-9'", "NUMBER '3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '9'", "NUMBER '-3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '-9'", "NUMBER '-3'"))
-                .isEqualTo(number("0"));
 
         // division by zero tests
         assertTrinoExceptionThrownBy(assertions.operator(MODULO, "NUMBER '1'", "NUMBER '0'")::evaluate)
@@ -1392,9 +1498,6 @@ public class TestNumberOperators
                 .hasErrorCode(DIVISION_BY_ZERO);
 
         assertTrinoExceptionThrownBy(assertions.operator(MODULO, "NUMBER '1'", "NUMBER '0.0000000000000000000000000000000000000'")::evaluate)
-                .hasErrorCode(DIVISION_BY_ZERO);
-
-        assertTrinoExceptionThrownBy(assertions.operator(MODULO, "NUMBER '1'", "NUMBER '0'")::evaluate)
                 .hasErrorCode(DIVISION_BY_ZERO);
 
         assertThat(assertions.operator(MODULO, "NUMBER '-Infinity'", "NUMBER '0'"))
@@ -1450,6 +1553,47 @@ public class TestNumberOperators
 
         assertThat(assertions.operator(MODULO, "NUMBER 'NaN'", "NUMBER 'NaN'"))
                 .isEqualTo(number(NaN));
+    }
+
+    @Test
+    void testArithmeticResultOutOfRange()
+    {
+        assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1e16380'", "NUMBER '1e-10'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1e-16383'", "NUMBER '3'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '9e16383'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '1e16383'"))
+                .isEqualTo(number("1E-16383"));
+
+        assertTrinoExceptionThrownBy(assertions.operator(ADD, "NUMBER '5e16384'", "NUMBER '5e16384'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(SUBTRACT, "NUMBER '-5e16384'", "NUMBER '5e16384'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(MULTIPLY, "NUMBER '1e16380'", "NUMBER '1e10'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        // remainder 10e16384 is stored as 1e16385, which is past the limit
+        assertTrinoExceptionThrownBy(assertions.operator(MODULO, "NUMBER '25e16384'", "NUMBER '15e16384'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertThat(assertions.expression("try(a + b)")
+                .binding("a", "NUMBER '5e16384'")
+                .binding("b", "NUMBER '5e16384'"))
+                .isNull(NUMBER);
     }
 
     @Test
@@ -1703,11 +1847,6 @@ public class TestNumberOperators
         assertThat(assertions.expression("a != b")
                 .binding("a", "NUMBER '37.0'")
                 .binding("b", "NUMBER '38'"))
-                .isEqualTo(true);
-
-        assertThat(assertions.expression("a != b")
-                .binding("a", "NUMBER '37'")
-                .binding("b", "NUMBER '-37'"))
                 .isEqualTo(true);
 
         assertThat(assertions.expression("a != b")
@@ -3309,13 +3448,13 @@ public class TestNumberOperators
         assertThat(assertions.operator(IDENTICAL, "NUMBER '37'", "NUMBER '37'"))
                 .isEqualTo(true);
 
-        assertThat(assertions.operator(IDENTICAL, "37", "38"))
+        assertThat(assertions.operator(IDENTICAL, "NUMBER '37'", "NUMBER '38'"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "NULL", "37"))
+        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS number)", "NUMBER '37'"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "37", "NULL"))
+        assertThat(assertions.operator(IDENTICAL, "NUMBER '37'", "CAST(NULL AS number)"))
                 .isEqualTo(false);
 
         assertThat(assertions.operator(IDENTICAL, "NUMBER '-2'", "NUMBER '-3'"))
@@ -3336,9 +3475,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(IDENTICAL, "NUMBER '12345678901234567.89012345678901234567'", "CAST(NULL AS number)"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS number)", "CAST(NULL AS number)"))
-                .isEqualTo(true);
-
         assertThat(assertions.operator(IDENTICAL, "NUMBER '-12345678901234567.89012345678901234567'", "NUMBER '-12345678901234567.89012345678901234567'"))
                 .isEqualTo(true);
 
@@ -3347,12 +3483,6 @@ public class TestNumberOperators
 
         assertThat(assertions.operator(IDENTICAL, "NUMBER '12345678901234567.89012345678901234567'", "NUMBER '-3'"))
                 .isEqualTo(false);
-
-        assertThat(assertions.operator(IDENTICAL, "NUMBER '12345678901234567.89012345678901234567'", "CAST(NULL AS number)"))
-                .isEqualTo(false);
-
-        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS number)", "CAST(NULL AS number)"))
-                .isEqualTo(true);
 
         assertThat(assertions.operator(IDENTICAL, "NUMBER '00000000000000007.80000000000000000000'", "NUMBER '7.8'"))
                 .isEqualTo(true);
@@ -3374,22 +3504,25 @@ public class TestNumberOperators
                 .isEqualTo(false);
 
         // delegation from other operator (exercises block-position convention implementation)
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1.23, 4.56]", "ARRAY [1.23, 4.56]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1.23', NUMBER '4.56']", "ARRAY [NUMBER '1.23', NUMBER '4.56']"))
                 .isEqualTo(true);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1.23, NULL]", "ARRAY [1.23, 4.56]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1.23', NUMBER '4.56']", "ARRAY [NUMBER '1.23', NUMBER '4.57']"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1.23, NULL]", "ARRAY [NULL, 4.56]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1.23', NULL]", "ARRAY [NUMBER '1.23', NUMBER '4.56']"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1234567890.123456789, 9876543210.987654321]", "ARRAY [1234567890.123456789, 9876543210.987654321]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1.23', NULL]", "ARRAY [NULL, NUMBER '4.56']"))
+                .isEqualTo(false);
+
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1234567890.123456789', NUMBER '9876543210.987654321']", "ARRAY [NUMBER '1234567890.123456789', NUMBER '9876543210.987654321']"))
                 .isEqualTo(true);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1234567890.123456789, NULL]", "ARRAY [1234567890.123456789, 9876543210.987654321]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1234567890.123456789', NULL]", "ARRAY [NUMBER '1234567890.123456789', NUMBER '9876543210.987654321']"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1234567890.123456789, NULL]", "ARRAY [NULL, 9876543210.987654321]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1234567890.123456789', NULL]", "ARRAY [NULL, NUMBER '9876543210.987654321']"))
                 .isEqualTo(false);
 
         assertThat(assertions.operator(IDENTICAL, "NUMBER 'NaN'", "NUMBER 'NaN'"))
@@ -3407,6 +3540,63 @@ public class TestNumberOperators
 
         assertThat(assertions.query("SELECT count(*) FROM (VALUES NUMBER 'NaN', NUMBER 'NaN', NUMBER 'NaN') t(n) GROUP BY n"))
                 .matches("VALUES BIGINT '3'");
+    }
+
+    @Test
+    void testMinMaxSkipNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT min(n), max(n), min_by(k, n), max_by(k, n)
+                FROM (VALUES (NUMBER '2', 'two'), (NUMBER 'NaN', 'nan'), (NUMBER '1', 'one')) t(n, k)
+                """))
+                .matches("VALUES (NUMBER '1', NUMBER '2', 'one', 'two')");
+
+        assertThat(assertions.query(
+                """
+                SELECT min(n, 3), max(n, 3)
+                FROM (VALUES NUMBER '2', NUMBER 'NaN', NUMBER '1') t(n)
+                """))
+                .matches("VALUES (ARRAY[NUMBER '1', NUMBER '2', NUMBER 'NaN'], ARRAY[NUMBER '2', NUMBER '1', NUMBER 'NaN'])");
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    array_min(ARRAY[NUMBER '2', NUMBER 'NaN', NUMBER '1']),
+                    array_max(ARRAY[NUMBER '2', NUMBER 'NaN', NUMBER '1']),
+                    least(NUMBER '2', NUMBER 'NaN', NUMBER '1'),
+                    greatest(NUMBER '2', NUMBER 'NaN', NUMBER '1')
+                """))
+                .matches("VALUES (NUMBER '1', NUMBER '2', NUMBER '1', NUMBER '2')");
+
+        assertThat(assertions.query(
+                """
+                SELECT min(n), max(n)
+                FROM (VALUES NUMBER 'NaN', NUMBER 'NaN') t(n)
+                """))
+                .matches("VALUES (NUMBER 'NaN', NUMBER 'NaN')");
+    }
+
+    @Test
+    void testOrderByNaN()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    array_agg(n ORDER BY n ASC NULLS FIRST),
+                    array_agg(n ORDER BY n ASC NULLS LAST),
+                    array_agg(n ORDER BY n DESC NULLS FIRST),
+                    array_agg(n ORDER BY n DESC NULLS LAST)
+                FROM (VALUES NUMBER '2', NUMBER 'NaN', NULL, NUMBER '1') t(n)
+                """))
+                .matches(
+                        """
+                        VALUES (
+                            ARRAY[NULL, NUMBER 'NaN', NUMBER '1', NUMBER '2'],
+                            ARRAY[NUMBER '1', NUMBER '2', NUMBER 'NaN', NULL],
+                            ARRAY[NULL, NUMBER '2', NUMBER '1', NUMBER 'NaN'],
+                            ARRAY[NUMBER 'NaN', NUMBER '2', NUMBER '1', NULL])
+                        """);
     }
 
     @Test
@@ -3439,20 +3629,8 @@ public class TestNumberOperators
         assertThat(assertions.function("nullif", "CAST(NULL AS number)", "NUMBER '12345678901234567.89012345678901234567'"))
                 .isNull(NUMBER);
 
-        assertThat(assertions.function("nullif", "CAST(NULL AS number)", "CAST(NULL AS number)"))
-                .isNull(NUMBER);
-
         assertThat(assertions.function("nullif", "NUMBER '12345678901234567.89012345678901234567'", "NUMBER '-3'"))
                 .isEqualTo(number("12345678901234567.89012345678901234567"));
-
-        assertThat(assertions.function("nullif", "NUMBER '12345678901234567.89012345678901234567'", "CAST(NULL AS number)"))
-                .isEqualTo(number("12345678901234567.89012345678901234567"));
-
-        assertThat(assertions.function("nullif", "NUMBER '12345678901234567.89012345678901234567'", "NUMBER '12345678901234567.89012345678901234567'"))
-                .isNull(NUMBER);
-
-        assertThat(assertions.function("nullif", "CAST(NULL AS number)", "NUMBER '12345678901234567.89012345678901234567'"))
-                .isNull(NUMBER);
 
         // with unknown
         assertThat(assertions.function("nullif", "NULL", "NULL"))
@@ -3482,9 +3660,6 @@ public class TestNumberOperators
 
         assertThat(assertions.function("coalesce", "NUMBER '3'", "NUMBER '2.1'", "null", "CAST(NULL AS number)"))
                 .isEqualTo(number("3"));
-
-        assertThat(assertions.function("coalesce", "CAST(NULL AS number)", "null", "CAST(NULL AS number)"))
-                .isNull(NUMBER);
     }
 
     @Test
@@ -3929,12 +4104,21 @@ public class TestNumberOperators
                 .hasMessage("Value 1E+9 cannot be represented as varchar(3)");
     }
 
+    private static BigDecimal divideLikeDecimal(BigDecimal dividend, BigDecimal divisor)
+    {
+        BigDecimal strippedDividend = dividend.stripTrailingZeros();
+        BigDecimal strippedDivisor = divisor.stripTrailingZeros();
+        int dividendScale = max(strippedDividend.scale(), 0);
+        int divisorPrecision = strippedDivisor.precision() - min(strippedDivisor.scale(), 0);
+        return dividend.divide(divisor, max(6, dividendScale + divisorPrecision + 1), HALF_UP);
+    }
+
     private enum TestedArithmeticOperator
     {
         ADD("+", BigDecimal::add),
         SUBTRACT("-", BigDecimal::subtract),
         MULTIPLY("*", BigDecimal::multiply),
-        DIVIDE("/", (a, b) -> a.divide(b, max(6, a.stripTrailingZeros().scale() + b.stripTrailingZeros().precision() + 1), HALF_UP)),
+        DIVIDE("/", TestNumberOperators::divideLikeDecimal),
         MODULO("%", BigDecimal::remainder),
         /**/;
 

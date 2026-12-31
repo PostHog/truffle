@@ -30,7 +30,6 @@ import io.trino.jsonpath.ir.IrNegationPredicate;
 import io.trino.jsonpath.ir.IrPathNode;
 import io.trino.jsonpath.ir.IrPredicate;
 import io.trino.jsonpath.ir.IrStartsWithPredicate;
-import io.trino.operator.scalar.JoniRegexpFunctions;
 import io.trino.operator.scalar.StringFunctions;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.CharType;
@@ -193,9 +192,9 @@ class PathPredicateEvaluationVisitor
         }
 
         // try to find a quick error, i.e. a pair of left and right items which are of non-comparable categories
-        if (leftHasNonScalar && rightHasNonScalar ||
-                leftHasNonScalar && rightHasScalar ||
-                leftHasScalar && rightHasNonScalar) {
+        if ((leftHasNonScalar && rightHasNonScalar) ||
+                (leftHasNonScalar && rightHasScalar) ||
+                (leftHasScalar && rightHasNonScalar)) {
             return null;
         }
 
@@ -206,8 +205,8 @@ class PathPredicateEvaluationVisitor
             found = true;
         }
         if (node.operator() == NOT_EQUAL) {
-            if (leftHasJsonNull && (rightHasScalar || rightHasNonScalar) ||
-                    rightHasJsonNull && (leftHasScalar || leftHasNonScalar)) {
+            if ((leftHasJsonNull && (rightHasScalar || rightHasNonScalar)) ||
+                    (rightHasJsonNull && (leftHasScalar || leftHasNonScalar))) {
                 found = true;
             }
         }
@@ -395,7 +394,7 @@ class PathPredicateEvaluationVisitor
             if (value == null) {
                 return null;
             }
-            if (JoniRegexpFunctions.regexpLike(value, node.regex())) {
+            if (node.matches(value)) {
                 found = true;
             }
         }

@@ -13,8 +13,6 @@
  */
 package io.trino.plugin.deltalake.transactionlog;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -32,12 +30,15 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.VarcharType;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,8 +49,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.Resources.getResource;
 import static io.trino.plugin.deltalake.DeltaLakeColumnType.REGULAR;
+import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getDeletedFileRetentionDuration;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.isDeletionVectorEnabled;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.isDeletionVectorSupported;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.parseIntervalDuration;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.serializeColumnType;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.serializeSchemaAsJson;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.serializeStatsAsJson;
@@ -68,11 +72,14 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_SECONDS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static io.trino.type.IntervalYearMonthType.INTERVAL_YEAR_MONTH;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestDeltaLakeSchemaSupport
 {
@@ -157,7 +164,6 @@ public class TestDeltaLakeSchemaSupport
 
     @Test
     public void testSerializeStatisticsAsJson()
-            throws JsonProcessingException
     {
         assertThat(serializeStatsAsJson(
                 new DeltaLakeJsonFileStatistics(
@@ -170,7 +176,6 @@ public class TestDeltaLakeSchemaSupport
 
     @Test
     public void testSerializeStatisticsWithNullValuesAsJson()
-            throws JsonProcessingException
     {
         Map<String, Object> minValues = new HashMap<>();
         Map<String, Object> maxValues = new HashMap<>();
@@ -236,38 +241,40 @@ public class TestDeltaLakeSchemaSupport
                 REGULAR,
                 Optional.empty());
 
-        URL expected = getResource("io/trino/plugin/deltalake/transactionlog/schema/nested_schema.json");
-        JsonMapper jsonMapper = new JsonMapper();
+        try (InputStream expected = getResource("io/trino/plugin/deltalake/transactionlog/schema/nested_schema.json").openStream()) {
+            JsonMapper jsonMapper = new JsonMapper();
 
-        List<DeltaLakeColumnHandle> columnHandles = ImmutableList.of(arrayColumn, structColumn, mapColumn);
-        DeltaLakeTable.Builder deltaTable = DeltaLakeTable.builder();
-        for (DeltaLakeColumnHandle column : columnHandles) {
-            deltaTable.addColumn(column.columnName(), serializeColumnType(ColumnMappingMode.NONE, new AtomicInteger(), column.baseType()), true, Optional.empty(), ImmutableMap.of());
+            List<DeltaLakeColumnHandle> columnHandles = ImmutableList.of(arrayColumn, structColumn, mapColumn);
+            DeltaLakeTable.Builder deltaTable = DeltaLakeTable.builder();
+            for (DeltaLakeColumnHandle column : columnHandles) {
+                deltaTable.addColumn(column.columnName(), serializeColumnType(ColumnMappingMode.NONE, new AtomicInteger(), column.baseType()), true, Optional.empty(), ImmutableMap.of());
+            }
+
+            String jsonEncoding = serializeSchemaAsJson(deltaTable.build());
+            assertThat(jsonMapper.readTree(jsonEncoding)).isEqualTo(jsonMapper.readTree(expected));
         }
-
-        String jsonEncoding = serializeSchemaAsJson(deltaTable.build());
-        assertThat(jsonMapper.readTree(jsonEncoding)).isEqualTo(jsonMapper.readTree(expected));
     }
 
     @Test
     public void testRoundTripComplexSchema()
-            throws IOException, URISyntaxException
+            throws IOException
     {
-        URL expected = getResource("io/trino/plugin/deltalake/transactionlog/schema/complex_schema.json");
-        String json = Files.readString(Path.of(expected.toURI()));
+        try (InputStream expected = getResource("io/trino/plugin/deltalake/transactionlog/schema/complex_schema.json").openStream()) {
+            String json = new String(expected.readAllBytes(), UTF_8);
 
-        List<ColumnMetadata> schema = DeltaLakeSchemaSupport.getColumnMetadata(json, TESTING_TYPE_MANAGER, ColumnMappingMode.NONE, List.of()).stream()
-                .map(DeltaLakeColumnMetadata::columnMetadata)
-                .collect(toImmutableList());
+            List<ColumnMetadata> schema = DeltaLakeSchemaSupport.getColumnMetadata(json, TESTING_TYPE_MANAGER, ColumnMappingMode.NONE, List.of()).stream()
+                    .map(DeltaLakeColumnMetadata::columnMetadata)
+                    .collect(toImmutableList());
 
-        DeltaLakeTable.Builder deltaTable = DeltaLakeTable.builder();
-        for (ColumnMetadata column : schema) {
-            deltaTable.addColumn(column.getName(), serializeColumnType(ColumnMappingMode.NONE, new AtomicInteger(), column.getType()), true, Optional.empty(), ImmutableMap.of());
+            DeltaLakeTable.Builder deltaTable = DeltaLakeTable.builder();
+            for (ColumnMetadata column : schema) {
+                deltaTable.addColumn(column.getName(), serializeColumnType(ColumnMappingMode.NONE, new AtomicInteger(), column.getType()), true, Optional.empty(), ImmutableMap.of());
+            }
+
+            JsonMapper jsonMapper = new JsonMapper();
+            String jsonEncoding = serializeSchemaAsJson(deltaTable.build());
+            assertThat(jsonMapper.readTree(jsonEncoding)).isEqualTo(jsonMapper.readTree(json));
         }
-
-        JsonMapper jsonMapper = new JsonMapper();
-        String jsonEncoding = serializeSchemaAsJson(deltaTable.build());
-        assertThat(jsonMapper.readTree(jsonEncoding)).isEqualTo(jsonMapper.readTree(expected));
     }
 
     @Test
@@ -309,6 +316,50 @@ public class TestDeltaLakeSchemaSupport
     }
 
     @Test
+    public void testParseIntervalDuration()
+    {
+        assertThat(parseIntervalDuration("interval 1 week")).hasValue(Duration.ofDays(7));
+        assertThat(parseIntervalDuration("interval 30 days")).hasValue(Duration.ofDays(30));
+        assertThat(parseIntervalDuration("INTERVAL 2 Hours")).hasValue(Duration.ofHours(2));
+        assertThat(parseIntervalDuration("1 day 12 hours")).hasValue(Duration.ofHours(36));
+        assertThat(parseIntervalDuration("interval 0 seconds")).hasValue(Duration.ZERO);
+        assertThat(parseIntervalDuration("interval 5 milliseconds 10 microseconds")).hasValue(Duration.ofNanos(5_010_000));
+        assertThat(parseIntervalDuration("interval -1 day")).hasValue(Duration.ofDays(-1));
+        assertThat(parseIntervalDuration("interval + 1 day")).hasValue(Duration.ofDays(1));
+        assertThat(parseIntervalDuration("interval - 1 day")).hasValue(Duration.ofDays(-1));
+        assertThat(parseIntervalDuration("interval 1 day - 2 hours")).hasValue(Duration.ofHours(22));
+        assertThat(parseIntervalDuration("interval 1.5 seconds")).hasValue(Duration.ofMillis(1500));
+        assertThat(parseIntervalDuration("interval .5 second")).hasValue(Duration.ofMillis(500));
+        assertThat(parseIntervalDuration("interval 0.0000019 seconds")).hasValue(Duration.ofNanos(1000));
+
+        assertThat(parseIntervalDuration("")).isEmpty();
+        assertThat(parseIntervalDuration("interval")).isEmpty();
+        assertThat(parseIntervalDuration("interval 1")).isEmpty();
+        assertThat(parseIntervalDuration("interval - day")).isEmpty();
+        assertThat(parseIntervalDuration("interval - - 1 day")).isEmpty();
+        assertThat(parseIntervalDuration("interval 1 day2 hours")).isEmpty();
+        assertThat(parseIntervalDuration("1 day interval 2 hours")).isEmpty();
+        assertThat(parseIntervalDuration("interval 1 month")).isEmpty();
+        assertThat(parseIntervalDuration("interval 1.5 days")).isEmpty();
+        assertThat(parseIntervalDuration("interval 1e3 seconds")).isEmpty();
+        assertThat(parseIntervalDuration("interval 1.2.3 seconds")).isEmpty();
+        assertThat(parseIntervalDuration("interval . seconds")).isEmpty();
+        assertThat(parseIntervalDuration("interval 9223372036854776 seconds")).isEmpty();
+        assertThat(parseIntervalDuration("interval 9223372036854775807 weeks")).isEmpty();
+    }
+
+    @Test
+    public void testGetDeletedFileRetentionDuration()
+    {
+        assertThat(getDeletedFileRetentionDuration(metadataEntry(ImmutableMap.of()))).isEmpty();
+        assertThat(getDeletedFileRetentionDuration(metadataEntry(ImmutableMap.of("delta.deletedFileRetentionDuration", "interval 30 days")))).hasValue(Duration.ofDays(30));
+        assertThatThrownBy(() -> getDeletedFileRetentionDuration(metadataEntry(ImmutableMap.of("delta.deletedFileRetentionDuration", "30 years"))))
+                .hasMessage("Invalid value for table property delta.deletedFileRetentionDuration: 30 years");
+        assertThatThrownBy(() -> getDeletedFileRetentionDuration(metadataEntry(ImmutableMap.of("delta.deletedFileRetentionDuration", "interval -1 day"))))
+                .hasMessage("Invalid value for table property delta.deletedFileRetentionDuration: interval -1 day");
+    }
+
+    @Test
     public void testIsDeletionVectorEnabled()
     {
         MetadataEntry enabled = metadataEntry(ImmutableMap.of("delta.enableDeletionVectors", "true"));
@@ -330,8 +381,22 @@ public class TestDeltaLakeSchemaSupport
         assertThat(isDeletionVectorSupported(withFeature)).isTrue();
     }
 
+    @Test
+    public void testInvalidSchemaFailsWithTrinoException()
+    {
+        // asString() on an object node fails with a Jackson exception that has no usable source location
+        MetadataEntry invalid = metadataEntry("{\"fields\":[{\"name\":{\"nested\":1}}]}", ImmutableMap.of());
+        assertTrinoExceptionThrownBy(() -> DeltaLakeSchemaSupport.getExactColumnNames(invalid))
+                .hasErrorCode(DELTA_LAKE_INVALID_SCHEMA);
+    }
+
     private static MetadataEntry metadataEntry(Map<String, String> configuration)
     {
-        return new MetadataEntry("id", "name", "description", new MetadataEntry.Format("parquet", ImmutableMap.of()), "{}", ImmutableList.of(), configuration, 0);
+        return metadataEntry("{}", configuration);
+    }
+
+    private static MetadataEntry metadataEntry(String schemaString, Map<String, String> configuration)
+    {
+        return new MetadataEntry("id", "name", "description", new MetadataEntry.Format("parquet", ImmutableMap.of()), schemaString, ImmutableList.of(), configuration, 0);
     }
 }

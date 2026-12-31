@@ -37,6 +37,7 @@ import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.MongoIterable;
 import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.DeleteOptions;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Updates;
@@ -523,7 +524,7 @@ public class MongoSession
         Document filter = buildQuery(constraint);
         log.debug("Delete documents: collection: %s, filter: %s", remoteTableName, filter);
 
-        DeleteResult result = getCollection(remoteTableName).deleteMany(filter);
+        DeleteResult result = getCollection(remoteTableName).deleteMany(filter, new DeleteOptions().collation(SIMPLE_COLLATION));
         return result.getDeletedCount();
     }
 
@@ -817,12 +818,15 @@ public class MongoSession
                 throw new TableNotFoundException(new SchemaTableName(schemaName, tableName), format("Table '%s.%s' not found", schemaName, tableName), null);
             }
             Document metadata = new Document(TABLE_NAME_KEY, tableName);
-            metadata.append(FIELDS_KEY, guessTableFields(schemaName, tableName));
+            List<Document> fields = guessTableFields(schemaName, tableName);
+            metadata.append(FIELDS_KEY, fields);
             if (!indexExists(schema)) {
                 schema.createIndex(new Document(TABLE_NAME_KEY, 1), new IndexOptions().unique(true));
             }
 
-            schema.insertOne(metadata);
+            if (!fields.isEmpty()) {
+                schema.insertOne(metadata);
+            }
 
             return metadata;
         }
@@ -971,8 +975,8 @@ public class MongoSession
         else if (value instanceof ObjectId) {
             type = OBJECT_ID;
         }
-        else if (value instanceof List) {
-            List<Optional<Type>> subTypes = ((List<?>) value).stream()
+        else if (value instanceof List<?> list) {
+            List<Optional<Type>> subTypes = list.stream()
                     .map(this::guessFieldType)
                     .collect(toList());
 

@@ -39,6 +39,8 @@ import org.apache.parquet.column.values.ValuesWriter;
 import org.apache.parquet.column.values.bitpacking.DevNullValuesWriter;
 import org.apache.parquet.column.values.dictionary.DictionaryValuesWriter;
 import org.apache.parquet.column.values.rle.RunLengthBitPackingHybridValuesWriter;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.apache.parquet.schema.Types.PrimitiveBuilder;
@@ -46,9 +48,13 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Random;
+import java.util.function.Supplier;
 
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -61,6 +67,7 @@ import static io.trino.parquet.reader.AbstractColumnReader.shouldProduceDictiona
 import static io.trino.parquet.reader.TestingColumnReader.DataPageVersion.V1;
 import static io.trino.parquet.reader.TestingColumnReader.getDictionaryPage;
 import static io.trino.parquet.reader.TestingRowRanges.toRowRange;
+import static java.lang.Math.min;
 import static org.apache.parquet.bytes.BytesUtils.getWidthFromMaxInt;
 import static org.apache.parquet.format.CompressionCodec.UNCOMPRESSED;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -408,6 +415,92 @@ public abstract class AbstractColumnReaderTest
     }
 
     @ParameterizedTest
+    @MethodSource("io.trino.parquet.reader.TestingColumnReader#dictionaryReadersWithPageVersions")
+    public <T> void testReadNullableDictionaryWithRandomNulls(DataPageVersion version, ColumnReaderFormat<T> format)
+            throws IOException
+    {
+        testReadWithRandomNulls(version, format, false);
+    }
+
+    @ParameterizedTest
+    @MethodSource("io.trino.parquet.reader.TestingColumnReader#dictionaryReadersWithPageVersions")
+    public <T> void testReadNullableMixedDictionaryAndOrdinaryWithRandomNulls(DataPageVersion version, ColumnReaderFormat<T> format)
+            throws IOException
+    {
+        testReadWithRandomNulls(version, format, true);
+    }
+
+    private <T> void testReadWithRandomNulls(DataPageVersion version, ColumnReaderFormat<T> format, boolean addOrdinaryPage)
+            throws IOException
+    {
+        // Create reader
+        PrimitiveField field = createField(format, false);
+        ColumnReader reader = createColumnReader(field);
+
+        record NullPattern(int nullPercent, int runLength) {}
+
+        List<NullPattern> nullPatterns = List.of(
+                new NullPattern(3, 1),
+                new NullPattern(50, 20),
+                new NullPattern(50, 1),
+                new NullPattern(95, 1),
+                new NullPattern(100, 1),
+                new NullPattern(3, 1));
+        // Write pages with rare, clustered, frequent, and only nulls
+        Random random = new Random(7234);
+        DictionaryValuesWriter dictionaryWriter = format.getDictionaryWriter();
+        List<DataPage> pages = new ArrayList<>();
+        List<T[]> pageValues = new ArrayList<>();
+        int pageValueCount = 500;
+        for (NullPattern nullPattern : nullPatterns) {
+            Integer[] values = new Integer[pageValueCount];
+            boolean[] isNull = new boolean[pageValueCount];
+            for (int position = 0; position < pageValueCount; position++) {
+                if (position % nullPattern.runLength() == 0) {
+                    isNull[position] = random.nextInt(100) < nullPattern.nullPercent();
+                }
+                else {
+                    isNull[position] = isNull[position - 1];
+                }
+                if (!isNull[position]) {
+                    // Repeated values are run-length encoded
+                    values[position] = position % 100 < 30 ? 7 : random.nextInt(100);
+                }
+            }
+            pageValues.add(format.resetAndWrite(dictionaryWriter, values));
+            pages.add(createNullableDataPage(version, RLE_DICTIONARY, dictionaryWriter, field, isNull));
+        }
+        if (addOrdinaryPage) {
+            Integer[] values = new Integer[pageValueCount];
+            Arrays.setAll(values, position -> position % 100);
+            ValuesWriter ordinaryWriter = format.getValuesWriter(version);
+            pageValues.add(format.resetAndWrite(ordinaryWriter, values));
+            pages.add(createNullableDataPage(version, ordinaryWriter, field, new boolean[pageValueCount]));
+        }
+        // Read and assert
+        reader.setPageReader(getPageReaderMock(pages, getDictionaryPage(dictionaryWriter)), Optional.empty());
+        // When there is a mix of dictionary and non-dictionary pages, we don't produce DictionaryBlock
+        boolean expectsDictionaryBlock = format.expectsDictionaryBlock() && !addOrdinaryPage;
+        int rowCount = pages.size() * pageValueCount;
+        int row = 0;
+        while (row < rowCount) {
+            int skipCount = random.nextInt(4) == 0 ? min(random.nextInt(100), rowCount - row) : 0;
+            reader.prepareNextRead(skipCount);
+            row += skipCount;
+            int readCount = min(1 + random.nextInt(300), rowCount - row);
+            Block block = readBlock(reader, readCount);
+            // A single value or only nulls are never returned as DictionaryBlock
+            if (readCount > 1 && !(block instanceof RunLengthEncodedBlock)) {
+                assertThat(block instanceof DictionaryBlock).isEqualTo(expectsDictionaryBlock);
+            }
+            for (int position = 0; position < readCount; position++) {
+                format.assertBlock(pageValues.get((row + position) / pageValueCount), block, (row + position) % pageValueCount, position, 1);
+            }
+            row += readCount;
+        }
+    }
+
+    @ParameterizedTest
     @MethodSource("io.trino.parquet.reader.TestingColumnReader#readersWithPageVersions")
     public <T> void testReadNullableWithNoNulls(DataPageVersion version, ColumnReaderFormat<T> format)
             throws IOException
@@ -685,6 +778,31 @@ public abstract class AbstractColumnReaderTest
             int[] definition)
             throws IOException
     {
+        return createDataPage(version, encoding, writer, field, repetition, definition, 0);
+    }
+
+    protected static DataPage createDataPage(
+            DataPageVersion version,
+            ValuesWriter writer,
+            PrimitiveField field,
+            int[] repetition,
+            int[] definition,
+            int pageIndex)
+            throws IOException
+    {
+        return createDataPage(version, getParquetEncoding(writer.getEncoding()), writer, field, repetition, definition, pageIndex);
+    }
+
+    protected static DataPage createDataPage(
+            DataPageVersion version,
+            ParquetEncoding encoding,
+            ValuesWriter writer,
+            PrimitiveField field,
+            int[] repetition,
+            int[] definition,
+            int pageIndex)
+            throws IOException
+    {
         int valueCount = Math.max(repetition.length, definition.length);
         ValuesWriter repetitionWriter = getLevelsWriter(field.getRepetitionLevel(), valueCount);
         ValuesWriter definitionWriter = getLevelsWriter(field.getDefinitionLevel(), valueCount);
@@ -718,7 +836,7 @@ public abstract class AbstractColumnReaderTest
                     getParquetEncoding(repetitionWriter.getEncoding()),
                     getParquetEncoding(definitionWriter.getEncoding()),
                     encoding,
-                    0);
+                    pageIndex);
         }
         return new DataPageV2(
                 valueCount,
@@ -732,7 +850,7 @@ public abstract class AbstractColumnReaderTest
                 OptionalLong.empty(),
                 null,
                 false,
-                0);
+                pageIndex);
     }
 
     protected static PageReader getPageReaderMock(List<DataPage> dataPages, @Nullable DictionaryPage dictionaryPage)
@@ -741,6 +859,16 @@ public abstract class AbstractColumnReaderTest
     }
 
     protected static PageReader getPageReaderMock(List<DataPage> dataPages, @Nullable DictionaryPage dictionaryPage, boolean hasNoNulls)
+    {
+        return getPageReaderMock(dataPages, dictionaryPage, hasNoNulls, null, 0);
+    }
+
+    protected static PageReader getPageReaderMock(List<DataPage> dataPages, @Nullable DictionaryPage dictionaryPage, @Nullable Supplier<OffsetIndex> offsetIndexLoader, long rowGroupRowCount)
+    {
+        return getPageReaderMock(dataPages, dictionaryPage, false, offsetIndexLoader, rowGroupRowCount);
+    }
+
+    private static PageReader getPageReaderMock(List<DataPage> dataPages, @Nullable DictionaryPage dictionaryPage, boolean hasNoNulls, @Nullable Supplier<OffsetIndex> offsetIndexLoader, long rowGroupRowCount)
     {
         ImmutableList.Builder<Page> pagesBuilder = ImmutableList.builder();
         if (dictionaryPage != null) {
@@ -761,7 +889,10 @@ public abstract class AbstractColumnReaderTest
                 hasNoNulls,
                 Optional.empty(),
                 -1,
-                -1);
+                -1,
+                ColumnPath.get("column"),
+                offsetIndexLoader,
+                rowGroupRowCount);
     }
 
     private DataPage createDataPage(DataPageVersion version, ValuesWriter writer, int valueCount)

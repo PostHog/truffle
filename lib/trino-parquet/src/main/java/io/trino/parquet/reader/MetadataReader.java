@@ -23,6 +23,7 @@ import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation;
+import io.trino.parquet.PrefetchedSlice;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
 import io.trino.parquet.crypto.AesCipherUtils;
@@ -35,14 +36,24 @@ import io.trino.parquet.metadata.ParquetMetadata;
 import org.apache.parquet.CorruptStatistics;
 import org.apache.parquet.column.statistics.BinaryStatistics;
 import org.apache.parquet.format.BlockCipher.Decryptor;
+import org.apache.parquet.format.ColumnChunk;
+import org.apache.parquet.format.ColumnMetaData;
 import org.apache.parquet.format.FileCryptoMetaData;
 import org.apache.parquet.format.FileMetaData;
+import org.apache.parquet.format.InterningProtocol;
+import org.apache.parquet.format.RowGroup;
 import org.apache.parquet.format.Statistics;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
+import shaded.parquet.org.apache.thrift.TException;
+import shaded.parquet.org.apache.thrift.protocol.TCompactProtocol;
+import shaded.parquet.org.apache.thrift.transport.TIOStreamTransport;
+import shaded.parquet.org.apache.thrift.transport.TTransportException;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 
 import static io.trino.parquet.ParquetMetadataConverter.fromParquetStatistics;
@@ -53,12 +64,14 @@ import static io.trino.parquet.crypto.AesCipherUtils.GCM_TAG_LENGTH;
 import static io.trino.parquet.crypto.AesCipherUtils.NONCE_LENGTH;
 import static java.lang.Boolean.FALSE;
 import static java.lang.Boolean.TRUE;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.lang.System.arraycopy;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.format.Util.readFileCryptoMetaData;
 import static org.apache.parquet.format.Util.readFileMetaData;
+import static shaded.parquet.org.apache.thrift.TBaseHelper.copyBinary;
 
 public final class MetadataReader
 {
@@ -91,6 +104,7 @@ public final class MetadataReader
             ParquetFooterCacheKey cacheKey)
             throws IOException
     {
+        requireNonNull(options, "options is null");
         requireNonNull(parquetFooterCache, "parquetFooterCache is null");
         requireNonNull(cacheKey, "cacheKey is null");
 
@@ -109,37 +123,45 @@ public final class MetadataReader
             invalidateParquetFooterCache(parquetFooterCache, cacheKey);
         }
 
-        Slice footerBytes = readFooterBytes(dataSource, options);
-        ParquetMetadata parquetMetadata = parseFooter(dataSource.getId(), dataSource.getEstimatedSize(), footerBytes, parquetWriteValidation, fileDecryptionProperties);
+        Slice tailBuffer = readTailBuffer(dataSource, options.getFooterReadSize(), Optional.of(options.getMaxFooterReadSize()));
+        ParquetMetadata metadata = parseFooter(dataSource.getId(), dataSource.getEstimatedSize(), tailBuffer, parquetWriteValidation, fileDecryptionProperties);
         try {
-            parquetFooterCache.put(cacheKey, footerBytes);
+            parquetFooterCache.put(cacheKey, extractFooterBytes(tailBuffer));
         }
         catch (RuntimeException _) {
             // Footer cache failures should not affect reads.
         }
-        return parquetMetadata;
+        return metadata;
     }
 
     public static ParquetMetadata readFooter(ParquetDataSource dataSource, DataSize footerReadSize, Optional<DataSize> maxFooterReadSize, Optional<ParquetWriteValidation> parquetWriteValidation, Optional<FileDecryptionProperties> fileDecryptionProperties)
             throws IOException
     {
-        return parseFooter(dataSource.getId(), dataSource.getEstimatedSize(), readFooterBytes(dataSource, footerReadSize, maxFooterReadSize), parquetWriteValidation, fileDecryptionProperties);
+        return parseFooter(dataSource.getId(), dataSource.getEstimatedSize(), readTailBuffer(dataSource, footerReadSize, maxFooterReadSize), parquetWriteValidation, fileDecryptionProperties);
     }
 
     public static Slice readFooterBytes(ParquetDataSource dataSource, ParquetReaderOptions options)
             throws IOException
     {
         requireNonNull(options, "options is null");
-        return readFooterBytes(dataSource, options.getFooterReadSize(), Optional.of(options.getMaxFooterReadSize()));
+        return extractFooterBytes(readTailBuffer(dataSource, options.getFooterReadSize(), Optional.of(options.getMaxFooterReadSize())));
     }
 
-    private static Slice readFooterBytes(ParquetDataSource dataSource, DataSize footerReadSize, Optional<DataSize> maxFooterReadSize)
+    private static Slice extractFooterBytes(Slice buffer)
+    {
+        int metadataLength = buffer.getInt(buffer.length() - POST_SCRIPT_SIZE);
+        int completeFooterSize = metadataLength + POST_SCRIPT_SIZE;
+        return buffer.slice(buffer.length() - completeFooterSize, completeFooterSize);
+    }
+
+    private static Slice readTailBuffer(ParquetDataSource dataSource, DataSize footerReadSize, Optional<DataSize> maxFooterReadSize)
             throws IOException
     {
         // Parquet File Layout:
         //
         // MAGIC
         // variable: Data
+        // variable: Bloom Filters / Page Indexes (optional)
         // variable: Metadata
         // 4 bytes: MetadataLength
         // MAGIC
@@ -176,7 +198,7 @@ public final class MetadataReader
             // initial read was not large enough, so just read again with the correct size
             buffer = dataSource.readTail(completeFooterSize);
         }
-        return buffer.slice(buffer.length() - completeFooterSize, completeFooterSize);
+        return buffer;
     }
 
     private static void invalidateParquetFooterCache(ParquetFooterCache parquetFooterCache, ParquetFooterCacheKey cacheKey)
@@ -189,6 +211,13 @@ public final class MetadataReader
         }
     }
 
+    /**
+     * Parses Parquet footer metadata from a suffix of the file ending at {@code estimatedFileSize}.
+     * <p>
+     * {@code footerBytes} must be a contiguous suffix of the file containing at least the complete footer
+     * (metadata, length, and magic). Any bytes preceding the footer in {@code footerBytes} may be reused
+     * as prefetched page indexes.
+     */
     public static ParquetMetadata parseFooter(
             ParquetDataSourceId dataSourceId,
             long estimatedFileSize,
@@ -215,7 +244,8 @@ public final class MetadataReader
 
         int completeFooterSize = metadataLength + POST_SCRIPT_SIZE;
         validateParquet(completeFooterSize <= footerBytes.length(), dataSourceId, "Footer bytes do not contain complete footer");
-        SliceInput metadataStream = footerBytes.slice(footerBytes.length() - completeFooterSize, metadataLength).getInput();
+        Slice metadata = footerBytes.slice(footerBytes.length() - completeFooterSize, metadataLength);
+        SliceInput metadataStream = metadata.getInput();
 
         Optional<FileDecryptionContext> decryptionContext = Optional.empty();
         Decryptor footerDecryptor = null;
@@ -231,7 +261,13 @@ public final class MetadataReader
             aad = AesCipherUtils.createFooterAAD(decryptionContext.get().getFileAad());
         }
 
-        FileMetaData fileMetaData = readFileMetaData(metadataStream, footerDecryptor, aad);
+        FileMetaData fileMetaData;
+        if (encryptedFooterMode) {
+            fileMetaData = readFileMetaData(metadataStream, footerDecryptor, aad);
+        }
+        else {
+            fileMetaData = readPlaintextFileMetadata(metadata, metadataStream);
+        }
         if (!encryptedFooterMode && fileDecryptionProperties.isPresent()) {
             if (!fileMetaData.isSetEncryption_algorithm()) {
                 // Plaintext file — detect files that were not encrypted by mistake
@@ -248,9 +284,134 @@ public final class MetadataReader
             }
         }
 
-        ParquetMetadata parquetMetadata = new ParquetMetadata(fileMetaData, dataSourceId, decryptionContext);
+        Optional<PrefetchedSlice> prefetchedPageIndexes = Optional.empty();
+        // Verify the trailing metadata ends at metadataIndex so a wrong estimatedFileSize
+        // (e.g. a stale manifest size paired with an S3 suffix read) falls back to planRead.
+        if (footerBytes.length() > completeFooterSize && footerBytes.length() <= estimatedFileSize && trailingSectionsEnd(fileMetaData) == metadataIndex) {
+            prefetchedPageIndexes = Optional.of(new PrefetchedSlice(
+                    estimatedFileSize - footerBytes.length(),
+                    footerBytes.slice(0, footerBytes.length() - completeFooterSize)));
+        }
+
+        ParquetMetadata parquetMetadata = new ParquetMetadata(fileMetaData, dataSourceId, decryptionContext, prefetchedPageIndexes);
         validateFileMetadata(dataSourceId, parquetMetadata.getFileMetaData(), parquetWriteValidation);
         return parquetMetadata;
+    }
+
+    private static long trailingSectionsEnd(FileMetaData fileMetaData)
+    {
+        long latestEnd = -1;
+        boolean hasPageIndexes = false;
+        List<RowGroup> rowGroups = fileMetaData.getRow_groups();
+        if (rowGroups == null) {
+            return latestEnd;
+        }
+        for (RowGroup rowGroup : rowGroups) {
+            for (ColumnChunk column : rowGroup.getColumns()) {
+                if (column.isSetColumn_index_offset() && column.isSetColumn_index_length()) {
+                    hasPageIndexes = true;
+                    latestEnd = max(latestEnd, column.getColumn_index_offset() + column.getColumn_index_length());
+                }
+                if (column.isSetOffset_index_offset() && column.isSetOffset_index_length()) {
+                    hasPageIndexes = true;
+                    latestEnd = max(latestEnd, column.getOffset_index_offset() + column.getOffset_index_length());
+                }
+                // Encrypted column chunks omit plaintext meta_data; if such a file places Bloom filters
+                // after page indexes, latestEnd will fall short of metadataIndex and fall back to planRead.
+                ColumnMetaData columnMetaData = column.getMeta_data();
+                if (columnMetaData != null && columnMetaData.isSetBloom_filter_offset()) {
+                    if (!columnMetaData.isSetBloom_filter_length()) {
+                        // parquet-java 1.12 and 1.13 write Bloom filters after page indexes without recording their length,
+                        // so the end of trailing metadata cannot be verified against metadataIndex.
+                        return -1;
+                    }
+                    latestEnd = max(latestEnd, columnMetaData.getBloom_filter_offset() + columnMetaData.getBloom_filter_length());
+                }
+            }
+        }
+        return hasPageIndexes ? latestEnd : -1;
+    }
+
+    private static FileMetaData readPlaintextFileMetadata(Slice metadata, SliceInput input)
+            throws IOException
+    {
+        try (var transport = new FooterTransport(metadata, input)) {
+            FileMetaData fileMetadata = new FileMetaData();
+            fileMetadata.read(new InterningProtocol(new TCompactProtocol(transport))
+            {
+                @Override
+                public ByteBuffer readBinary()
+                        throws TException
+                {
+                    // Metadata consumers access the entire backing array of binary fields, including statistics.
+                    return copyBinary(super.readBinary());
+                }
+            });
+            return fileMetadata;
+        }
+        catch (TException e) {
+            throw new IOException("Cannot read Parquet file metadata: " + e.getMessage(), e);
+        }
+    }
+
+    // Parquet's shaded Thrift has no TMemoryInputTransport, and the stream transport used by Util never enables TCompactProtocol's in-buffer reads
+    private static final class FooterTransport
+            extends TIOStreamTransport
+    {
+        private final Slice buffer;
+        private final SliceInput input;
+
+        public FooterTransport(Slice buffer, SliceInput input)
+                throws TTransportException
+        {
+            super(input);
+            this.buffer = buffer;
+            this.input = input;
+        }
+
+        @Override
+        public byte[] getBuffer()
+        {
+            return buffer.byteArray();
+        }
+
+        @Override
+        public int getBufferPosition()
+        {
+            return buffer.byteArrayOffset() + toIntExact(input.position());
+        }
+
+        @Override
+        public int getBytesRemainingInBuffer()
+        {
+            return input.available();
+        }
+
+        @Override
+        public void consumeBuffer(int length)
+        {
+            input.setPosition(input.position() + length);
+        }
+
+        @Override
+        public int read(byte[] target, int offset, int length)
+                throws TTransportException
+        {
+            if (length > 0 && input.available() == 0) {
+                throw new TTransportException("Truncated Parquet footer");
+            }
+            return super.read(target, offset, length);
+        }
+
+        @Override
+        public void checkReadBytesAvailable(long length)
+                throws TTransportException
+        {
+            super.checkReadBytesAvailable(length);
+            if (length > input.available()) {
+                throw new TTransportException("Truncated Parquet footer");
+            }
+        }
     }
 
     public static org.apache.parquet.column.statistics.Statistics<?> readStats(Optional<String> fileCreatedBy, Optional<Statistics> statisticsFromFile, PrimitiveType type)

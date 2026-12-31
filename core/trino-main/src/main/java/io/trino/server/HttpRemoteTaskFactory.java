@@ -41,11 +41,13 @@ import io.trino.node.InternalNode;
 import io.trino.operator.ForScheduler;
 import io.trino.server.remotetask.HttpRemoteTask;
 import io.trino.server.remotetask.RemoteTaskStats;
+import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
 import io.trino.server.security.CoordinatorTaskCredentials;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
 import jakarta.annotation.PreDestroy;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
@@ -72,6 +74,7 @@ public class HttpRemoteTaskFactory
     private final LocationFactory locationFactory;
     private final JsonCodec<TaskStatus> taskStatusCodec;
     private final JsonCodec<VersionedDynamicFilterDomains> dynamicFilterDomainsCodec;
+    private final JsonCodec<RuntimeConstraintContributionBatch> runtimeConstraintContributionsCodec;
     private final JsonCodec<TaskInfo> taskInfoCodec;
     private final JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec;
     private final JsonCodec<FailTaskRequest> failTaskRequestCoded;
@@ -87,6 +90,8 @@ public class HttpRemoteTaskFactory
     private final Tracer tracer;
     private final RemoteTaskStats stats;
     private final DynamicFilterService dynamicFilterService;
+    private final RuntimeConstraintService runtimeConstraintService;
+    private final RuntimeConstraintPayloadStore runtimeConstraintPayloadStore;
     // This node: only its own tasks may receive the caller-token credentials
     private final InternalNode currentNode;
     private final CoordinatorTaskCredentials coordinatorTaskCredentials;
@@ -101,12 +106,15 @@ public class HttpRemoteTaskFactory
             LocationFactory locationFactory,
             JsonCodec<TaskStatus> taskStatusCodec,
             JsonCodec<VersionedDynamicFilterDomains> dynamicFilterDomainsCodec,
+            JsonCodec<RuntimeConstraintContributionBatch> runtimeConstraintContributionsCodec,
             JsonCodec<TaskInfo> taskInfoCodec,
             JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec,
             JsonCodec<FailTaskRequest> failTaskRequestCoded,
             Tracer tracer,
             RemoteTaskStats stats,
             DynamicFilterService dynamicFilterService,
+            RuntimeConstraintService runtimeConstraintService,
+            RuntimeConstraintPayloadStore runtimeConstraintPayloadStore,
             InternalNode currentNode,
             CoordinatorTaskCredentials coordinatorTaskCredentials)
     {
@@ -116,6 +124,7 @@ public class HttpRemoteTaskFactory
         this.locationFactory = locationFactory;
         this.taskStatusCodec = taskStatusCodec;
         this.dynamicFilterDomainsCodec = dynamicFilterDomainsCodec;
+        this.runtimeConstraintContributionsCodec = requireNonNull(runtimeConstraintContributionsCodec, "runtimeConstraintContributionsCodec is null");
         this.taskInfoCodec = taskInfoCodec;
         this.taskUpdateRequestCodec = taskUpdateRequestCodec;
         this.failTaskRequestCoded = failTaskRequestCoded;
@@ -129,6 +138,8 @@ public class HttpRemoteTaskFactory
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.stats = requireNonNull(stats, "stats is null");
         this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
+        this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
+        this.runtimeConstraintPayloadStore = requireNonNull(runtimeConstraintPayloadStore, "runtimeConstraintPayloadStore is null");
 
         this.updateScheduledExecutor = newSingleThreadScheduledExecutor(daemonThreadsNamed("task-info-update-scheduler-%s"));
         this.errorScheduledExecutor = newSingleThreadScheduledExecutor(daemonThreadsNamed("remote-task-error-delay-%s"));
@@ -187,6 +198,7 @@ public class HttpRemoteTaskFactory
                 summarizeTaskInfo,
                 taskStatusCodec,
                 dynamicFilterDomainsCodec,
+                runtimeConstraintContributionsCodec,
                 taskInfoCodec,
                 taskUpdateRequestCodec,
                 failTaskRequestCoded,
@@ -195,6 +207,9 @@ public class HttpRemoteTaskFactory
                 stats,
                 dynamicFilterService,
                 outboundDynamicFilterIds,
+                // only the tasks of a registered query exchange runtime constraints, and a query with retries never registers
+                Optional.of(runtimeConstraintService).filter(service -> service.isQueryRegistered(taskId.queryId())),
+                runtimeConstraintPayloadStore,
                 estimatedMemory,
                 isLocalCoordinator(node) ? Optional.of(currentNode.getInternalUri()) : Optional.empty(),
                 coordinatorTaskCredentials);

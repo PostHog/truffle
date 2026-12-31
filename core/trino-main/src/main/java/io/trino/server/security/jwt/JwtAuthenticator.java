@@ -14,12 +14,15 @@
 package io.trino.server.security.jwt;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
+import com.google.common.cache.CacheBuilder;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.JwtParserBuilder;
 import io.jsonwebtoken.Locator;
+import io.trino.cache.NonEvictableCache;
 import io.trino.server.security.AbstractBearerAuthenticator;
 import io.trino.server.security.AuthenticationException;
 import io.trino.server.security.CallerTokenForwardingConfig;
@@ -38,6 +41,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.jsonwebtoken.Claims.AUDIENCE;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.server.security.ProtectedCredentials.JWT_TOKEN_TYPE;
 import static io.trino.server.security.ProtectedCredentials.callerToken;
 import static io.trino.server.security.UserMapping.createUserMapping;
@@ -50,6 +54,17 @@ public class JwtAuthenticator
 {
     private static final Logger log = Logger.get(JwtAuthenticator.class);
 
+    private static final long MAX_VERIFIED_TOKENS = 10_000;
+    // Bound cached token length to limit heap usage (JJWT ignores junk characters around the
+    // signature, so distinct padded spellings of one valid token would otherwise each be cached).
+    @VisibleForTesting
+    static final int MAX_CACHED_TOKEN_LENGTH = 8 * 1024;
+    // Retain verified tokens briefly to avoid repeating signature verification for active clients
+    // so a removed signing key stops working within a minute of the key refresh seeing it gone.
+    // Expiration and not-before claims are checked on every cache hit, so a cached token is never
+    // accepted outside its validity window.
+    private static final Duration VERIFIED_TOKEN_RETENTION = Duration.ofMinutes(1);
+
     private final JwtParser jwtParser;
     private final String principalField;
     private final UserMapping userMapping;
@@ -58,15 +73,16 @@ public class JwtAuthenticator
     private final List<String> forwardToCatalogs;
     private final Duration minRemainingLifetime;
     private final Clock clock;
+    private final NonEvictableCache<String, VerifiedToken> verifiedTokens;
 
     @Inject
     public JwtAuthenticator(JwtAuthenticatorConfig config, CallerTokenForwardingConfig forwardingConfig, @ForJwt Locator<Key> signingKeyLocator)
     {
-        this(config, forwardingConfig, signingKeyLocator, Clock.systemUTC());
+        this(config, forwardingConfig, signingKeyLocator, Clock.systemUTC(), Ticker.systemTicker());
     }
 
     @VisibleForTesting
-    JwtAuthenticator(JwtAuthenticatorConfig config, CallerTokenForwardingConfig forwardingConfig, Locator<Key> signingKeyLocator, Clock clock)
+    JwtAuthenticator(JwtAuthenticatorConfig config, CallerTokenForwardingConfig forwardingConfig, Locator<Key> signingKeyLocator, Clock clock, Ticker ticker)
     {
         forwardToCatalogs = forwardingConfig.getCatalogs();
         principalField = config.getPrincipalField();
@@ -76,20 +92,32 @@ public class JwtAuthenticator
         this.clock = requireNonNull(clock, "clock is null");
 
         JwtParserBuilder jwtParser = newJwtParserBuilder()
-                .clock(() -> Date.from(clock.instant()))
-                .keyLocator(signingKeyLocator);
+                .keyLocator(signingKeyLocator)
+                .clock(() -> Date.from(clock.instant()));
 
         if (config.getRequiredIssuer() != null) {
             jwtParser.requireIssuer(config.getRequiredIssuer());
         }
         this.jwtParser = jwtParser.build();
         userMapping = createUserMapping(config.getUserMappingPattern(), config.getUserMappingFile());
+        verifiedTokens = buildNonEvictableCache(CacheBuilder.newBuilder()
+                .maximumSize(MAX_VERIFIED_TOKENS)
+                .expireAfterWrite(VERIFIED_TOKEN_RETENTION)
+                .ticker(ticker));
     }
 
     @Override
     protected Optional<Identity> createIdentity(String token)
             throws UserMappingException
     {
+        boolean cacheable = token.length() <= MAX_CACHED_TOKEN_LENGTH;
+        if (cacheable) {
+            VerifiedToken verified = verifiedTokens.getIfPresent(token);
+            if (verified != null && verified.isValidAt(clock.millis())) {
+                return Optional.of(verified.identity());
+            }
+        }
+
         Claims claims = jwtParser.parseSignedClaims(token).getPayload();
         validateAudience(claims);
 
@@ -103,18 +131,30 @@ public class JwtAuthenticator
         if (principal.isEmpty()) {
             return Optional.empty();
         }
-        Identity.Builder identity = Identity.forUser(userMapping.mapUser(principal.get()))
+
+        Identity.Builder identityBuilder = Identity.forUser(userMapping.mapUser(principal.get()))
                 .withPrincipal(new BasicPrincipal(principal.get()));
         // A token without exp is never forwarded: it would act as the user indefinitely
         // wherever it is sent. Authentication itself is unchanged, and a catalog that acts
         // as the caller then fails closed for want of a token.
         if (forwardToken && claims.getExpiration() != null) {
-            identity.withAdditionalExtraCredentials(callerToken(token, JWT_TOKEN_TYPE, forwardToCatalogs));
+            identityBuilder.withAdditionalExtraCredentials(callerToken(token, JWT_TOKEN_TYPE, forwardToCatalogs));
         }
         else if (forwardToken) {
             log.debug("Not forwarding a JWT without an exp claim");
         }
-        return Optional.of(identity.build());
+        // This identity is immutable and has no destroy hook, so a single instance can be shared by every request carrying this token
+        Identity identity = identityBuilder.build();
+        if (cacheable) {
+            Date expiration = claims.getExpiration();
+            Date notBefore = claims.getNotBefore();
+            verifiedTokens.put(token, new VerifiedToken(
+                    identity,
+                    // a cached token is refused as soon as a parsed one would be
+                    expiration != null ? expiration.getTime() - minRemainingLifetime.toMillis() : Long.MAX_VALUE,
+                    notBefore != null ? notBefore.getTime() : Long.MIN_VALUE));
+        }
+        return Optional.of(identity);
     }
 
     private void validateAudience(Claims claims)
@@ -144,5 +184,18 @@ public class JwtAuthenticator
     protected AuthenticationException needAuthentication(ContainerRequestContext request, Optional<String> currentToken, String message)
     {
         return new AuthenticationException(message, "Bearer realm=\"Trino\", token_type=\"JWT\"");
+    }
+
+    private record VerifiedToken(Identity identity, long expirationEpochMillis, long notBeforeEpochMillis)
+    {
+        public VerifiedToken
+        {
+            requireNonNull(identity, "identity is null");
+        }
+
+        public boolean isValidAt(long nowEpochMillis)
+        {
+            return nowEpochMillis >= notBeforeEpochMillis && nowEpochMillis < expirationEpochMillis;
+        }
     }
 }

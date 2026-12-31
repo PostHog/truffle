@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
@@ -29,12 +30,14 @@ import io.trino.type.CharVarcharCoercion;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
+import static io.trino.sql.ir.IrExpressions.canNonNullValuesCompareNull;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.mayBeNull;
 import static io.trino.sql.ir.IrExpressions.mayFail;
@@ -64,6 +67,12 @@ public class EvaluateIsNull
     }
 
     @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(IsNull.class);
+    }
+
+    @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {
         if (!(expression instanceof IsNull isNull)) {
@@ -76,7 +85,7 @@ public class EvaluateIsNull
             return Optional.of(inner.value() == null ? TRUE : FALSE);
         }
 
-        if (matchComparison(value) instanceof Comparison comparison && comparison.operator() != IDENTICAL) {
+        if (matchComparison(value) instanceof Comparison comparison && comparison.operator() != IDENTICAL && !canNonNullValuesCompareNull(comparison.left().type())) {
             return Optional.of(new Logical(OR, ImmutableList.of(
                     new IsNull(comparison.left()),
                     new IsNull(comparison.right()))));

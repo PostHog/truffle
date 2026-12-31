@@ -1042,4 +1042,10 @@ public abstract class BaseSqlServerConnectorTest
                 .setCatalogSessionProperty(session.getCatalog().orElseThrow(), "join_pushdown_strategy", "EAGER")
                 .build();
     }
+
+    @Override
+    protected TestTable createCollatedVarcharTable(String namePrefix)
+    {
+        return new TestTable(onRemoteDatabase(), namePrefix, "(k integer, v varchar(10) COLLATE Latin1_General_CS_AS)");
+    }
 }

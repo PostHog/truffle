@@ -204,17 +204,17 @@ public class SymbolMapper
             aggregations.put(map(entry.getKey()), map(entry.getValue()));
         }
 
-        return new AggregationNode(
-                newNodeId,
-                source,
-                aggregations.buildOrThrow(),
-                groupingSets(
+        return AggregationNode.builderFrom(node)
+                .setId(newNodeId)
+                .setSource(source)
+                .setAggregations(aggregations.buildOrThrow())
+                .setGroupingSets(groupingSets(
                         mapAndDistinct(node.getGroupingKeys()),
                         node.getGroupingSetCount(),
-                        node.getGlobalGroupingSets()),
-                ImmutableList.of(),
-                node.getStep(),
-                node.getGroupIdSymbol().map(this::map));
+                        node.getGlobalGroupingSets()))
+                .setPreGroupedSymbols(mapAndDistinct(node.getPreGroupedSymbols()))
+                .setGroupIdSymbol(node.getGroupIdSymbol().map(this::map))
+                .build();
     }
 
     public Aggregation map(Aggregation aggregation)
@@ -481,17 +481,7 @@ public class SymbolMapper
 
     public OrderingScheme map(OrderingScheme orderingScheme)
     {
-        ImmutableList.Builder<Symbol> newSymbols = ImmutableList.builder();
-        ImmutableMap.Builder<Symbol, SortOrder> newOrderings = ImmutableMap.builder();
-        Set<Symbol> added = new HashSet<>(orderingScheme.orderBy().size());
-        for (Symbol symbol : orderingScheme.orderBy()) {
-            Symbol canonical = map(symbol);
-            if (added.add(canonical)) {
-                newSymbols.add(canonical);
-                newOrderings.put(canonical, orderingScheme.ordering(symbol));
-            }
-        }
-        return new OrderingScheme(newSymbols.build(), newOrderings.buildOrThrow());
+        return map(orderingScheme, 0).orderingScheme();
     }
 
     public DistinctLimitNode map(DistinctLimitNode node, PlanNode source)
@@ -557,16 +547,7 @@ public class SymbolMapper
 
     public MergeWriterNode map(MergeWriterNode node, PlanNode source)
     {
-        // Intentionally does not use mapAndDistinct on columns as that would remove columns
-        List<Symbol> newOutputs = map(node.getOutputSymbols());
-
-        return new MergeWriterNode(
-                node.getId(),
-                source,
-                node.getTarget(),
-                map(node.getProjectedSymbols()),
-                node.getPartitioningScheme().map(partitioningScheme -> map(partitioningScheme, source.getOutputSymbols())),
-                newOutputs);
+        return map(node, source, node.getId());
     }
 
     public MergeWriterNode map(MergeWriterNode node, PlanNode source, PlanNodeId newId)
@@ -615,7 +596,7 @@ public class SymbolMapper
                 node.getId(),
                 source,
                 node.getTarget(),
-                node.getOutputSymbols(),
+                map(node.getOutputSymbols()),
                 node.getStatisticsAggregation().map(this::map),
                 node.getStatisticsAggregationDescriptor().map(descriptor -> descriptor.map(this::map)));
     }

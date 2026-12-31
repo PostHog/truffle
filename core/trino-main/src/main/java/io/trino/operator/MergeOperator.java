@@ -13,7 +13,6 @@
  */
 package io.trino.operator;
 
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.slice.Slice;
@@ -23,6 +22,7 @@ import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.Split;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.exchange.ExchangeId;
@@ -32,15 +32,15 @@ import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.util.Ciphers;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static io.trino.util.MergeSortedPages.mergeSortedPages;
 import static io.trino.util.MoreLists.mappedCopy;
 import static java.lang.String.format;
@@ -62,6 +62,7 @@ public class MergeOperator
         private final List<Integer> sortChannels;
         private final List<SortOrder> sortOrder;
         private final OrderingCompiler orderingCompiler;
+        private final OptionalLong limit;
         private boolean closed;
 
         public MergeOperatorFactory(
@@ -73,7 +74,8 @@ public class MergeOperator
                 List<Type> types,
                 List<Integer> outputChannels,
                 List<Integer> sortChannels,
-                List<SortOrder> sortOrder)
+                List<SortOrder> sortOrder,
+                OptionalLong limit)
         {
             this.operatorId = operatorId;
             this.sourceId = requireNonNull(sourceId, "sourceId is null");
@@ -86,6 +88,7 @@ public class MergeOperator
             this.sortChannels = requireNonNull(sortChannels, "sortChannels is null");
             this.sortOrder = requireNonNull(sortOrder, "sortOrder is null");
             this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
+            this.limit = requireNonNull(limit, "limit is null");
         }
 
         @Override
@@ -107,7 +110,8 @@ public class MergeOperator
                     serdeFactory.createDeserializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey)),
                     orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrder),
                     outputChannels,
-                    outputTypes);
+                    outputTypes,
+                    limit);
         }
 
         @Override
@@ -124,11 +128,13 @@ public class MergeOperator
     private final PageWithPositionComparator comparator;
     private final List<Integer> outputChannels;
     private final List<Type> outputTypes;
+    private final OptionalLong limit;
 
     private final SettableFuture<Void> blockedOnSplits = SettableFuture.create();
 
     private final List<WorkProcessor<Page>> pageProducers = new ArrayList<>();
-    private final Closer closer = Closer.create();
+    private final UncheckedCloser closer = UncheckedCloser.create();
+    private final LocalMemoryContext deserializerMemoryContext;
 
     private WorkProcessor<Page> mergedPages;
     private boolean closed;
@@ -140,7 +146,8 @@ public class MergeOperator
             PageDeserializer deserializer,
             PageWithPositionComparator comparator,
             List<Integer> outputChannels,
-            List<Type> outputTypes)
+            List<Type> outputTypes,
+            OptionalLong limit)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.sourceId = requireNonNull(sourceId, "sourceId is null");
@@ -149,11 +156,11 @@ public class MergeOperator
         this.comparator = requireNonNull(comparator, "comparator is null");
         this.outputChannels = requireNonNull(outputChannels, "outputChannels is null");
         this.outputTypes = requireNonNull(outputTypes, "outputTypes is null");
+        this.limit = requireNonNull(limit, "limit is null");
 
-        LocalMemoryContext memoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
-        // memory footprint of deserializer does not change over time
-        memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
-        closer.register(memoryContext::close);
+        deserializerMemoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
+        deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
+        closer.register(deserializerMemoryContext::close);
     }
 
     @Override
@@ -170,22 +177,27 @@ public class MergeOperator
         checkState(!blockedOnSplits.isDone(), "noMoreSplits has been called already");
 
         TaskContext taskContext = operatorContext.getDriverContext().getPipelineContext().getTaskContext();
+        // Each client sets its context to its own buffer size, so each client needs a separate context.
+        // The context is registered before the client so the client closes first.
+        LocalMemoryContext clientMemoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName() + "-DirectExchangeClient");
+        closer.register(clientMemoryContext::close);
         DirectExchangeClient client = closer.register(directExchangeClientSupplier.get(
                 taskContext.getTaskId().queryId(),
                 new ExchangeId(format("direct-exchange-merge-%s-%s", taskContext.getTaskId().stageId().id(), sourceId)),
                 taskContext.getSession().getQuerySpan(),
-                operatorContext.localUserMemoryContext(),
+                clientMemoryContext,
                 taskContext::sourceTaskFailed,
                 RetryPolicy.NONE));
         RemoteSplit remoteSplit = (RemoteSplit) split.getConnectorSplit();
         // Only fault tolerant execution mode is expected to execute external exchanges.
         // MergeOperator is used for distributed sort only and it is not compatible (and disabled) with fault tolerant execution mode.
         DirectExchangeInput exchangeInput = (DirectExchangeInput) remoteSplit.getExchangeInput();
-        client.addLocation(exchangeInput.getTaskId(), URI.create(exchangeInput.getLocation()));
+        client.addLocation(exchangeInput.getTaskId(), URI.create(exchangeInput.getLocation()), exchangeInput.getNodeInstanceId());
         client.noMoreLocations();
         pageProducers.add(client.pages()
                 .map(serializedPage -> {
                     Page page = deserializer.deserialize(serializedPage);
+                    deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
                     operatorContext.recordNetworkInput(serializedPage.length(), page.getPositionCount());
                     return page;
                 }));
@@ -199,10 +211,10 @@ public class MergeOperator
                 comparator,
                 outputChannels,
                 outputTypes,
-                (pageBuilder, _) -> pageBuilder.isFull(),
-                false,
+                limit,
                 operatorContext.aggregateUserMemoryContext(),
                 operatorContext.getDriverContext().getYieldSignal());
+        pageProducers.clear();
         blockedOnSplits.set(null);
     }
 
@@ -259,18 +271,17 @@ public class MergeOperator
 
         Page page = mergedPages.getResult();
         operatorContext.recordProcessedInput(page.getSizeInBytes(), page.getPositionCount());
+        if (limit.isPresent() && operatorContext.getInputPositions() == limit.orElseThrow()) {
+            // Complete the merge on handoff so the driver can close its inputs under backpressure.
+            verify(mergedPages.process() && mergedPages.isFinished());
+        }
         return page;
     }
 
     @Override
     public void close()
     {
-        try {
-            closer.close();
-            closed = true;
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        closer.close();
+        closed = true;
     }
 }

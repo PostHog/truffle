@@ -21,32 +21,37 @@
     - lib/trino-hdfs
     - lib/trino-hive-formats
     - plugin/trino-blob-cache-alluxio
+    - plugin/trino-blob-cache-local
     - plugin/trino-blob-cache-memory
-- { modules: core/trino-main, shards: 3, timeout-minutes: 45 }
-- { modules: lib/trino-filesystem-s3, profile: cloud-tests, timeout-minutes: 45 }
-- { modules: plugin/trino-bigquery, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 60 }
+- { modules: core/trino-main, shards: 3 }
+- { modules: lib/trino-filesystem-s3, profile: cloud-tests }
+- { modules: plugin/trino-bigquery, when: { impacted: false, dispatches: false, scheduled: nightly } }
 # `when.impacted: false` means this profile isn't run just because trino-bigquery changed, so it only runs on its nightly schedule, not PRs or the merge queue.
 # C07ABNN828M is the #core-dev Slack channel.
-- { modules: plugin/trino-bigquery, profile: cloud-tests-2, when: { impacted: false, dispatches: false, scheduled: nightly }, notify-channels: [C07ABNN828M], timeout-minutes: 60 }
+- { modules: plugin/trino-bigquery, profile: cloud-tests-2, when: { impacted: false, dispatches: false, scheduled: nightly }, notify-channels: [C07ABNN828M] }
 - { modules: plugin/trino-cassandra, when: { impacted: false, dispatches: false, scheduled: nightly } }
 - { modules: plugin/trino-clickhouse, when: { impacted: false, dispatches: false, scheduled: nightly } }
-- { modules: plugin/trino-delta-lake, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 45 }
-- { modules: plugin/trino-delta-lake, profile: cloud-tests, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 45 }
+- { modules: plugin/trino-delta-lake, when: { impacted: false, dispatches: false, scheduled: nightly } }
+- { modules: plugin/trino-delta-lake, profile: cloud-tests, when: { impacted: false, dispatches: false, scheduled: nightly } }
 - { modules: plugin/trino-delta-lake, profile: fte-tests, when: { impacted: false, dispatches: false, scheduled: nightly } }
-- { modules: plugin/trino-druid, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 45 }
+- { modules: plugin/trino-druid, when: { impacted: false, dispatches: false, scheduled: nightly } }
 - { modules: plugin/trino-duckdb, when: { impacted: false, dispatches: false, scheduled: nightly } }
 - { modules: plugin/trino-ducklake }
 - { modules: plugin/trino-elasticsearch, when: { impacted: false, dispatches: false, scheduled: nightly } }
-- { modules: plugin/trino-exchange-filesystem, profile: cloud-tests, timeout-minutes: 45 }
+- { modules: plugin/trino-exchange-filesystem, profile: cloud-tests }
 - { modules: plugin/trino-exasol, when: { impacted: false, dispatches: false, scheduled: nightly } }
 - { modules: plugin/trino-google-sheets, when: { impacted: false, dispatches: false, scheduled: nightly } }
-- { modules: plugin/trino-google-sheets, profile: cloud-tests, when: { impacted: false, dispatches: false, scheduled: nightly }, timeout-minutes: 45 }
+- { modules: plugin/trino-google-sheets, profile: cloud-tests, when: { impacted: false, dispatches: false, scheduled: nightly } }
 - { modules: plugin/trino-hoglake }
-- { modules: plugin/trino-hive, shards: 2, timeout-minutes: 45 }
+- { modules: plugin/trino-hive, shards: 2 }
 - { modules: plugin/trino-hive, profile: fte-tests, when: { impacted: false, dispatches: false, scheduled: nightly, labeled: [tests:hive-extended] } }
-- { modules: plugin/trino-hive, profile: test-parquet, when: { impacted: false, dispatches: false, scheduled: nightly, labeled: [tests:hive-extended] }, timeout-minutes: 60 }
+- { modules: plugin/trino-hive, profile: test-parquet, when: { impacted: false, dispatches: false, scheduled: nightly, labeled: [tests:hive-extended] } }
 - { modules: plugin/trino-posthog-catalogstore }
 - { modules: plugin/trino-posthog-functions }
 - { modules: plugin/trino-resource-group-managers }
 - { modules: testing/trino-faulttolerant-tests, profile: default }
-- { modules: testing/trino-tests, shards: 4, timeout-minutes: 60 }
+- { modules: testing/trino-tests, shards: 4 }
+# The shards above run everything the module runs by default, including what upstream splits into the test-core,
+# test-execution-and-joins, test-protocol, test-protocol-retrieval and test-v2 profiles. The default run excludes the
+# TPC-H and TPC-DS suites, which replace the SuiteTpch, SuiteTpcds and SuiteParquet product tests.
+- { modules: testing/trino-tests, profile: test-tpc }

@@ -259,6 +259,16 @@ the latest `query.max-history` window. It is not a count of pruning operations
 performed during the last sweep. The disabled policy retains the legacy
 window-based reporting behavior.
 
+## `query.max-state-machine-callback-threads`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `1`
+- **Minimum value:** `1`
+
+Limits how many threads can process query and stage state change callbacks
+concurrently for a single query. By default, a query's callbacks run one at a
+time.
+
 ## `query.max-history`
 
 - **Type:** {ref}`prop-type-integer`

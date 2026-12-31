@@ -51,6 +51,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 import static com.google.common.base.CharMatcher.whitespace;
 import static com.google.common.base.Strings.isNullOrEmpty;
@@ -101,6 +102,14 @@ public class Console
     @Mixin
     public ClientOptions clientOptions;
 
+    private boolean agentErrors;
+
+    // True when errors that end the CLI are reported as JSON, which is decided at the start of run
+    boolean reportsAgentErrors()
+    {
+        return agentErrors;
+    }
+
     @Override
     public Integer call()
     {
@@ -118,6 +127,17 @@ public class Console
                 .filter(Optional::isPresent)
                 .map(Optional::get)
                 .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+
+        // a format in the configuration file is a default, it does not stop agent mode
+        boolean outputFormatSpecified = parseResult.hasMatchedOption("--output-format");
+        Optional<AgentMode> agentMode = AgentMode.resolve(clientOptions.agent, System.getenv(), TerminalUtils::isStandardOutputTerminal, outputFormatSpecified);
+        // agent mode applies to batch mode only, the query from stdin is known after it is read
+        // options can prompt for a password from stdin before it is read, so assume that a query is piped in when stdin is not a terminal
+        agentErrors = agentMode.isPresent() && (clientOptions.execute != null || !isNullOrEmpty(clientOptions.file) || !isRealTerminal());
+        OutputFormat batchOutputFormat = clientOptions.outputFormat;
+        if (agentMode.isPresent() && !outputFormatSpecified) {
+            batchOutputFormat = OutputFormat.AGENT;
+        }
 
         TrinoUri uri = clientOptions.getTrinoUri(restrictedOptions);
         ClientSession session = clientOptions.toClientSession(uri);
@@ -158,6 +178,9 @@ public class Console
             }
         }
 
+        boolean agentBatch = agentMode.isPresent() && hasQuery;
+        agentErrors = agentBatch;
+
         // abort any running query if the CLI is terminated
         AtomicBoolean exiting = new AtomicBoolean();
         ThreadInterruptor interruptor = new ThreadInterruptor();
@@ -179,13 +202,16 @@ public class Console
                 session,
                 clientOptions.debug,
                 clientOptions.maxQueuedRows,
-                clientOptions.maxBufferedRows)) {
+                clientOptions.maxBufferedRows,
+                new AgentLimits(clientOptions.agentMaxRows, clientOptions.agentMaxBytes, clientOptions.agentMaxCellWidth),
+                agentBatch)) {
             if (hasQuery) {
+                agentMode.flatMap(AgentMode::notice).ifPresent(System.err::println);
                 return executeCommand(
                         queryRunner,
                         exiting,
                         query,
-                        clientOptions.outputFormat,
+                        batchOutputFormat,
                         clientOptions.ignoreErrors,
                         clientOptions.progress.orElse(false),
                         clientOptions.decimalDataSize);
@@ -305,7 +331,7 @@ public class Console
                         currentOutputFormat = OutputFormat.VERTICAL;
                     }
 
-                    process(queryRunner, split.statement(), currentOutputFormat, tableNameCompleter::populateCache, pager, progress, decimalDataSize, reader.getTerminal(), System.out, System.out);
+                    process(queryRunner, split.statement(), currentOutputFormat, tableNameCompleter::populateCache, pager, progress, decimalDataSize, reader.getTerminal(), System.out, System.out, System.err, System::getenv);
                 }
 
                 // replace remaining with trailing partial statement
@@ -326,11 +352,26 @@ public class Console
             boolean showProgress,
             boolean decimalDataSize)
     {
+        return executeCommand(queryRunner, exiting, query, outputFormat, ignoreErrors, showProgress, decimalDataSize, System.out, System.err, System::getenv);
+    }
+
+    static boolean executeCommand(
+            QueryRunner queryRunner,
+            AtomicBoolean exiting,
+            String query,
+            OutputFormat outputFormat,
+            boolean ignoreErrors,
+            boolean showProgress,
+            boolean decimalDataSize,
+            PrintStream out,
+            PrintStream errorChannel,
+            Function<String, String> env)
+    {
         boolean success = true;
         StatementSplitter splitter = new StatementSplitter(query);
         for (Statement split : splitter.getCompleteStatements()) {
             if (!isEmptyStatement(split.statement())) {
-                if (!process(queryRunner, split.statement(), outputFormat, () -> {}, Optional.of(""), showProgress, decimalDataSize, getTerminal(), System.out, System.err)) {
+                if (!process(queryRunner, split.statement(), outputFormat, () -> {}, Optional.of(""), showProgress, decimalDataSize, getTerminal(), out, errorChannel, errorChannel, env)) {
                     if (!ignoreErrors) {
                         return false;
                     }
@@ -342,13 +383,13 @@ public class Console
             }
         }
         if (!isEmptyStatement(splitter.getPartialStatement())) {
-            System.err.println("Non-terminated statement: " + splitter.getPartialStatement());
+            printCliError(queryRunner, errorChannel, "Non-terminated statement: " + splitter.getPartialStatement());
             return false;
         }
         return success;
     }
 
-    private static boolean process(
+    static boolean process(
             QueryRunner queryRunner,
             String sql,
             OutputFormat outputFormat,
@@ -358,7 +399,9 @@ public class Console
             boolean decimalDataSize,
             Terminal terminal,
             PrintStream out,
-            PrintStream errorChannel)
+            PrintStream errorChannel,
+            PrintStream cliErrorChannel,
+            Function<String, String> env)
     {
         String finalSql;
         try {
@@ -366,12 +409,14 @@ public class Console
                     terminal,
                     queryRunner.getSession().getCatalog(),
                     queryRunner.getSession().getSchema(),
-                    sql);
+                    sql,
+                    env);
         }
         catch (QueryPreprocessorException e) {
-            System.err.println(e.getMessage());
-            if (queryRunner.isDebug()) {
-                e.printStackTrace(System.err);
+            printCliError(queryRunner, cliErrorChannel, e.getMessage());
+            // agent mode reports errors as one line of JSON only
+            if (queryRunner.isDebug() && !queryRunner.isAgentMode()) {
+                e.printStackTrace(cliErrorChannel);
             }
             return false;
         }
@@ -456,8 +501,23 @@ public class Console
             return success;
         }
         catch (RuntimeException e) {
-            System.err.println(formatCliErrorMessage(e, queryRunner.theme(), queryRunner.isDebug()));
+            if (queryRunner.isAgentMode()) {
+                cliErrorChannel.println(AgentErrors.exception(e));
+            }
+            else {
+                cliErrorChannel.println(formatCliErrorMessage(e, queryRunner.theme(), queryRunner.isDebug()));
+            }
             return false;
+        }
+    }
+
+    private static void printCliError(QueryRunner queryRunner, PrintStream errorChannel, String message)
+    {
+        if (queryRunner.isAgentMode()) {
+            errorChannel.println(AgentErrors.message(message));
+        }
+        else {
+            errorChannel.println(message);
         }
     }
 

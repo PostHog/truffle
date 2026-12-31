@@ -49,6 +49,12 @@ public class CyclingGroupByHash
     }
 
     @Override
+    public long getDictionaryLookBackSizeInBytes()
+    {
+        return 0;
+    }
+
+    @Override
     public int getGroupCount()
     {
         return maxGroupId + 1;
@@ -61,7 +67,7 @@ public class CyclingGroupByHash
     }
 
     @Override
-    public void appendValuesTo(int groupId, PageBuilder pageBuilder)
+    public int appendValuesTo(int startGroupId, int count, PageBuilder pageBuilder)
     {
         throw new UnsupportedOperationException("Not yet supported");
     }
@@ -85,9 +91,21 @@ public class CyclingGroupByHash
     }
 
     @Override
+    public int[] getExistingGroupIds(Page page)
+    {
+        throw new UnsupportedOperationException("Not yet supported");
+    }
+
+    @Override
     public long getRawHash(int groupId)
     {
         throw new UnsupportedOperationException("Not yet supported");
+    }
+
+    @Override
+    public long getMaxGrowthSizeInBytes(int newGroups)
+    {
+        return 0;
     }
 
     @Override

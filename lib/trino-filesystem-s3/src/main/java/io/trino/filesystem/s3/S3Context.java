@@ -38,6 +38,7 @@ import static java.util.Objects.requireNonNull;
 
 record S3Context(
         int partSize,
+        int maxConcurrentUploads,
         boolean requesterPays,
         S3SseContext s3SseContext,
         Optional<AwsCredentialsProvider> credentialsProviderOverride,
@@ -50,6 +51,7 @@ record S3Context(
 
     S3Context(
             int partSize,
+            int maxConcurrentUploads,
             boolean requesterPays,
             S3SseContext s3SseContext,
             Optional<AwsCredentialsProvider> credentialsProviderOverride,
@@ -57,12 +59,13 @@ record S3Context(
             ObjectCannedAcl cannedAcl,
             S3ChecksumAlgorithm checksumAlgorithm)
     {
-        this(partSize, requesterPays, s3SseContext, credentialsProviderOverride, storageClass, cannedAcl, checksumAlgorithm, false);
+        this(partSize, maxConcurrentUploads, requesterPays, s3SseContext, credentialsProviderOverride, storageClass, cannedAcl, checksumAlgorithm, false);
     }
 
     public S3Context
     {
         checkArgument(partSize >= MIN_PART_SIZE, "partSize must be at least %s bytes", MIN_PART_SIZE);
+        checkArgument(maxConcurrentUploads >= 1, "maxConcurrentUploads must be at least 1");
         requireNonNull(s3SseContext, "sseContext is null");
         requireNonNull(credentialsProviderOverride, "credentialsProviderOverride is null");
         requireNonNull(checksumAlgorithm, "checksumAlgorithm is null");
@@ -75,7 +78,7 @@ record S3Context(
 
     public S3Context withKmsKeyId(String kmsKeyId)
     {
-        return new S3Context(partSize, requesterPays, S3SseContext.withKmsKeyId(kmsKeyId), credentialsProviderOverride, storageClass, cannedAcl, checksumAlgorithm, exclusiveCreate);
+        return new S3Context(partSize, maxConcurrentUploads, requesterPays, S3SseContext.withKmsKeyId(kmsKeyId), credentialsProviderOverride, storageClass, cannedAcl, checksumAlgorithm, exclusiveCreate);
     }
 
     public S3Context withCredentials(ConnectorIdentity identity)
@@ -108,13 +111,14 @@ record S3Context(
 
     public S3Context withSseCustomerKey(String key)
     {
-        return new S3Context(partSize, requesterPays, S3SseContext.withSseCustomerKey(key), credentialsProviderOverride, storageClass, cannedAcl, checksumAlgorithm, exclusiveCreate);
+        return new S3Context(partSize, maxConcurrentUploads, requesterPays, S3SseContext.withSseCustomerKey(key), credentialsProviderOverride, storageClass, cannedAcl, checksumAlgorithm, exclusiveCreate);
     }
 
     public S3Context withCredentialsProviderOverride(AwsCredentialsProvider credentialsProviderOverride)
     {
         return new S3Context(
                 partSize,
+                maxConcurrentUploads,
                 requesterPays,
                 s3SseContext,
                 Optional.of(credentialsProviderOverride),
@@ -128,6 +132,7 @@ record S3Context(
     {
         return new S3Context(
                 partSize,
+                maxConcurrentUploads,
                 requesterPays,
                 s3SseContext,
                 credentialsProviderOverride,

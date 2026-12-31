@@ -250,7 +250,7 @@ public class TestShreddedVariantReader
     public void testFieldNamesThatDifferOnlyByCase()
             throws IOException
     {
-        // The Parquet metadata has lowercase field names, so the reader cannot tell these fields apart
+        // The reader finds the fields of a row by lowercase name, so it cannot tell these fields apart
         MessageType schema = Types.buildMessage()
                 .optionalGroup()
                 .required(BINARY).named("metadata")
@@ -466,28 +466,28 @@ public class TestShreddedVariantReader
 
         // Only the shredded fields of the paths remain
         try (ParquetDataSource dataSource = new FileParquetDataSource(DUCKDB.resolve("objects.parquet").toFile(), ParquetReaderOptions.defaultOptions())) {
-            VariantShreddingSchema schema = parseSchema(MetadataReader.readFooter(dataSource, Optional.empty()), "v", dataSource);
-            VariantShreddingSchema pruned = schema.prune(VariantPaths.of(List.of(List.of(key("address"), key("city")), List.of(key("age")))));
-            VariantShreddingSchema.ObjectValue object = (VariantShreddingSchema.ObjectValue) pruned.value().typedValue().orElseThrow();
-            assertThat(object.fields()).extracting(VariantShreddingSchema.ObjectField::name).containsExactlyInAnyOrder("address", "age");
-            VariantShreddingSchema.ObjectValue address = (VariantShreddingSchema.ObjectValue) object.fields().stream()
+            VariantGroupLayout schema = parseSchema(MetadataReader.readFooter(dataSource, Optional.empty()), "v", dataSource);
+            VariantGroupLayout pruned = schema.prune(VariantPaths.of(List.of(List.of(key("address"), key("city")), List.of(key("age")))));
+            VariantGroupLayout.ObjectValue object = (VariantGroupLayout.ObjectValue) pruned.value().typedValue().orElseThrow();
+            assertThat(object.fields()).extracting(VariantGroupLayout.ObjectField::name).containsExactlyInAnyOrder("address", "age");
+            VariantGroupLayout.ObjectValue address = (VariantGroupLayout.ObjectValue) object.fields().stream()
                     .filter(field -> field.name().equals("address"))
                     .findFirst().orElseThrow()
                     .value().typedValue().orElseThrow();
-            assertThat(address.fields()).extracting(VariantShreddingSchema.ObjectField::name).containsExactly("city");
+            assertThat(address.fields()).extracting(VariantGroupLayout.ObjectField::name).containsExactly("city");
 
             // A path that reads a field whole keeps all of its columns, even with a longer path below it
-            VariantShreddingSchema.ObjectValue prefix = (VariantShreddingSchema.ObjectValue) schema.prune(VariantPaths.of(List.of(List.of(key("address")), List.of(key("address"), key("city")))))
+            VariantGroupLayout.ObjectValue prefix = (VariantGroupLayout.ObjectValue) schema.prune(VariantPaths.of(List.of(List.of(key("address")), List.of(key("address"), key("city")))))
                     .value().typedValue().orElseThrow();
-            assertThat(prefix.fields()).containsExactly(((VariantShreddingSchema.ObjectValue) schema.value().typedValue().orElseThrow()).fields().stream()
+            assertThat(prefix.fields()).containsExactly(((VariantGroupLayout.ObjectValue) schema.value().typedValue().orElseThrow()).fields().stream()
                     .filter(field -> field.name().equals("address"))
                     .findFirst().orElseThrow());
 
             // An object keeps one field, so the reader can tell whether a value is an object. The first
             // field, address, is an object, so the field kept is one of a fixed-width primitive type.
-            VariantShreddingSchema.ObjectValue anchor = (VariantShreddingSchema.ObjectValue) schema.prune(VariantPaths.of(List.of(List.of(key("missing")))))
+            VariantGroupLayout.ObjectValue anchor = (VariantGroupLayout.ObjectValue) schema.prune(VariantPaths.of(List.of(List.of(key("missing")))))
                     .value().typedValue().orElseThrow();
-            assertThat(anchor.fields()).extracting(VariantShreddingSchema.ObjectField::name).containsExactly("score");
+            assertThat(anchor.fields()).extracting(VariantGroupLayout.ObjectField::name).containsExactly("score");
         }
     }
 

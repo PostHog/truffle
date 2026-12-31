@@ -18,6 +18,10 @@ import io.trino.json.JsonItems;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.Int128;
+import io.trino.spi.type.TrinoNumber;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.IrExpressions.Between;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.IrExpressions.NullIf;
@@ -25,14 +29,22 @@ import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.spi.function.OperatorType.DIVIDE;
+import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.NEGATION;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.NumberType.NUMBER;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
@@ -49,6 +61,7 @@ import static io.trino.sql.ir.IrExpressions.matchBetween;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.matchNullIf;
 import static io.trino.sql.ir.IrExpressions.mayBeNull;
+import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrExpressions.mayReturnNullOnNonNullInput;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.Logical.Operator.AND;
@@ -58,7 +71,9 @@ import static io.trino.sql.ir.TestingIr.nullIf;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
+import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static io.trino.type.JsonType.JSON;
+import static java.math.BigInteger.TEN;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestIrExpressions
@@ -127,6 +142,47 @@ public class TestIrExpressions
         assertThat(mayReturnNullOnNonNullInput(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Coalesce(new Reference(BIGINT, "x"), new Constant(BIGINT, 1L)))).isFalse();
         assertThat(mayReturnNullOnNonNullInput(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, nullIf(emptySymbolAllocator(), new Reference(BIGINT, "x"), new Constant(BIGINT, 1L)))).isTrue();
         assertThat(mayReturnNullOnNonNullInput(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Cast(new Constant(JSON, JsonItems.fromText(utf8Slice("null"))), BIGINT))).isTrue();
+    }
+
+    @Test
+    public void testMayFailDivisionOrModuloByConstant()
+    {
+        // Only the minimum integer divided by -1 overflows
+        assertThat(mayFailWithConstant(DIVIDE, BIGINT, new Constant(BIGINT, 2L))).isFalse();
+        assertThat(mayFailWithConstant(DIVIDE, BIGINT, new Constant(BIGINT, -1L))).isTrue();
+        assertThat(mayFailWithConstant(MODULO, BIGINT, new Constant(BIGINT, -1L))).isFalse();
+
+        // decimal(38, 0) / decimal(1, 1) returns decimal(38, 6), which holds 32 integer digits
+        Constant tenth = new Constant(createDecimalType(1, 1), 1L);
+        assertThat(mayFailWithConstant(DIVIDE, createDecimalType(38, 0), tenth)).isTrue();
+        assertThat(mayFailWithConstant(DIVIDE, createDecimalType(31, 0), tenth)).isFalse();
+        assertThat(mayFailWithConstant(DIVIDE, createDecimalType(5, 2), tenth)).isFalse();
+        assertThat(mayFailWithConstant(DIVIDE, createDecimalType(38, 0), constantNull(createDecimalType(1, 1)))).isFalse();
+
+        // 1 / 0.5 fits decimal(38, 6), but the 32 fractional digits of the divisor are more than the operator can rescale by
+        assertThat(mayFailWithConstant(DIVIDE, createDecimalType(1, 0), new Constant(createDecimalType(32, 32), Int128.valueOf(TEN.pow(31).multiply(BigInteger.valueOf(5)))))).isTrue();
+
+        // Decimal modulo by a non-zero constant never overflows, even when the integer quotient exceeds 128 bits
+        assertThat(mayFailWithConstant(MODULO, createDecimalType(38, 0), new Constant(createDecimalType(2, 2), 1L))).isFalse();
+        assertThat(mayFailWithConstant(MODULO, createDecimalType(12, 2), new Constant(createDecimalType(2, 0), 10L))).isFalse();
+
+        // A NUMBER quotient can be out of range, but a remainder only when the divisor is at least 10^16384
+        assertThat(mayFailWithConstant(DIVIDE, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("3"))))).isTrue();
+        assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("9e16383"))))).isFalse();
+        assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("1e16384"))))).isTrue();
+
+        // Floating point division by zero returns NaN or infinity, but an interval cannot be divided by a zero double
+        assertThat(mayFailWithConstant(DIVIDE, DOUBLE, new Constant(DOUBLE, 0.0))).isFalse();
+        assertThat(mayFailWithConstant(MODULO, DOUBLE, new Constant(DOUBLE, 0.0))).isFalse();
+        assertThat(mayFailWithConstant(DIVIDE, REAL, new Constant(REAL, 0L))).isFalse();
+        assertThat(mayFailWithConstant(MODULO, REAL, new Constant(REAL, 0L))).isFalse();
+        assertThat(mayFailWithConstant(DIVIDE, INTERVAL_DAY_TIME, new Constant(DOUBLE, 0.0))).isTrue();
+    }
+
+    private static boolean mayFailWithConstant(OperatorType operator, Type leftType, Constant right)
+    {
+        ResolvedFunction function = PLANNER_CONTEXT.getMetadata().resolveOperator(CHAR_VARCHAR_COERCION, operator, ImmutableList.of(leftType, right.type()));
+        return mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(function, ImmutableList.of(new Reference(leftType, "x"), right)));
     }
 
     @Test

@@ -15,14 +15,14 @@ package io.trino.parquet.writer;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ObjectArrays;
-import io.trino.parquet.variant.VariantShredder;
-import io.trino.parquet.variant.VariantShreddingSchema;
-import io.trino.parquet.variant.VariantShreddingSchema.ArrayValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectField;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectValue;
-import io.trino.parquet.variant.VariantShreddingSchema.PrimitiveValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ShreddedValue;
-import io.trino.parquet.variant.VariantShreddingSchema.TypedValue;
+import io.trino.parquet.variant.VariantGroupLayout;
+import io.trino.parquet.variant.VariantGroupLayout.ArrayValue;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectField;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectValue;
+import io.trino.parquet.variant.VariantGroupLayout.PrimitiveValue;
+import io.trino.parquet.variant.VariantGroupLayout.ShreddedValue;
+import io.trino.parquet.variant.VariantGroupLayout.TypedValue;
+import io.trino.parquet.variant.VariantGroupShredder;
 import io.trino.parquet.writer.valuewriter.BigintValueWriter;
 import io.trino.parquet.writer.valuewriter.BinaryValueWriter;
 import io.trino.parquet.writer.valuewriter.BooleanValueWriter;
@@ -46,6 +46,11 @@ import io.trino.parquet.writer.valuewriter.TrinoValuesWriterFactory;
 import io.trino.parquet.writer.valuewriter.UuidValueWriter;
 import io.trino.parquet.writer.valuewriter.ValuesWriter;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.VariantShreddingSchema;
+import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
+import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
+import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
+import io.trino.spi.block.VariantShreddingSchema.UntypedSchema;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.TimestampType;
@@ -55,8 +60,6 @@ import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
 import io.trino.spi.variant.Header;
 import org.apache.parquet.column.ColumnDescriptor;
-import org.apache.parquet.column.values.bloomfilter.AdaptiveBlockSplitBloomFilter;
-import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
@@ -77,6 +80,8 @@ import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.parquet.writer.ParquetWriter.SUPPORTED_BLOOM_FILTER_TYPES;
+import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.findShreddingSchema;
+import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.isShredded;
 import static io.trino.parquet.writer.valuewriter.ColumnDescriptorValuesWriter.newDefinitionLevelWriter;
 import static io.trino.parquet.writer.valuewriter.ColumnDescriptorValuesWriter.newRepetitionLevelWriter;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -103,9 +108,6 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 
 final class ParquetWriters
 {
-    private static final int DEFAULT_DICTIONARY_PAGE_SIZE = 1024 * 1024;
-    private static final int BLOOM_FILTER_CANDIDATES_NUMBER = 5;
-
     private ParquetWriters() {}
 
     static PrimitiveValueWriter getValueWriter(ValuesWriter valuesWriter, Type type, PrimitiveType parquetType, Optional<DateTimeZone> parquetTimeZone)
@@ -197,7 +199,7 @@ final class ParquetWriters
             ParquetWriterOptions writerOptions,
             Optional<DateTimeZone> parquetTimeZone)
     {
-        TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(writerOptions, DEFAULT_DICTIONARY_PAGE_SIZE);
+        TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(writerOptions);
         WriteBuilder writeBuilder = new WriteBuilder(
                 messageType,
                 trinoTypes,
@@ -219,12 +221,14 @@ final class ParquetWriters
         private final CompressionCodec compressionCodec;
         private final CompressionBuffers compressionBuffers;
         private final int maxPageSize;
+        private final boolean pageIndexEnabled;
         private final int pageValueCountLimit;
         private final Set<String> bloomFilterColumns;
         private final Optional<DateTimeZone> parquetTimeZone;
         private final ImmutableList.Builder<ColumnWriter> builder = ImmutableList.builder();
         private final int maxBloomFilterSize;
         private final double bloomFilterFpp;
+        private final boolean normalizeShreddedVariants;
 
         WriteBuilder(
                 MessageType messageType,
@@ -240,11 +244,13 @@ final class ParquetWriters
             this.valuesWriterFactory = requireNonNull(valuesWriterFactory, "valuesWriterFactory is null");
             this.compressionCodec = requireNonNull(compressionCodec, "compressionCodec is null");
             this.compressionBuffers = requireNonNull(compressionBuffers, "compressionBuffers is null");
+            this.pageIndexEnabled = writerOptions.isPageIndexEnabled();
             this.maxPageSize = writerOptions.getMaxPageSize();
             this.pageValueCountLimit = writerOptions.getMaxPageValueCount();
             this.maxBloomFilterSize = writerOptions.getMaxBloomFilterSize();
             this.bloomFilterColumns = requireNonNull(writerOptions.getBloomFilterColumns(), "bloomFilterColumns is null");
             this.bloomFilterFpp = writerOptions.getBLoomFilterFpp();
+            this.normalizeShreddedVariants = writerOptions.isNormalizeShreddedVariants();
             this.parquetTimeZone = requireNonNull(parquetTimeZone, "parquetTimeZone is null");
         }
 
@@ -293,14 +299,9 @@ final class ParquetWriters
                     LogicalTypeAnnotation.variantType(Header.VERSION).equals(variant.getLogicalTypeAnnotation()),
                     "VARIANT group must be annotated with VARIANT logical type: %s",
                     variant);
-            if (variant.containsField("typed_value")) {
-                return shreddedVariant(variant);
+            if (normalizeShreddedVariants && isShredded(variant)) {
+                return normalizedVariant(variant);
             }
-            checkArgument(
-                    variant.getFieldCount() == 2,
-                    "Unsupported VARIANT schema (expected exactly 2 fields: metadata, value): %s",
-                    variant);
-
             org.apache.parquet.schema.Type metadataType = variant.getType("metadata");
             org.apache.parquet.schema.Type valueType = variant.getType("value");
 
@@ -321,30 +322,43 @@ final class ParquetWriters
                     "VARIANT metadata field must be required: %s",
                     metadataPrimitive);
 
-            // Without typed_value, the group is not shredded, so every value is in the value column
-            checkArgument(
-                    valuePrimitive.getRepetition() == Repetition.REQUIRED,
-                    "VARIANT value field must be required in a group without typed_value: %s",
-                    valuePrimitive);
-
             String[] path = currentPath();
             ColumnWriter metadataColumnWriter = primitive(metadataPrimitive, ObjectArrays.concat(path, "metadata"), VARBINARY);
-            ColumnWriter valueColumnWriter = primitive(valuePrimitive, ObjectArrays.concat(path, "value"), VARBINARY);
             int fieldDefinitionLevel = type.getMaxDefinitionLevel(path);
+
+            Optional<VariantShreddingSchema> shreddingSchema = findShreddingSchema(variant);
+            if (shreddingSchema.isPresent()) {
+                List<ColumnWriter> columnWriters = ImmutableList.<ColumnWriter>builder()
+                        .add(metadataColumnWriter)
+                        .addAll(shreddedValue(variant, path, shreddingSchema.orElseThrow()))
+                        .build();
+                return new ShreddedVariantColumnWriter(new StructColumnWriter(columnWriters, fieldDefinitionLevel), shreddingSchema.orElseThrow());
+            }
+
+            checkArgument(
+                    variant.getFieldCount() == 2,
+                    "VARIANT must only have the fields metadata and value when it is not shredded: %s",
+                    variant);
+            checkArgument(
+                    valuePrimitive.getRepetition() == Repetition.REQUIRED,
+                    "VARIANT value field must be required when the variant is not shredded: %s",
+                    valuePrimitive);
+            ColumnWriter valueColumnWriter = primitive(valuePrimitive, ObjectArrays.concat(path, "value"), VARBINARY);
             return new VariantColumnWriter(metadataColumnWriter, valueColumnWriter, fieldDefinitionLevel);
         }
 
-        private ColumnWriter shreddedVariant(GroupType variant)
+        /// Writes a shredded VARIANT group with [VariantGroupShredder] instead of [VariantShredder]
+        private ColumnWriter normalizedVariant(GroupType variant)
         {
-            VariantShreddingSchema schema = VariantShreddingSchema.fromWriterSchema(variant);
+            VariantGroupLayout layout = VariantGroupLayout.fromWriterSchema(variant);
             String[] path = currentPath();
             ColumnWriter groupWriter = new StructColumnWriter(
                     ImmutableList.<ColumnWriter>builder()
                             .add(primitive(variant.getType("metadata").asPrimitiveType(), ObjectArrays.concat(path, "metadata"), VARBINARY))
-                            .addAll(valueWriters(variant, path, schema.value()))
+                            .addAll(valueWriters(variant, path, layout.value()))
                             .build(),
                     type.getMaxDefinitionLevel(path));
-            return new ShreddedVariantColumnWriter(new VariantShredder(schema), groupWriter, variant.isRepetition(Repetition.REQUIRED));
+            return new VariantGroupColumnWriter(new VariantGroupShredder(layout), groupWriter, variant.isRepetition(Repetition.REQUIRED));
         }
 
         /// The writers of the `value` and `typed_value` columns of a group of a shredded VARIANT
@@ -380,6 +394,34 @@ final class ParquetWriters
             };
         }
 
+        /// Returns the writers for the untyped and the typed value in the group. The groups of object fields are required, so
+        /// they do not have a definition level, and the writer of the object writes the columns of all fields.
+        private List<ColumnWriter> shreddedValue(GroupType group, String[] path, VariantShreddingSchema schema)
+        {
+            ColumnWriter untypedValue = primitive(group.getType("value").asPrimitiveType(), ObjectArrays.concat(path, "value"), VARBINARY);
+            String[] typedPath = ObjectArrays.concat(path, "typed_value");
+            return switch (schema) {
+                case UntypedSchema _ -> ImmutableList.of(untypedValue);
+                case PrimitiveSchema(Type trinoType, _) -> ImmutableList.of(untypedValue, primitive(group.getType("typed_value").asPrimitiveType(), typedPath, trinoType));
+                case ObjectSchema objectSchema -> {
+                    GroupType object = group.getType("typed_value").asGroupType();
+                    ImmutableList.Builder<ColumnWriter> fields = ImmutableList.builder();
+                    for (ObjectSchema.Field field : objectSchema.fields()) {
+                        String name = field.name().toStringUtf8();
+                        fields.addAll(shreddedValue(object.getType(name).asGroupType(), ObjectArrays.concat(typedPath, name), field.schema()));
+                    }
+                    yield ImmutableList.of(untypedValue, new StructColumnWriter(fields.build(), type.getMaxDefinitionLevel(typedPath)));
+                }
+                case ArraySchema(VariantShreddingSchema elementSchema, _) -> {
+                    GroupType list = group.getType("typed_value").asGroupType().getType(0).asGroupType();
+                    String[] listPath = ObjectArrays.concat(typedPath, list.getName());
+                    String[] elementPath = ObjectArrays.concat(listPath, list.getFieldName(0));
+                    ColumnWriter element = new StructColumnWriter(shreddedValue(list.getType(0).asGroupType(), elementPath, elementSchema), type.getMaxDefinitionLevel(elementPath));
+                    yield ImmutableList.of(untypedValue, new ArrayColumnWriter(element, type.getMaxDefinitionLevel(listPath), type.getMaxRepetitionLevel(listPath)));
+                }
+            };
+        }
+
         @Override
         public ColumnWriter primitive(PrimitiveType primitive)
         {
@@ -393,16 +435,17 @@ final class ParquetWriters
             int fieldDefinitionLevel = type.getMaxDefinitionLevel(path);
             int fieldRepetitionLevel = type.getMaxRepetitionLevel(path);
             ColumnDescriptor columnDescriptor = new ColumnDescriptor(path, primitive, fieldRepetitionLevel, fieldDefinitionLevel);
-            Optional<BloomFilter> bloomFilter = createBloomFilter(bloomFilterColumns, maxBloomFilterSize, bloomFilterFpp, columnDescriptor, trinoType);
+            Optional<FoldingBloomFilter> bloomFilter = createBloomFilter(bloomFilterColumns, maxBloomFilterSize, bloomFilterFpp, columnDescriptor, trinoType);
             return new PrimitiveColumnWriter(
                     columnDescriptor,
-                    getValueWriter(valuesWriterFactory.newValuesWriter(columnDescriptor, bloomFilter), trinoType, columnDescriptor.getPrimitiveType(), parquetTimeZone),
+                    getValueWriter(valuesWriterFactory.newValuesWriter(columnDescriptor, bloomFilter.map(FoldingBloomFilter::filter)), trinoType, columnDescriptor.getPrimitiveType(), parquetTimeZone),
                     newDefinitionLevelWriter(columnDescriptor, maxPageSize),
                     newRepetitionLevelWriter(columnDescriptor, maxPageSize),
                     compressionCodec,
                     compressionBuffers,
                     maxPageSize,
                     pageValueCountLimit,
+                    pageIndexEnabled,
                     bloomFilter);
         }
 
@@ -418,14 +461,14 @@ final class ParquetWriters
             return path;
         }
 
-        private static Optional<BloomFilter> createBloomFilter(Set<String> bloomFilterColumns, int maxBloomFilterSize, double bloomFilterFpp, ColumnDescriptor columnDescriptor, Type colummType)
+        private static Optional<FoldingBloomFilter> createBloomFilter(Set<String> bloomFilterColumns, int maxBloomFilterSize, double bloomFilterFpp, ColumnDescriptor columnDescriptor, Type colummType)
         {
             if (!SUPPORTED_BLOOM_FILTER_TYPES.contains(colummType)) {
                 return Optional.empty();
             }
             String dotPath = String.join(".", columnDescriptor.getPath());
             if (bloomFilterColumns.contains(dotPath)) {
-                return Optional.of(new AdaptiveBlockSplitBloomFilter(maxBloomFilterSize, BLOOM_FILTER_CANDIDATES_NUMBER, bloomFilterFpp, columnDescriptor));
+                return Optional.of(new FoldingBloomFilter(maxBloomFilterSize, bloomFilterFpp));
             }
             return Optional.empty();
         }

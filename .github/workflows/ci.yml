@@ -99,7 +99,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Run zizmor
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           inputs: .github
           # Version of the zizmor tool to install and run
@@ -117,7 +117,6 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       non_docs: ${{ steps.filter.outputs.non_docs }}
       maven: ${{ steps.filter.outputs.maven }}
-      spi: ${{ steps.filter.outputs.spi }}
       product_tests: ${{ steps.filter.outputs.product_tests }}
       artifact_checks: ${{ steps.filter.outputs.artifact_checks }}
       jdbc_compat: ${{ steps.filter.outputs.jdbc_compat }}
@@ -140,8 +139,7 @@ jobs:
               - '.mvn/**'
               - 'mvnw'
               - '**/pom.xml'
-            spi:
-              - 'core/trino-spi/**'
+              - 'core/trino-server-core/src/main/provisio/trino-core.xml'
             product_tests:
               - 'testing/trino-product-tests/**'
             artifact_checks:
@@ -169,7 +167,9 @@ jobs:
     name: maven-checks ${{ matrix.java-version }}
     strategy:
       fail-fast: ${{ github.event_name == 'merge_group' }}
-      matrix: ${{ fromJson((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '{"include":[{"java-version":"25.0.5","cache":"true","cleanup-node":true}]}' || '{"include":[{"java-version":"25.0.5","cache":"true","cleanup-node":true},{"java-version":"27","cache":"restore","cleanup-node":true},{"java-version":"28-ea","cache":"restore","cleanup-node":true}]}') }}
+      # Pull requests and the merge queue check the release JDK only; other runs add newer JDKs.
+      # Upstream disabled 28-ea (temurin) temporarily; add it back here when upstream does.
+      matrix: ${{ fromJson((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '{"include":[{"java-distribution":"corretto","java-version":"25.0.5.1.2","cache":"true","cleanup-node":true}]}' || '{"include":[{"java-distribution":"corretto","java-version":"25.0.5.1.2","cache":"true","cleanup-node":true},{"java-distribution":"corretto","java-version":"27","cache":"restore","cleanup-node":true}]}') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -194,14 +194,10 @@ jobs:
         timeout-minutes: 15
         with:
           cache: ${{ matrix.cache }}
+          java-distribution: ${{ matrix.java-distribution }}
           java-version: ${{ matrix.java-version }}
           cleanup-node: true
-      - name: Check SPI backward compatibility
-        if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.spi == 'true'
-        run: |
-          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} -pl :trino-spi -am
-          $MAVEN clean verify -B --strict-checksums -DskipTests -pl :trino-spi
+          bun-cache: true
       - name: Maven Checks
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -214,7 +210,6 @@ jobs:
             :trino-jdbc,
             :trino-tests,
             :trino-faulttolerant-tests,
-            :trino-geospatial-epsg-generator,
             :trino-http-server-event-listener,
             :trino-ldap-group-provider,
             :trino-ranger,
@@ -306,8 +301,34 @@ jobs:
         # The daemon heap is capped below the runner's memory, overriding the -Xmx from .mvn/jvm.config.
         # Daemon GC pauses of over 3s were observed on CI. The client's default 3s keep-alive timeout then
         # reports the daemon as crashed and fails the build, so allow 60s.
+        # On non-scheduled builds, build a representative module subset that exercises all
+        # packaging types and Maven plugins; scheduled runs build all modules except trino-docs.
+        # Derive the modules referenced by core/trino-server-core/src/main/provisio/trino-core.xml
+        # because Maven resolves -pl/-am before provisio derives its reactor dependencies.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          mvnd ${MAVEN_ARGS} -B -V install -DskipTests -Dmaven.repo.local="${RUNNER_TEMP}/mvnd-repository" -Dmvnd.maxHeapSize=4g -Dmvnd.maxLostKeepAlive=600 -pl '!:trino-docs'
+          if [ "${EVENT_NAME}" != "schedule" ]; then
+            MVND_PROJECTS=$(
+              {
+                cat <<'EOF'
+          :trino-server-core
+          :trino-cli
+          :trino-jdbc
+          :trino-hive-formats
+          :trino-filesystem-gcs
+          :trino-record-decoder
+          :trino-benchto-benchmarks
+          EOF
+                sed -n 's/.*\${project\.groupId}:\([^:]*\):.*/:\1/p' core/trino-server-core/src/main/provisio/trino-core.xml
+              } | paste -s -d ',' -
+            )
+            MVND_ALSO_MAKE="-am"
+          else
+            MVND_PROJECTS="!:trino-docs"
+            MVND_ALSO_MAKE=""
+          fi
+          mvnd ${MAVEN_ARGS} -B -V install -DskipTests -Dmaven.repo.local="${RUNNER_TEMP}/mvnd-repository" -Dmvnd.maxHeapSize=4g -Dmvnd.maxLostKeepAlive=600 -pl "${MVND_PROJECTS}" ${MVND_ALSO_MAKE}
       - name: Cancel merge queue workflow
         if: ${{ failure() && github.event_name == 'merge_group' }}
         env:
@@ -339,6 +360,7 @@ jobs:
         with:
           cache: 'restore'
           cleanup-node: true
+          bun-cache: true
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
@@ -420,6 +442,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: matrix.commit != ''
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base
           persist-credentials: false
@@ -462,9 +488,9 @@ jobs:
           # build everything to make sure dependencies of impacted modules are present
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
           if [ "${EVENT_NAME}" = "pull_request" ] || [ "${EVENT_NAME}" = "merge_group" ]; then
-            $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -Dgib.buildDownstream=false -pl '!:trino-docs,!:trino-server,!:trino-server-core,!:trino-server-posthog'
+            $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.buildDownstream=false -pl '!:trino-docs,!:trino-server,!:trino-server-core,!:trino-server-posthog'
           else
-            $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core,!:trino-server-posthog'
+            $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -pl '!:trino-docs,!:trino-server,!:trino-server-core,!:trino-server-posthog'
           fi
       - name: Error Prone Checks
         env:
@@ -473,10 +499,10 @@ jobs:
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
           # Skip checks, these are run in `maven-checks` job and e.g. checkstyle is expensive.
           if [ "${EVENT_NAME}" = "pull_request" ] || [ "${EVENT_NAME}" = "merge_group" ]; then
-            $MAVEN ${MAVEN_TEST} -T 1C clean compile test-compile -DskipTests -Dair.check.skip-all=true ${MAVEN_GIB} -Dgib.buildDownstream=false -Dgib.buildUpstream=never -P errorprone-compiler \
+            $MAVEN ${MAVEN_TEST} -T 1C clean test-compile -DskipTests -Dair.check.skip-all=true -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.buildDownstream=false -Dgib.buildUpstream=never -P errorprone-compiler \
               -pl '!:trino-docs,!:trino-server,!:trino-server-core,!:trino-server-posthog'
           else
-            $MAVEN ${MAVEN_TEST} -T 1C clean compile test-compile -DskipTests -Dair.check.skip-all=true ${MAVEN_GIB} -Dgib.buildUpstream=never -P errorprone-compiler \
+            $MAVEN ${MAVEN_TEST} -T 1C clean test-compile -DskipTests -Dair.check.skip-all=true -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.buildUpstream=never -P errorprone-compiler \
               -pl '!:trino-docs,!:trino-server,!:trino-server-core,!:trino-server-posthog'
           fi
       - name: Cancel merge queue workflow
@@ -495,9 +521,14 @@ jobs:
       || needs.path-filters.outputs.jdbc_compat == 'true'
       || contains(github.event.pull_request.labels.*.name, 'tests:all')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout tags so version in Manifest is set properly
           persist-credentials: false
@@ -513,7 +544,7 @@ jobs:
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -pl '!:trino-docs,!:trino-server,!:trino-server-core,!:trino-server-posthog'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -pl '!:trino-docs,!:trino-server,!:trino-server-core,!:trino-server-posthog'
       - name: Test old JDBC vs current server
         id: tests-old
         run: |
@@ -545,7 +576,8 @@ jobs:
     needs: path-filters
     if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.non_docs == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
+    timeout-minutes: 18
     env:
       # Platform modules not covered by the matrix. Keep this list explicit and
       # shared between Maven Install and Maven Tests so unrelated plugins do not
@@ -559,7 +591,6 @@ jobs:
         :trino-array,
         :trino-cache,
         :trino-geospatial-epsg,
-        :trino-geospatial-epsg-generator,
         :trino-geospatial-toolkit,
         :trino-matching,
         :trino-memory-context,
@@ -584,6 +615,10 @@ jobs:
         :trino-testing-services
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base for GIB
           persist-credentials: false
@@ -599,11 +634,11 @@ jobs:
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -am -pl "${OTHER_TEST_MODULES}"
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -am -pl "${OTHER_TEST_MODULES}"
       - name: Maven Tests
         id: tests
         run: |
-          $MAVEN test ${MAVEN_TEST} -pl "${OTHER_TEST_MODULES}"
+          $MAVEN test -T 2 ${MAVEN_TEST} -pl "${OTHER_TEST_MODULES}"
       - name: Upload test results
         uses: $/.github/actions/process-test-results # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
         if: always()
@@ -615,6 +650,54 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/bin/cancel-merge-queue-workflow.sh "test-other-modules"
+
+  test-arm:
+    permissions:
+      actions: write # to dispatch cancel-merge-queue-workflow on failure
+      contents: read
+    needs: path-filters
+    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.non_docs == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # checkout all commits to be able to determine merge base for GIB
+          persist-credentials: false
+          ref: |
+            ${{ github.event_name == 'repository_dispatch' &&
+                github.event.client_payload.pull_request.head.sha == github.event.client_payload.slash_command.args.named.sha &&
+                format('refs/pull/{0}/head', github.event.client_payload.pull_request.number) || '' }}
+      - uses: $/.github/actions/setup # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        timeout-minutes: 15
+        with:
+          cache: restore
+          java-distribution: corretto
+          java-version: 27
+      - name: Maven Install
+        run: |
+          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -am -pl :trino-spi,:trino-parquet
+      - name: Maven Tests
+        id: tests
+        run: |
+          if [ ! -f gib-impacted.log ] || grep -qE 'core/trino-spi|lib/trino-parquet' gib-impacted.log; then
+            $MAVEN test ${MAVEN_TEST} -pl :trino-spi,:trino-parquet
+          fi
+          if [ ! -f gib-impacted.log ] || grep -q 'core/trino-main' gib-impacted.log; then
+            $MAVEN test ${MAVEN_TEST} -pl :trino-main -Dtest=TestPagesSerde
+          fi
+      - name: Upload test results
+        uses: $/.github/actions/process-test-results # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+        if: always()
+        with:
+          has-failed-tests: ${{ steps.tests.outcome == 'failure' }}
+          upload-heap-dump: ${{ env.SECRETS_PRESENT == '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      - name: Cancel merge queue workflow
+        if: ${{ failure() && github.event_name == 'merge_group' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/bin/cancel-merge-queue-workflow.sh "test-arm"
 
   build-test-matrix:
     permissions:
@@ -697,15 +780,23 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix: ${{ fromJson(needs.build-test-matrix.outputs.matrix) }}
-    timeout-minutes: ${{ matrix.timeout-minutes || 30 }}
+    # Hard cap for every test job. Upstream splits slow suites into Maven profiles to fit 18 minutes.
+    # This fork shards whole modules instead, which takes longer.
+    timeout-minutes: 60
     env:
       MATRIX_MODULES: ${{ matrix.modules }}
       MATRIX_PROFILE: ${{ matrix.profile }}
       MATRIX_JDK: ${{ matrix.jdk }}
       MATRIX_SHARD_INDEX: ${{ matrix.shard_index }}
       MATRIX_SHARD_TOTAL: ${{ matrix.shard_total }}
+      # The server UI tests (TestUiQueryResource) in trino-main run in its unprofiled shards, and in upstream's test-core profile
+      NEEDS_WEB_UI: ${{ contains(matrix.modules, 'trino-web-ui') || (contains(matrix.modules, 'trino-main') && (matrix.profile == 'test-core' || matrix.profile == '')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base for GIB
           persist-credentials: false
@@ -717,10 +808,27 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
+          bun-cache: ${{ env.NEEDS_WEB_UI }}
+      - name: Create ephemeral Redshift Cluster
+        id: create-redshift
+        env:
+          AWS_REGION: ${{ vars.REDSHIFT_AWS_REGION }}
+          AWS_ACCESS_KEY_ID: ${{ vars.REDSHIFT_AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.REDSHIFT_AWS_SECRET_ACCESS_KEY }}
+          REDSHIFT_SUBNET_GROUP_NAME: ${{ vars.REDSHIFT_SUBNET_GROUP_NAME }}
+          REDSHIFT_IAM_ROLES: ${{ vars.REDSHIFT_IAM_ROLES }}
+          REDSHIFT_VPC_SECURITY_GROUP_IDS: ${{ vars.REDSHIFT_VPC_SECURITY_GROUP_IDS }}
+        if: >-
+          contains(matrix.modules, 'trino-redshift') &&
+          (contains(matrix.profile, 'cloud-tests') || contains(matrix.profile, 'fte-tests')) &&
+          (env.CI_SKIP_SECRETS_PRESENCE_CHECKS != '' || env.AWS_SECRET_ACCESS_KEY != '')
+        run: .github/bin/redshift/setup-aws-redshift.sh --create
       - name: Maven Install
+        env:
+          SKIP_WEB_UI: ${{ env.NEEDS_WEB_UI != 'true' }}
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -am -pl "${MATRIX_MODULES}"
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun="${SKIP_WEB_UI}" -Dskip.bun="${SKIP_WEB_UI}" ${MAVEN_GIB} -am -pl "${MATRIX_MODULES}"
       - name: Maven Tests
         id: tests
         if: >-
@@ -775,19 +883,7 @@ jobs:
           contains(matrix.modules, 'trino-filesystem-s3') && contains(matrix.profile, 'cloud-tests') &&
           (env.CI_SKIP_SECRETS_PRESENCE_CHECKS != '' || env.AWS_SECRET_ACCESS_KEY != '')
         run: |
-          # Create an empty S3 bucket for S3 filesystem cloud tests and add the bucket name to GitHub environment variables
-          .github/bin/s3/setup-empty-s3-bucket.sh
-          EMPTY_S3_BUCKET=$(cat .github/bin/s3/.bucket-identifier)
-          export EMPTY_S3_BUCKET
           $MAVEN test ${MAVEN_TEST} -pl "${MATRIX_MODULES}" -P "${MATRIX_PROFILE}"
-      - name: Cleanup ephemeral S3 buckets
-        env:
-          AWS_REGION: ${{ vars.TRINO_AWS_REGION }}
-          AWS_ACCESS_KEY_ID: ${{ vars.TRINO_AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.TRINO_AWS_SECRET_ACCESS_KEY }}
-        # Cancelled workflows may not have cleaned up the ephemeral bucket
-        if: always()
-        run: .github/bin/s3/delete-s3-bucket.sh || true
       - name: Azure FileSystem Cloud Tests
         id: tests-azure
         env:
@@ -944,17 +1040,12 @@ jobs:
           AWS_REGION: ${{ vars.REDSHIFT_AWS_REGION }}
           AWS_ACCESS_KEY_ID: ${{ vars.REDSHIFT_AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.REDSHIFT_AWS_SECRET_ACCESS_KEY }}
-          REDSHIFT_SUBNET_GROUP_NAME: ${{ vars.REDSHIFT_SUBNET_GROUP_NAME }}
           REDSHIFT_IAM_ROLES: ${{ vars.REDSHIFT_IAM_ROLES }}
-          REDSHIFT_VPC_SECURITY_GROUP_IDS: ${{ vars.REDSHIFT_VPC_SECURITY_GROUP_IDS }}
           REDSHIFT_S3_TPCH_TABLES_ROOT: ${{ vars.REDSHIFT_S3_TPCH_TABLES_ROOT }}
           REDSHIFT_S3_UNLOAD_ROOT: ${{ vars.REDSHIFT_S3_UNLOAD_ROOT }}
-        if: >-
-          contains(matrix.modules, 'trino-redshift') &&
-          (contains(matrix.profile, 'cloud-tests') || contains(matrix.profile, 'fte-tests')) &&
-          (env.CI_SKIP_SECRETS_PRESENCE_CHECKS != '' || env.AWS_SECRET_ACCESS_KEY != '')
+        if: steps.create-redshift.outcome == 'success'
         run: |
-          source .github/bin/redshift/setup-aws-redshift.sh
+          source .github/bin/redshift/setup-aws-redshift.sh --wait
 
           $MAVEN test ${MAVEN_TEST} -pl "${MATRIX_MODULES}" -P "${MATRIX_PROFILE}" \
             -Dtest.redshift.jdbc.user="${REDSHIFT_USER}" \
@@ -1051,8 +1142,26 @@ jobs:
       || contains(github.event.pull_request.labels.*.name, 'tests:all')
       || contains(github.event.pull_request.labels.*.name, 'tests:all-product')
     runs-on: ubuntu-latest
+    env:
+      # Modules outside the trino-server / trino-cli / trino-product-tests closure
+      NON_PT_MODULES: |
+        trino-benchmark-queries
+        trino-benchto-benchmarks
+        trino-example-http
+        trino-example-jdbc
+        trino-faulttolerant-tests
+        trino-http-server-event-listener
+        trino-posthog-functions
+        trino-proxy
+        trino-server-dev
+        trino-server-posthog
+        trino-test-jdbc-compatibility-old-driver
+        trino-test-jdbc-compatibility-old-server
+        trino-tests
+        trino-verifier
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      base-image-cache-key: ${{ steps.base-image-key.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1067,11 +1176,12 @@ jobs:
         with:
           cache: restore
           cleanup-node: true
-      - name: Maven Install
+      - name: Test product-test scripts
         run: |
-          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} -P product-test-distribution -pl '!:trino-docs'
+          .github/bin/build-pt-matrix.py --test
+          .github/bin/build-pt-image.py --test
       - name: Determine changed Maven modules
+        id: changed-modules
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
           !contains(github.event.pull_request.labels.*.name, 'tests:all') &&
@@ -1081,36 +1191,38 @@ jobs:
           # Only modules with non-test changes, except product tests, whose tests are the product tests themselves.
           # Changes outside any module are logged as trino-root. GIB writes no file when it is disabled.
           $MAVEN validate ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -pl '!:trino-docs' \
+            -P disable-check-spi-dependencies \
             -Dgib.buildDownstream=false -Dgib.buildUpstream=false \
             '-Dgib.excludePathsMatching=(?!testing/trino-product-tests/).*/src/test/.*' \
             -Dgib.logImpactedGavTo=gib-changed.log
-      - name: Build Trino Docker image for product tests
+          if [ -f gib-changed.log ]; then
+            # Skip build if no modules changed, or if changes are exclusively in non-server/non-PT modules
+            non_pt_modules=$(printf '%s\n' "${NON_PT_MODULES}" | sed '/^$/d' | paste -sd'|' -)
+            non_pt_pattern="^($|io\.trino:(${non_pt_modules}):)"
+            grep_status=0
+            grep -vqE "${non_pt_pattern}" gib-changed.log || grep_status=$?
+            if [ "${grep_status}" -eq 1 ]; then
+              echo "No server or product-test modules changed; skipping product-test build"
+              echo "skip_build=true" >> "$GITHUB_OUTPUT"
+            elif [ "${grep_status}" -gt 1 ]; then
+              exit "${grep_status}"
+            fi
+          fi
+      - name: Maven Install
+        if: steps.changed-modules.outputs.skip_build != 'true'
         run: |
-          cd core/docker
-          ./build.sh -a amd64 -t product-tests-trino -x
-          version=$(../../mvnw -f ../../pom.xml --quiet help:evaluate -Dexpression=project.version -DforceStdout --raw-streams)
-          docker save "product-tests-trino:${version}-amd64" | gzip > ../../product-tests-trino-image.tar.gz
-      - name: Product tests artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: product tests and server tarball
-          path: |
-            core/trino-server/target/*.tar.gz
-            client/trino-cli/target/*-executable.jar
-            product-tests-trino-image.tar.gz
-          retention-days: 1
-      - name: Product test distribution
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: product test distribution
-          path: |
-            testing/trino-product-tests/target/product-test-distribution
-            testing/trino-product-tests/target/downloaded-jars
-          retention-days: 1
-      - name: Test product-test matrix script
-        run: .github/bin/build-pt-matrix.py --test
+          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
+          # Skip non-PT test compilation (ci-pt-build profile), Web UI frontend bundling,
+          # Provisio gzip CPU overhead, and modules outside the server/CLI/product-tests closure.
+          excluded_modules=$(printf '%s\n' "${NON_PT_MODULES}" | sed '/^$/d; s/^/!:/' | paste -sd',' -)
+          $MAVEN install ${MAVEN_FAST_INSTALL} \
+            -P ci-pt-build,product-test-distribution \
+            -Dskip.installbun=true -Dskip.bun=true \
+            -Dtrino.ci.provisio.gzip-compression-level=0 \
+            -pl "!:trino-docs,${excluded_modules}"
       - name: Build product-test matrix from changed modules
         if: >-
+          steps.changed-modules.outputs.skip_build != 'true' &&
           (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
           !contains(github.event.pull_request.labels.*.name, 'tests:all') &&
           !contains(github.event.pull_request.labels.*.name, 'tests:all-product')
@@ -1126,9 +1238,10 @@ jobs:
             > matrix.json
       - name: Build full product-test matrix
         if: >-
-          (github.event_name != 'pull_request' && github.event_name != 'merge_group') ||
+          steps.changed-modules.outputs.skip_build != 'true' &&
+          ((github.event_name != 'pull_request' && github.event_name != 'merge_group') ||
           contains(github.event.pull_request.labels.*.name, 'tests:all') ||
-          contains(github.event.pull_request.labels.*.name, 'tests:all-product')
+          contains(github.event.pull_request.labels.*.name, 'tests:all-product'))
         env:
           # Whether the secrets of the secret-suites in product-test-suites.yaml are available, not their values
           ABFS_ACCESS_KEY: ${{ secrets.AZURE_ABFS_HIERARCHICAL_ACCESS_KEY != '' && 'present' || '' }}
@@ -1137,8 +1250,59 @@ jobs:
         run: .github/bin/build-pt-matrix.py -v --server core/trino-server/target/trino-server-*.tar.gz > matrix.json
       - id: set-matrix
         run: |
+          if [ ! -f matrix.json ]; then
+            echo '{}' > matrix.json
+          fi
           echo "PT matrix: $(jq '.' matrix.json)"
           echo "matrix=$(jq -c '.' matrix.json)" >> $GITHUB_OUTPUT
+      # Base image staleness bound: changes to Dockerfile, build scripts, or corretto.release
+      # invalidate the cache immediately; floating :latest upstream images refresh at least weekly
+      # (at most 7 days stale via the UTC ISO week in the cache key).
+      - name: Compute product-test base image cache key
+        id: base-image-key
+        if: steps.set-matrix.outputs.matrix != '{}'
+        run: |
+          key=$(.github/bin/build-pt-image.py --base-cache-key)
+          echo "key=${key}" >> "$GITHUB_OUTPUT"
+      - name: Check product-test base image cache
+        id: base-image-cache
+        # Skip lookup/build/save on repository_dispatch, which runs PR code with default-branch cache scope
+        if: >-
+          steps.set-matrix.outputs.matrix != '{}' &&
+          github.event_name != 'repository_dispatch'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trino-pt-base.tar
+          key: ${{ steps.base-image-key.outputs.key }}
+          lookup-only: true
+      - name: Build product-test base image
+        if: >-
+          steps.set-matrix.outputs.matrix != '{}' &&
+          steps.base-image-cache.outputs.cache-hit != 'true' &&
+          github.event_name != 'repository_dispatch'
+        run: .github/bin/build-pt-image.py --build-base "${RUNNER_TEMP}/trino-pt-base.tar"
+      - name: Save product-test base image cache
+        if: >-
+          steps.set-matrix.outputs.matrix != '{}' &&
+          steps.base-image-cache.outputs.cache-hit != 'true' &&
+          github.event_name != 'repository_dispatch'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trino-pt-base.tar
+          key: ${{ steps.base-image-key.outputs.key }}
+      - name: Product tests artifact
+        if: steps.set-matrix.outputs.matrix != '{}'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: product tests
+          compression-level: 0
+          path: |
+            client/trino-cli/target/*-executable.jar
+            core/trino-server/target/trino-server-*.tar.gz
+            testing/trino-product-tests/target/product-test-distribution
+            testing/trino-product-tests/target/downloaded-jars
+          retention-days: 1
       - name: Cancel merge queue workflow
         if: ${{ failure() && github.event_name == 'merge_group' }}
         env:
@@ -1175,132 +1339,42 @@ jobs:
         with:
           cache: 'false'
           maven: 'false'
+      - name: Restore product-test base image cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trino-pt-base.tar
+          key: ${{ needs.build-pt.outputs.base-image-cache-key }}
       - name: Product tests artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        id: product-tests-artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        # The download occasionally slows to a trickle, so give up early and retry once
+        # TODO: remove the timeout and the retry when https://github.com/actions/toolkit/pull/2584 is fixed
+        timeout-minutes: 5
+        continue-on-error: true
         with:
-          name: product tests and server tarball
-      - name: Product test distribution
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+          name: product tests
+      - name: Product tests artifact (retry)
+        if: steps.product-tests-artifact.outcome != 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 10
         with:
-          name: product test distribution
-          path: testing/trino-product-tests/target
-      - name: Load Trino Docker image for product tests
+          name: product tests
+      - name: Build Trino Docker image for product tests
         run: |
-          image=$(gzip -dc product-tests-trino-image.tar.gz | docker load | sed -n 's/^Loaded image: //p')
-          docker tag "${image}" trino:for-product-tests
+          .github/bin/build-pt-image.py \
+            --build-image trino:for-product-tests \
+            --base-tar "${RUNNER_TEMP}/trino-pt-base.tar" \
+            --suites "${MATRIX_SUITE}"
+          rm -f core/trino-server/target/trino-server-*.tar.gz
+          docker builder prune -af
       - name: Product Tests (JUnit suites)
         id: tests
-        shell: bash
         env:
           TRINO_PRODUCT_TESTS_IMAGE: "trino:for-product-tests"
-        run: |
-          mkdir -p logs
-
-          # Suites load checked-in configuration from paths relative to the repository root.
-          product_test_distribution=testing/trino-product-tests/target/product-test-distribution
-          test_jar=("${product_test_distribution}"/lib/trino-product-tests-*-tests.jar)
-          product_test_classpath=$(< "${product_test_distribution}/classpath.txt")
-          product_test_classpath="${product_test_distribution}/${product_test_classpath//:/:${product_test_distribution}/}"
-
-          declare -a suite_results=()
-          declare -a suite_totals=()
-          echo "## pt ${MATRIX_SUITE}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-
-          failed=0
-          failed_suites=()
-
-          for suite in ${MATRIX_SUITE}; do
-            log_file="logs/${suite}.log"
-            echo "### ${suite}" >> "$GITHUB_STEP_SUMMARY"
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-
-            set +e
-            java \
-              -Xmx512M \
-              -XX:+ExitOnOutOfMemoryError \
-              -Dtrino.product-tests.image="${TRINO_PRODUCT_TESTS_IMAGE}" \
-              -cp "${test_jar[0]}:${product_test_classpath}" \
-              io.trino.tests.product.suite.${suite} \
-              | tee "${log_file}"
-            rc=${PIPESTATUS[0]}
-            set -e
-
-            total_line=$(grep '^TOTAL' "${log_file}" | tail -1 || true)
-            if [ -n "${total_line}" ]; then
-              suite_totals+=("${suite}:${total_line}")
-            else
-              suite_totals+=("${suite}:TOTAL summary not found")
-            fi
-
-            if [ "${rc}" -ne 0 ]; then
-              failed=1
-              failed_suites+=("${suite}")
-              suite_results+=("${suite}:FAILED")
-              echo "- Result: FAILED" >> "$GITHUB_STEP_SUMMARY"
-            else
-              suite_results+=("${suite}:PASSED")
-              echo "- Result: PASSED" >> "$GITHUB_STEP_SUMMARY"
-            fi
-
-            if grep -Eq '^\[FAILURE\]|^\[ERROR\]|^    at io\.trino\.tests\.product\.' "${log_file}"; then
-              echo "- Failure details:" >> "$GITHUB_STEP_SUMMARY"
-              grep -E '^\[FAILURE\]|^\[ERROR\]|^    at io\.trino\.tests\.product\.' "${log_file}" >> "$GITHUB_STEP_SUMMARY"
-            fi
-            echo "" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-          echo ""
-          echo "========================================"
-          echo "         PT-JUNIT SUITE SUMMARY         "
-          echo "========================================"
-          echo "Suite: ${MATRIX_SUITE}"
-          echo ""
-          for entry in "${suite_results[@]}"; do
-            suite_name=${entry%%:*}
-            suite_result=${entry#*:}
-            suite_total=""
-            for total_entry in "${suite_totals[@]}"; do
-              if [[ "${total_entry}" == "${suite_name}:"* ]]; then
-                suite_total=${total_entry#*:}
-                break
-              fi
-            done
-            printf '%-32s | %-7s | %s\n' "${suite_name}" "${suite_result}" "${suite_total}"
-          done
-          echo "========================================"
-          echo ""
-
-          if [ "${failed}" -ne 0 ]; then
-            echo "FAILED SUITES:"
-            for suite in "${failed_suites[@]}"; do
-              echo "- ${suite}"
-            done
-            echo ""
-            echo "FAILURE DETAILS:"
-            echo "----------------"
-            for suite in "${failed_suites[@]}"; do
-              log_file="logs/${suite}.log"
-              echo ""
-              echo "${suite}:"
-              if grep -q '^FAILURE DETAILS:' "${log_file}"; then
-                sed -n '/^FAILURE DETAILS:/,$p' "${log_file}"
-              elif grep -Eq '^\[FAILURE\]|^\[ERROR\]|^    at io\.trino\.tests\.product\.' "${log_file}"; then
-                grep -E '^\[FAILURE\]|^\[ERROR\]|^    at io\.trino\.tests\.product\.' "${log_file}"
-              else
-                echo "No structured failure details found in ${log_file}"
-              fi
-            done
-            echo ""
-            echo "## Failed suites" >> "$GITHUB_STEP_SUMMARY"
-            for suite in "${failed_suites[@]}"; do
-              echo "- ${suite}" >> "$GITHUB_STEP_SUMMARY"
-            done
-            exit 1
-          fi
+        run: .github/bin/run-product-test-suites.sh
       - name: Upload JUnit suite logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pt (${{ matrix.suite }})
           path: logs/
@@ -1325,7 +1399,32 @@ jobs:
 
 
   build-success:
-    if: ${{ always() }} # if `failure()` would not work for cancellations, `!success()` would not work for skipped jobs
+    # `failure()` would not work for cancellations, `!success()` would not work for skipped jobs.
+    # On merge_group, skip acquiring a runner when all upstream jobs succeeded or were skipped;
+    # GitHub treats a job-level skipped status as passing for required status checks.
+    # generated by TestCiWorkflow
+    if: |-
+      always() && (
+        github.event_name != 'merge_group'
+        || (needs.artifact-checks.result != 'success' && needs.artifact-checks.result != 'skipped')
+        || (needs.build-pt.result != 'success' && needs.build-pt.result != 'skipped')
+        || (needs.build-test-matrix.result != 'success' && needs.build-test-matrix.result != 'skipped')
+        || (needs.check-commit.result != 'success' && needs.check-commit.result != 'skipped')
+        || (needs.check-commit-messages.result != 'success' && needs.check-commit-messages.result != 'skipped')
+        || (needs.check-commits-dispatcher.result != 'success' && needs.check-commits-dispatcher.result != 'skipped')
+        || (needs.error-prone-checks.result != 'success' && needs.error-prone-checks.result != 'skipped')
+        || (needs.maven-checks.result != 'success' && needs.maven-checks.result != 'skipped')
+        || (needs.mvnd-build.result != 'success' && needs.mvnd-build.result != 'skipped')
+        || (needs.path-filters.result != 'success' && needs.path-filters.result != 'skipped')
+        || (needs.pt.result != 'success' && needs.pt.result != 'skipped')
+        || (needs.test.result != 'success' && needs.test.result != 'skipped')
+        || (needs.test-arm.result != 'success' && needs.test-arm.result != 'skipped')
+        || (needs.test-jdbc-compatibility.result != 'success' && needs.test-jdbc-compatibility.result != 'skipped')
+        || (needs.test-other-modules.result != 'success' && needs.test-other-modules.result != 'skipped')
+        || (needs.zizmor.result != 'success' && needs.zizmor.result != 'skipped')
+      )
+    permissions:
+      actions: read
     runs-on: ubuntu-latest
     needs:
       - artifact-checks
@@ -1340,10 +1439,26 @@ jobs:
       - path-filters
       - pt
       - test
+      - test-arm
       - test-jdbc-compatibility
       - test-other-modules
       - zizmor
     steps:
+      - name: Warn about slow unit test jobs
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" |
+            jq -r '
+              .jobs[]
+              | select(.name == "test-jdbc-compatibility" or .name == "test-other-modules" or (.name | startswith("test (")))
+              | select(.started_at and .completed_at)
+              | ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) as $seconds
+              | select($seconds >= 14 * 60)
+              | "::warning::\(.name) took \($seconds / 60 | floor)m \($seconds % 60)s. Split or optimize slow test suites."
+            '
       - name: "Check results"
         run: |
           # generated by TestCiWorkflow
@@ -1359,6 +1474,7 @@ jobs:
           echo '${{ needs.path-filters.result }}' | grep -xE 'success|skipped' || { echo 'Job "path-filters" failed' >&2; exit 1; }
           echo '${{ needs.pt.result }}' | grep -xE 'success|skipped' || { echo 'Job "pt" failed' >&2; exit 1; }
           echo '${{ needs.test.result }}' | grep -xE 'success|skipped' || { echo 'Job "test" failed' >&2; exit 1; }
+          echo '${{ needs.test-arm.result }}' | grep -xE 'success|skipped' || { echo 'Job "test-arm" failed' >&2; exit 1; }
           echo '${{ needs.test-jdbc-compatibility.result }}' | grep -xE 'success|skipped' || { echo 'Job "test-jdbc-compatibility" failed' >&2; exit 1; }
           echo '${{ needs.test-other-modules.result }}' | grep -xE 'success|skipped' || { echo 'Job "test-other-modules" failed' >&2; exit 1; }
           echo '${{ needs.zizmor.result }}' | grep -xE 'success|skipped' || { echo 'Job "zizmor" failed' >&2; exit 1; }

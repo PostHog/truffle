@@ -43,12 +43,14 @@ import io.trino.sql.planner.iterative.rule.CreatePartialTopN;
 import io.trino.sql.planner.iterative.rule.DecorrelateInnerUnnestWithGlobalAggregation;
 import io.trino.sql.planner.iterative.rule.DecorrelateLeftUnnestWithGlobalAggregation;
 import io.trino.sql.planner.iterative.rule.DecorrelateUnnest;
+import io.trino.sql.planner.iterative.rule.DeduplicatePartialAggregations;
 import io.trino.sql.planner.iterative.rule.DesugarLambdaExpression;
 import io.trino.sql.planner.iterative.rule.DetermineJoinDistributionType;
 import io.trino.sql.planner.iterative.rule.DetermineSemiJoinDistributionType;
 import io.trino.sql.planner.iterative.rule.DetermineTableScanNodePartitioning;
 import io.trino.sql.planner.iterative.rule.EliminateCrossJoins;
 import io.trino.sql.planner.iterative.rule.EvaluateEmptyIntersect;
+import io.trino.sql.planner.iterative.rule.EvaluateUnnestOverValues;
 import io.trino.sql.planner.iterative.rule.EvaluateZeroSample;
 import io.trino.sql.planner.iterative.rule.ExtractDereferencesFromFilterAboveScan;
 import io.trino.sql.planner.iterative.rule.ExtractSpatialJoins;
@@ -187,6 +189,7 @@ import io.trino.sql.planner.iterative.rule.PushTopNIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughOuterJoin;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughProject;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughUnion;
+import io.trino.sql.planner.iterative.rule.PushVariantPathsIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushdownFilterIntoRowNumber;
 import io.trino.sql.planner.iterative.rule.PushdownFilterIntoWindow;
 import io.trino.sql.planner.iterative.rule.PushdownLimitIntoRowNumber;
@@ -223,6 +226,7 @@ import io.trino.sql.planner.iterative.rule.ReplaceDecimalSumAndAvgWithSumAndCoun
 import io.trino.sql.planner.iterative.rule.ReplaceJoinOverConstantWithProject;
 import io.trino.sql.planner.iterative.rule.ReplaceRedundantJoinWithProject;
 import io.trino.sql.planner.iterative.rule.ReplaceRedundantJoinWithSource;
+import io.trino.sql.planner.iterative.rule.ReplaceStddevWithSqrtOfVariance;
 import io.trino.sql.planner.iterative.rule.ReplaceWindowWithRowNumber;
 import io.trino.sql.planner.iterative.rule.RewriteExcludeColumnsFunctionToProjection;
 import io.trino.sql.planner.iterative.rule.RewriteSpatialPartitioningAggregation;
@@ -266,6 +270,7 @@ import io.trino.sql.planner.optimizations.MetadataQueryOptimizer;
 import io.trino.sql.planner.optimizations.OptimizerStats;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.optimizations.PredicatePushDown;
+import io.trino.sql.planner.optimizations.PrefetchTableStatistics;
 import io.trino.sql.planner.optimizations.StatsRecordingPlanOptimizer;
 import io.trino.sql.planner.optimizations.TransformQuantifiedComparisonApplyToCorrelatedJoin;
 import io.trino.sql.planner.optimizations.UnaliasSymbolReferences;
@@ -386,7 +391,7 @@ public class PlanOptimizers
                 .addAll(new UnwrapFunctionInComparison(plannerContext).rules())
                 .addAll(new RemoveDuplicateConditions().rules())
                 .addAll(new CanonicalizeExpressions(plannerContext).rules())
-                .addAll(new RemoveRedundantDateTrunc(plannerContext).rules())
+                .addAll(new RemoveRedundantDateTrunc().rules())
                 .addAll(new ArraySortAfterArrayDistinct(plannerContext).rules())
                 .add(new RemoveTrivialFilters())
                 .build();
@@ -600,6 +605,7 @@ public class PlanOptimizers
                                 new EvaluateEmptyIntersect(),
                                 new RemoveEmptyExceptBranches(),
                                 new PushFilterIntoValues(plannerContext), // must run after de-correlation
+                                new EvaluateUnnestOverValues(),
                                 new ReplaceJoinOverConstantWithProject(),
                                 new TransformFilteringSemiJoinToInnerJoin(), // must run after PredicatePushDown
                                 new RemoveRedundantDistinctAggregation())), // must also be run after TransformFilteringSemiJoinToInnerJoin
@@ -633,19 +639,21 @@ public class PlanOptimizers
                         ruleStats,
                         statsCalculator,
                         costCalculator,
-                        ImmutableSet.of(
-                                new ApplyTableScanRedirection(plannerContext),
-                                new PruneTableScanColumns(metadata),
-                                new PushPredicateIntoTableScan(plannerContext, false))));
+                        ImmutableSet.<Rule<?>>builder()
+                                .add(new ApplyTableScanRedirection(plannerContext))
+                                .add(new PruneTableScanColumns(metadata))
+                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
+                                .build()));
 
         Set<Rule<?>> pushIntoTableScanRulesExceptJoins = ImmutableSet.<Rule<?>>builder()
                 .addAll(columnPruningRules)
                 .addAll(projectionPushdownRules)
                 .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
                 .add(new PushProjectionThroughFilterIntoTableScan(plannerContext))
+                .add(new PushVariantPathsIntoTableScan(plannerContext, scalarStatsCalculator))
                 .add(new RemoveRedundantIdentityProjections())
                 .add(new PushLimitIntoTableScan(metadata))
-                .add(new PushPredicateIntoTableScan(plannerContext, false))
+                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
                 .add(new PushSampleIntoTableScan(metadata))
                 // Disjoint with PushSampleIntoTableScan (matches BERNOULLI, while PushSampleIntoTableScan matches SYSTEM).
                 .add(new ImplementBernoulliSampleAsFilter(metadata))
@@ -678,6 +686,7 @@ public class PlanOptimizers
                         .addAll(projectionPushdownRules)
                         .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
                         .add(new PushProjectionThroughFilterIntoTableScan(plannerContext))
+                        .add(new PushVariantPathsIntoTableScan(plannerContext, scalarStatsCalculator))
                         .build());
 
         builder.add(
@@ -716,6 +725,7 @@ public class PlanOptimizers
                                 .addAll(projectionPushdownRules)
                                 .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
                                 .add(new PushProjectionThroughFilterIntoTableScan(plannerContext))
+                                .add(new PushVariantPathsIntoTableScan(plannerContext, scalarStatsCalculator))
                                 .build()),
                 // Projection pushdown rules may push reducing projections (e.g. dereferences) below filters for potential
                 // pushdown into the connectors. We invoke PredicatePushdown and PushPredicateIntoTableScan after this
@@ -729,7 +739,7 @@ public class PlanOptimizers
                         costCalculator,
                         ImmutableSet.<Rule<?>>builder()
                                 .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
-                                .add(new PushPredicateIntoTableScan(plannerContext, false))
+                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
                                 .build()),
                 new UnaliasSymbolReferences(), // Run again because predicate pushdown and projection pushdown might add more projections
                 columnPruningOptimizer // Make sure to run this before index join. Filtered projections may not have all the columns.
@@ -755,6 +765,7 @@ public class PlanOptimizers
                                 new PushdownFilterIntoRowNumber(plannerContext),
                                 new PushdownFilterIntoWindow(plannerContext),
                                 new PushFilterIntoValues(plannerContext),
+                                new EvaluateUnnestOverValues(),
                                 new ReplaceJoinOverConstantWithProject(),
                                 new ReplaceWindowWithRowNumber())),
                 new IterativeOptimizer(
@@ -795,7 +806,7 @@ public class PlanOptimizers
                         costCalculator,
                         ImmutableSet.<Rule<?>>builder()
                                 .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
-                                .add(new PushPredicateIntoTableScan(plannerContext, false))
+                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
                                 .build()),
                 pushProjectionIntoTableScanOptimizer
                         .withName("PushProjectionIntoTableScanAfterCrossJoin"),
@@ -811,10 +822,13 @@ public class PlanOptimizers
                         costCalculator,
                         ImmutableSet.<Rule<?>>builder()
                                 .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
-                                .add(new PushPredicateIntoTableScan(plannerContext, false))
+                                .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
                                 .addAll(columnPruningRules)
                                 .add(new RemoveRedundantIdentityProjections())
                                 .build()),
+                // Fetch the statistics ReorderJoins and the cost-based rules after it ask for one table at a time,
+                // now that predicates are pushed into the table scans
+                new PrefetchTableStatistics(),
                 // Because ReorderJoins runs only once,
                 // PredicatePushDown, columnPruningOptimizer and RemoveRedundantIdentityProjections
                 // need to run beforehand in order to produce an optimal join order
@@ -845,8 +859,10 @@ public class PlanOptimizers
                         .addAll(new ExtractSpatialJoins(plannerContext, splitManager, pageSourceManager).rules())
                         .add(new InlineProjections())
                         .add(new PushFilterIntoValues(plannerContext))
+                        .add(new EvaluateUnnestOverValues())
                         .add(new ReplaceJoinOverConstantWithProject())
                         .add(new ReplaceDecimalSumAndAvgWithSumAndCount(plannerContext)) // must run after unreferenced columns are pruned
+                        .add(new ReplaceStddevWithSqrtOfVariance(metadata)) // must run after unreferenced columns are pruned and symbols are unaliased
                         .build()));
 
         builder.add(new IterativeOptimizer(
@@ -873,12 +889,13 @@ public class PlanOptimizers
                 ruleStats,
                 statsCalculator,
                 costCalculator,
-                ImmutableSet.of(
-                        new PushPredicateIntoTableScan(plannerContext, true),
-                        new RemoveEmptyUnionBranches(),
-                        new EvaluateEmptyIntersect(),
-                        new RemoveEmptyExceptBranches(),
-                        new TransformFilteringSemiJoinToInnerJoin())));
+                ImmutableSet.<Rule<?>>builder()
+                        .addAll(new PushPredicateIntoTableScan(plannerContext, true).rules())
+                        .add(new RemoveEmptyUnionBranches())
+                        .add(new EvaluateEmptyIntersect())
+                        .add(new RemoveEmptyExceptBranches())
+                        .add(new TransformFilteringSemiJoinToInnerJoin())
+                        .build()));
 
         builder.add(new IterativeOptimizer(
                 "DetermineJoinDistributions",
@@ -903,7 +920,7 @@ public class PlanOptimizers
                         // PushJoinIntoTableScan must run after ReorderJoins (and DetermineJoinDistributionType)
                         // otherwise too early pushdown could prevent optimal plan from being selected.
                         .add(new PushJoinIntoTableScan(plannerContext))
-                        // DetermineTableScanNodePartitioning is needed to needs to ensure all table handles have proper partitioning determined
+                        // DetermineTableScanNodePartitioning is needed to ensure all table handles have proper partitioning determined
                         // Must run before AddExchanges
                         .add(new DetermineTableScanNodePartitioning(metadata, nodePartitioningManager, taskCountEstimator))
                         .build()));
@@ -954,6 +971,7 @@ public class PlanOptimizers
                 ImmutableSet.<Rule<?>>builder()
                         .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
                         .add(new PushFilterIntoValues(plannerContext))
+                        .add(new EvaluateUnnestOverValues())
                         .add(new ReplaceJoinOverConstantWithProject())
                         .add(new RemoveRedundantPredicateAboveTableScan(plannerContext))
                         .build()));
@@ -978,8 +996,9 @@ public class PlanOptimizers
                 costCalculator,
                 ImmutableSet.<Rule<?>>builder()
                         .addAll(simplifyOptimizerRules) // Should be always run after PredicatePushDown
-                        .add(new PushPredicateIntoTableScan(plannerContext, false))
+                        .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
                         .add(new PushFilterIntoValues(plannerContext))
+                        .add(new EvaluateUnnestOverValues())
                         .add(new ReplaceJoinOverConstantWithProject())
                         .add(new RemoveRedundantPredicateAboveTableScan(plannerContext))
                         .add(new RemoveEmptyUnionBranches())
@@ -1029,8 +1048,10 @@ public class PlanOptimizers
                         .addAll(new PushPartialAggregationThroughExchange(plannerContext).rules())
                         .add(new PruneJoinColumns(),
                                 new PruneJoinChildrenColumns(),
-                                new RemoveRedundantIdentityProjections())
+                                new RemoveRedundantIdentityProjections(),
+                                new DeduplicatePartialAggregations())
                         .build()));
+        builder.add(new UnaliasSymbolReferences()); // Resolve symbol renames added by pushing partial aggregations
         builder.add(new IterativeOptimizer(
                 "AddPartialAggBelowGroupIdExchanges",
                 plannerContext,

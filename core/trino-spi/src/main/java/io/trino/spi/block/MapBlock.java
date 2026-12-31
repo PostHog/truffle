@@ -91,7 +91,7 @@ public final class MapBlock
                 offsets,
                 keyBlock,
                 valueBlock,
-                new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, mapCount, Optional.empty()));
+                new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, mapCount, keyBlock.getPositionCount() * HASH_MULTIPLIER, Optional.empty()));
     }
 
     /**
@@ -302,8 +302,16 @@ public final class MapBlock
     @Override
     public MapBlock copyWithAppendedNull()
     {
-        long[] newValueIsValid = copyBitmapAndAppendUnset(valueIsValid, startOffset, getPositionCount());
+        // The positions before the start offset are copied as well, as hash tables are built from the first position
+        long[] newValueIsValid = copyBitmapAndAppendUnset(valueIsValid, 0, startOffset + getPositionCount());
         int[] newOffsets = copyOffsetsAndAppendNull(offsets, startOffset, getPositionCount());
+
+        // Hash tables that are not built yet are built from the offsets of the block that needs them first,
+        // so they cannot be shared with a copy that has fewer offsets
+        MapHashTables newHashTables = hashTables;
+        if (hashTables.tryGet().isEmpty()) {
+            newHashTables = new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, newOffsets.length - 1, keyBlock.getPositionCount() * HASH_MULTIPLIER, Optional.empty());
+        }
 
         return createMapBlockInternal(
                 getMapType(),
@@ -313,7 +321,7 @@ public final class MapBlock
                 newOffsets,
                 keyBlock,
                 valueBlock,
-                hashTables);
+                newHashTables);
     }
 
     MapType getMapType()
@@ -388,7 +396,7 @@ public final class MapBlock
                 newOffsets,
                 newKeys,
                 newValues,
-                new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, length, Optional.ofNullable(newRawHashTables)));
+                new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, length, newHashTableEntries, Optional.ofNullable(newRawHashTables)));
     }
 
     @Override
@@ -455,7 +463,7 @@ public final class MapBlock
                 newOffsets,
                 newKeys,
                 newValues,
-                new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, length, Optional.ofNullable(newRawHashTables)));
+                new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, length, expectedNewHashTableEntries, Optional.ofNullable(newRawHashTables)));
     }
 
     public SqlMap getMap(int position)
@@ -496,7 +504,7 @@ public final class MapBlock
                 new int[] {0, valueLength},
                 newKeys,
                 newValues,
-                new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, 1, Optional.ofNullable(newRawHashTables)));
+                new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, 1, valueLength * HASH_MULTIPLIER, Optional.ofNullable(newRawHashTables)));
     }
 
     @Override

@@ -20,6 +20,7 @@ import io.airlift.units.DataSize;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
+import io.trino.sql.DynamicFilters;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
@@ -39,6 +40,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.Maps.transformValues;
 import static io.trino.spi.predicate.TupleDomain.columnWiseUnion;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
@@ -81,15 +83,17 @@ public class LocalDynamicFilterConsumer
             return;
         }
 
-        long domainRetainedSizeInBytes = getRetainedSizeInBytes(domain);
-        summaryDomainsRetainedSizeInBytes.addAndGet(domainRetainedSizeInBytes);
-        summaryDomains.add(domain);
-        // Operators collecting dynamic filters tend to finish all at the same time
-        // when filters are collected right before the HashBuilderOperator.
-        // To avoid multiple task executor threads being blocked on waiting
-        // for each other when collecting the filters run the heavy union operation
-        // outside the lock.
-        unionSummaryDomainsIfNecessary(false);
+        if (!domain.isNone()) {
+            long domainRetainedSizeInBytes = getRetainedSizeInBytes(domain);
+            summaryDomainsRetainedSizeInBytes.addAndGet(domainRetainedSizeInBytes);
+            summaryDomains.add(domain);
+            // Operators collecting dynamic filters tend to finish all at the same time
+            // when filters are collected right before the HashBuilderOperator.
+            // To avoid multiple task executor threads being blocked on waiting
+            // for each other when collecting the filters run the heavy union operation
+            // outside the lock.
+            unionSummaryDomainsIfNecessary(false);
+        }
 
         TupleDomain<DynamicFilterId> result;
         synchronized (this) {
@@ -108,16 +112,18 @@ public class LocalDynamicFilterConsumer
             }
 
             boolean sizeLimitExceeded = false;
-            TupleDomain<DynamicFilterId> summary = summaryDomains.poll();
-            // summary can be null as another concurrent summary compaction may be running
-            if (summary != null) {
-                long summarySize = getRetainedSizeInBytes(summary);
-                if (summarySize > domainSizeLimitInBytes) {
-                    summaryDomainsRetainedSizeInBytes.addAndGet(-summarySize);
-                    sizeLimitExceeded = true;
-                }
-                else {
-                    summaryDomains.add(summary);
+            if (!domain.isNone() || allPartitionsCollected) {
+                TupleDomain<DynamicFilterId> summary = summaryDomains.poll();
+                // summary can be null as another concurrent summary compaction may be running
+                if (summary != null) {
+                    long summarySize = getRetainedSizeInBytes(summary);
+                    if (summarySize > domainSizeLimitInBytes) {
+                        summaryDomainsRetainedSizeInBytes.addAndGet(-summarySize);
+                        sizeLimitExceeded = true;
+                    }
+                    else {
+                        summaryDomains.add(summary);
+                    }
                 }
             }
 
@@ -128,6 +134,9 @@ public class LocalDynamicFilterConsumer
             if (sizeLimitExceeded || domain.isAll()) {
                 clearSummaryDomains();
                 result = TupleDomain.all();
+            }
+            else if (summaryDomains.isEmpty()) {
+                result = TupleDomain.none();
             }
             else {
                 verify(expectedPartitionCount != null && collectedPartitionCount == expectedPartitionCount);
@@ -143,6 +152,22 @@ public class LocalDynamicFilterConsumer
         collectors.forEach(collector -> collector.accept(convertTupleDomain(result)));
     }
 
+    /**
+     * Stops collecting and publishes a filter that matches no rows. Used when the build stops before all
+     * partitions were added, because no more probe rows are read, so that the filter does not stay incomplete forever.
+     */
+    public void abandonCollection()
+    {
+        synchronized (this) {
+            if (collected) {
+                return;
+            }
+            clearSummaryDomains();
+            collected = true;
+        }
+        collectors.forEach(collector -> collector.accept(convertTupleDomain(TupleDomain.none())));
+    }
+
     @Override
     public void setPartitionCount(int partitionCount)
     {
@@ -156,7 +181,7 @@ public class LocalDynamicFilterConsumer
             if (collectedPartitionCount < expectedPartitionCount) {
                 return;
             }
-            if (partitionCount == 0) {
+            if (partitionCount == 0 || summaryDomains.isEmpty()) {
                 result = TupleDomain.none();
             }
             else {
@@ -232,12 +257,12 @@ public class LocalDynamicFilterConsumer
     private Map<DynamicFilterId, Domain> convertTupleDomain(TupleDomain<DynamicFilterId> result)
     {
         if (result.isNone()) {
-            // One of the join build symbols has no non-null values, therefore no filters can match predicate
+            // The build side has no rows that any filter can match
             return buildChannels.keySet().stream()
                     .collect(toImmutableMap(identity(), filterId -> Domain.none(filterBuildTypes.get(filterId))));
         }
 
-        Map<DynamicFilterId, Domain> domains = new HashMap<>(result.getDomains().get());
+        Map<DynamicFilterId, Domain> domains = new HashMap<>(transformValues(result.getDomains().get(), DynamicFilters::collapseConsecutiveValues));
         // Add `all` domain explicitly for dynamic filters to notify dynamic filter listeners
         buildChannels.keySet().forEach(filterId -> domains.putIfAbsent(filterId, Domain.all(filterBuildTypes.get(filterId))));
         return ImmutableMap.copyOf(domains);

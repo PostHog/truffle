@@ -13,10 +13,6 @@
  */
 package io.trino.proxy;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
 import com.google.common.hash.HashCode;
 import com.google.common.hash.HashFunction;
 import com.google.common.util.concurrent.FluentFuture;
@@ -26,7 +22,6 @@ import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import jakarta.annotation.PreDestroy;
-import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
@@ -35,6 +30,7 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.Response;
@@ -50,6 +46,13 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.ResponseBody;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.ObjectReadContext;
+import tools.jackson.core.ObjectWriteContext;
+import tools.jackson.core.json.JsonFactory;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -60,11 +63,6 @@ import java.util.Base64;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 
-import static com.fasterxml.jackson.core.JsonFactory.Feature.CANONICALIZE_FIELD_NAMES;
-import static com.fasterxml.jackson.core.JsonToken.END_OBJECT;
-import static com.fasterxml.jackson.core.JsonToken.FIELD_NAME;
-import static com.fasterxml.jackson.core.JsonToken.START_OBJECT;
-import static com.fasterxml.jackson.core.JsonToken.VALUE_STRING;
 import static com.google.common.hash.Hashing.hmacSha256;
 import static com.google.common.net.HttpHeaders.AUTHORIZATION;
 import static com.google.common.net.HttpHeaders.CONTENT_TYPE;
@@ -85,11 +83,15 @@ import static jakarta.ws.rs.core.Response.noContent;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.Files.readAllBytes;
-import static java.util.Collections.list;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static tools.jackson.core.JsonToken.END_OBJECT;
+import static tools.jackson.core.JsonToken.PROPERTY_NAME;
+import static tools.jackson.core.JsonToken.START_OBJECT;
+import static tools.jackson.core.JsonToken.VALUE_STRING;
+import static tools.jackson.core.TokenStreamFactory.Feature.CANONICALIZE_PROPERTY_NAMES;
 
 @Path("/")
 public class ProxyResource
@@ -98,7 +100,7 @@ public class ProxyResource
 
     private static final String X509_ATTRIBUTE = "jakarta.servlet.request.X509Certificate";
     private static final Duration ASYNC_TIMEOUT = new Duration(2, MINUTES);
-    private static final JsonFactory JSON_FACTORY = jsonFactoryBuilder().disable(CANONICALIZE_FIELD_NAMES).build();
+    private static final JsonFactory JSON_FACTORY = jsonFactoryBuilder().disable(CANONICALIZE_PROPERTY_NAMES).build();
 
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("proxy-%s"));
     private final OkHttpClient httpClient;
@@ -127,14 +129,14 @@ public class ProxyResource
     @Path("/v1/info")
     @Produces(APPLICATION_JSON)
     public void getInfo(
-            @Context HttpServletRequest servletRequest,
+            @Context ContainerRequestContext requestContext,
             @Suspended AsyncResponse asyncResponse)
     {
         Request.Builder request = new Request.Builder()
                 .get()
                 .url(UriBuilder.fromUri(remoteUri).replacePath("/v1/info").build().toString());
 
-        performRequest(servletRequest, asyncResponse, request, response ->
+        performRequest(requestContext, asyncResponse, request, response ->
                 responseWithHeaders(Response.ok(response.getBody()), response));
     }
 
@@ -143,7 +145,7 @@ public class ProxyResource
     @Produces(APPLICATION_JSON)
     public void postStatement(
             String statement,
-            @Context HttpServletRequest servletRequest,
+            @Context ContainerRequestContext requestContext,
             @Context UriInfo uriInfo,
             @Suspended AsyncResponse asyncResponse)
     {
@@ -151,7 +153,7 @@ public class ProxyResource
                 .post(RequestBody.create(statement, MediaType.parse("application/json")))
                 .url(UriBuilder.fromUri(remoteUri).replacePath("/v1/statement").build().toString());
 
-        performRequest(servletRequest, asyncResponse, request, response -> buildResponse(uriInfo, response));
+        performRequest(requestContext, asyncResponse, request, response -> buildResponse(uriInfo, response));
     }
 
     @GET
@@ -160,7 +162,7 @@ public class ProxyResource
     public void getNext(
             @QueryParam("uri") String uri,
             @QueryParam("hmac") String hash,
-            @Context HttpServletRequest servletRequest,
+            @Context ContainerRequestContext requestContext,
             @Context UriInfo uriInfo,
             @Suspended AsyncResponse asyncResponse)
     {
@@ -172,7 +174,7 @@ public class ProxyResource
                 .get()
                 .url(uri);
 
-        performRequest(servletRequest, asyncResponse, request, response -> buildResponse(uriInfo, response));
+        performRequest(requestContext, asyncResponse, request, response -> buildResponse(uriInfo, response));
     }
 
     @DELETE
@@ -181,7 +183,7 @@ public class ProxyResource
     public void cancelQuery(
             @QueryParam("uri") String uri,
             @QueryParam("hmac") String hash,
-            @Context HttpServletRequest servletRequest,
+            @Context ContainerRequestContext requestContext,
             @Suspended AsyncResponse asyncResponse)
     {
         if (!hmac.hashString(uri, UTF_8).equals(HashCode.fromString(hash))) {
@@ -192,29 +194,29 @@ public class ProxyResource
                 .delete()
                 .url(uri);
 
-        performRequest(servletRequest, asyncResponse, request, response -> responseWithHeaders(noContent(), response));
+        performRequest(requestContext, asyncResponse, request, response -> responseWithHeaders(noContent(), response));
     }
 
     private void performRequest(
-            HttpServletRequest servletRequest,
+            ContainerRequestContext requestContext,
             AsyncResponse asyncResponse,
             Request.Builder requestBuilder,
             Function<ProxyResponse, Response> responseBuilder)
     {
-        setupBearerToken(servletRequest, requestBuilder);
+        setupBearerToken(requestContext, requestBuilder);
 
-        for (String name : list(servletRequest.getHeaderNames())) {
+        requestContext.getHeaders().forEach((name, values) -> {
             if (isTrinoHeader(name) || name.equalsIgnoreCase(COOKIE)) {
-                for (String value : list(servletRequest.getHeaders(name))) {
+                for (String value : values) {
                     requestBuilder.addHeader(name, value);
                 }
             }
             else if (name.equalsIgnoreCase(USER_AGENT)) {
-                for (String value : list(servletRequest.getHeaders(name))) {
+                for (String value : values) {
                     requestBuilder.addHeader(name, "[Trino Proxy] " + value);
                 }
             }
-        }
+        });
 
         Request request = requestBuilder.build();
         ListenableFuture<Response> future = executeHttp(request)
@@ -303,13 +305,13 @@ public class ProxyResource
         return FluentFuture.from(future);
     }
 
-    private void setupBearerToken(HttpServletRequest servletRequest, Request.Builder requestBuilder)
+    private void setupBearerToken(ContainerRequestContext requestContext, Request.Builder requestBuilder)
     {
         if (!jwtHandler.isConfigured()) {
             return;
         }
 
-        X509Certificate[] certs = (X509Certificate[]) servletRequest.getAttribute(X509_ATTRIBUTE);
+        X509Certificate[] certs = (X509Certificate[]) requestContext.getProperty(X509_ATTRIBUTE);
         if ((certs == null) || (certs.length == 0)) {
             throw badRequest(FORBIDDEN, "No TLS certificate present for request");
         }
@@ -352,9 +354,9 @@ public class ProxyResource
     private static byte[] rewriteResponse(byte[] input, Function<String, String> uriRewriter)
     {
         try {
-            JsonParser parser = JSON_FACTORY.createParser(input);
+            JsonParser parser = JSON_FACTORY.createParser(ObjectReadContext.empty(), input);
             ByteArrayOutputStream out = new ByteArrayOutputStream(input.length * 2);
-            JsonGenerator generator = JSON_FACTORY.createGenerator(out);
+            JsonGenerator generator = JSON_FACTORY.createGenerator(ObjectWriteContext.empty(), out);
 
             JsonToken token = parser.nextToken();
             if (token != START_OBJECT) {
@@ -373,7 +375,7 @@ public class ProxyResource
                     break;
                 }
 
-                if (token == FIELD_NAME) {
+                if (token == PROPERTY_NAME) {
                     String name = parser.getValueAsString();
                     if (!"nextUri".equals(name) && !"partialCancelUri".equals(name)) {
                         generator.copyCurrentStructure(parser);
@@ -387,7 +389,7 @@ public class ProxyResource
                     String value = parser.getValueAsString();
 
                     value = uriRewriter.apply(value);
-                    generator.writeStringField(name, value);
+                    generator.writeStringProperty(name, value);
                     continue;
                 }
 
@@ -402,7 +404,7 @@ public class ProxyResource
             generator.close();
             return out.toByteArray();
         }
-        catch (IOException e) {
+        catch (IOException | JacksonException e) {
             throw new ProxyException(e);
         }
     }

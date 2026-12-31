@@ -50,8 +50,9 @@ It skips tests, Javadoc, and the airbase checks — run `./mvnw validate` before
 
 Run `mvnd airstyle:format` after Java edits — the `airstyle-maven-plugin` (`io.airlift:airstyle-maven-plugin`)
 applies the canonical Airstyle scheme, which is what CI checks. Scope a single file with
-`mvnd -pl <module> airstyle:format -Dincludes=**/FileName.java`, and use `airstyle:check` to verify
-without rewriting. Rules not covered by the formatter:
+`mvnd -o -f <module>/pom.xml airstyle:format '-Dairstyle.includes=**/FileName.java'` (quote the glob
+in `zsh`, and note the `airstyle.includes` property name — `-Dincludes=...` is silently ignored),
+and use `airstyle:check` to verify without rewriting. Rules not covered by the formatter:
 
 - No wildcard imports (e.g. `import io.trino.spi.*`) — checkstyle catches these on build; easier
   to avoid writing them.

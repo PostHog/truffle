@@ -228,13 +228,13 @@ class TestRedundantColumnIndexes
         var dataSource = new RecordingDataSource(writeFile(0, ROW_COUNT), options);
         FileMetaData thriftMetadata = MetadataReader.readFooter(dataSource, Optional.empty()).getParquetMetadata().deepCopy();
         thriftMetadata.getRow_groups().getFirst().setNum_rows(0);
-        ParquetMetadata validEmptyMetadata = new ParquetMetadata(thriftMetadata.deepCopy(), dataSource.getId(), Optional.empty());
+        ParquetMetadata validEmptyMetadata = new ParquetMetadata(thriftMetadata.deepCopy(), dataSource.getId(), Optional.empty(), Optional.empty());
         try (ParquetReader reader = createParquetReader(dataSource, validEmptyMetadata, options, newSimpleAggregatedMemoryContext(), TYPES, COLUMN_NAMES, TupleDomain.all())) {
             assertThat(reader.nextPage()).isNull();
         }
 
         thriftMetadata.getRow_groups().getFirst().getColumns().remove(1);
-        ParquetMetadata invalidEmptyMetadata = new ParquetMetadata(thriftMetadata, dataSource.getId(), Optional.empty());
+        ParquetMetadata invalidEmptyMetadata = new ParquetMetadata(thriftMetadata, dataSource.getId(), Optional.empty(), Optional.empty());
         assertThatThrownBy(() -> {
             try (ParquetReader reader = createParquetReader(dataSource, invalidEmptyMetadata, options, newSimpleAggregatedMemoryContext(), TYPES, COLUMN_NAMES, TupleDomain.all())) {
                 reader.nextPage();
@@ -280,7 +280,7 @@ class TestRedundantColumnIndexes
         ParquetMetadata originalMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
         FileMetaData thriftMetadata = originalMetadata.getParquetMetadata().deepCopy();
         modifyMetadata.accept(thriftMetadata);
-        ParquetMetadata metadata = new ParquetMetadata(thriftMetadata, dataSource.getId(), Optional.empty());
+        ParquetMetadata metadata = new ParquetMetadata(thriftMetadata, dataSource.getId(), Optional.empty(), Optional.empty());
         assertThat(metadata.getBlocks()).hasSize(expectedColumnIndexes.size());
         dataSource.reads.clear();
 

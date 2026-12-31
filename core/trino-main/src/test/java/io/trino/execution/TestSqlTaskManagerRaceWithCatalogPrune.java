@@ -37,6 +37,7 @@ import io.trino.connector.ConnectorServicesProvider;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.TestingLocalCatalogPruneTask;
 import io.trino.connector.WorkerDynamicCatalogManager;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
@@ -59,13 +60,13 @@ import io.trino.spiller.NodeSpillConfig;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.testing.TestingConnectorContext;
 import io.trino.testing.TestingSession;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.transaction.NoOpTransactionManager;
 import io.trino.transaction.TransactionInfo;
 import io.trino.util.EmbedVersion;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
 import java.util.Optional;
@@ -81,6 +82,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.DoubleSupplier;
 import java.util.function.Predicate;
 
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.connector.CatalogHandle.createRootCatalogHandle;
 import static io.trino.execution.BaseTestSqlTaskManager.OUT;
@@ -92,10 +94,9 @@ import static io.trino.metadata.CatalogManager.NO_CATALOGS;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestSqlTaskManagerRaceWithCatalogPrune
 {
     private static final int NUM_TASKS = 20000;
@@ -182,6 +183,12 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
         }
 
         @Override
+        public String getMaxActiveSplitsInfo()
+        {
+            return "";
+        }
+
+        @Override
         public void start() {}
 
         @Override
@@ -201,7 +208,7 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
     {
         ConnectorServicesProvider workerConnectorServiceProvider = new WorkerDynamicCatalogManager(
                 MOCK_CATALOG_FACTORY,
-                new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new CacheManagerConfig()));
+                new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new LocalDiskSpaceManager(), new SecretsResolver(ImmutableMap.of()), new CacheManagerConfig()));
         SqlTaskManager workerTaskManager = getWorkerTaskManagerWithConnectorServiceProvider(workerConnectorServiceProvider);
 
         CatalogPruneTask catalogPruneTask = new TestingLocalCatalogPruneTask(
@@ -226,6 +233,10 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
                         ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)),
                         PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                         ImmutableMap.of(),
+                        false,
+                        ImmutableList.of(),
+                        Optional.empty(),
+                        0,
                         false);
                 try {
                     Thread.sleep(0, ThreadLocalRandom.current().nextInt(25, 75));
@@ -271,6 +282,7 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
                 new EmbedVersion("testversion"),
                 workerConnectorServiceProvider,
                 createTestingPlanner(),
+                Optional.empty(),
                 new WorkerLanguageFunctionProvider(new LanguageFunctionEngineManager(), PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getTypeManager()),
                 new BaseTestSqlTaskManager.MockLocationFactory(),
                 NOOP_TASK_EXECUTOR,
@@ -281,9 +293,11 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
                 new NodeMemoryConfig(),
                 new LocalSpillManager(new NodeSpillConfig()),
                 new NodeSpillConfig(),
+                false,
                 new TestingGcMonitor(),
                 noopTracer(),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                _ -> immediateFailedFuture(new UnsupportedOperationException()),
                 _ -> true);
     }
 

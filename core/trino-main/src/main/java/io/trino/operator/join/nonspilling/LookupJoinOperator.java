@@ -13,7 +13,7 @@
  */
 package io.trino.operator.join.nonspilling;
 
-import com.google.common.io.Closer;
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorInfo;
@@ -23,15 +23,20 @@ import io.trino.operator.join.JoinStatisticsCounter;
 import io.trino.operator.join.JoinType;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.nonspilling.JoinProbe.JoinProbeFactory;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 
-import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.util.concurrent.Futures.transform;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.concurrent.MoreFutures.getDone;
+import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
+import static io.trino.operator.Operator.NOT_BLOCKED;
+import static io.trino.operator.join.JoinType.INNER;
+import static io.trino.operator.join.JoinType.LOOKUP_OUTER;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -43,6 +48,7 @@ public class LookupJoinOperator
 {
     private final ListenableFuture<LookupSource> lookupSourceFuture;
     private final WorkProcessor<Page> pages;
+    private final ListenableFuture<Void> stateChange;
     private final JoinStatisticsCounter statisticsCounter;
     private final Runnable afterClose;
     private final PageJoiner sourcePagesJoiner;
@@ -54,11 +60,13 @@ public class LookupJoinOperator
             JoinType joinType,
             boolean outputSingleMatch,
             boolean waitForBuild,
+            boolean finishOnEmptyBuild,
             PartitionedLookupSourceFactory lookupSourceFactory,
             JoinProbeFactory joinProbeFactory,
             Runnable afterClose,
             OperatorContext operatorContext,
-            WorkProcessor<Page> sourcePages)
+            WorkProcessor<Page> sourcePages,
+            ListenableFuture<Void> sourcePagesFinished)
     {
         this.statisticsCounter = new JoinStatisticsCounter(joinType);
         lookupSourceFuture = lookupSourceFactory.createLookupSource();
@@ -71,10 +79,22 @@ public class LookupJoinOperator
                 joinProbeFactory,
                 lookupSourceFuture,
                 statisticsCounter);
-        WorkProcessor<Page> pages = sourcePages.transform(sourcePagesJoiner);
+        WorkProcessor<Page> probePages = sourcePages;
+        if (finishOnEmptyBuild && (joinType == INNER || joinType == LOOKUP_OUTER)) {
+            // no probe row matches an empty build, so stop reading the probe input
+            probePages = sourcePages.finishWhen(() -> lookupSourceFuture.isDone() && getDone(lookupSourceFuture).isEmpty());
+            // wake up the driver, which may be blocked on the probe input, once the build is ready
+            stateChange = transform(lookupSourceFuture, _ -> null, directExecutor());
+        }
+        else {
+            stateChange = NOT_BLOCKED;
+        }
+        WorkProcessor<Page> pages = probePages.transform(sourcePagesJoiner);
         if (waitForBuild) {
-            // wait for build side before fetching any probe pages
-            pages = pages.blocking(() -> transform(lookupSourceFuture, _ -> null, directExecutor()));
+            // wait for build side before fetching any probe pages, unless there are none and the join may short-circuit
+            ListenableFuture<Void> buildReady = transform(lookupSourceFuture, _ -> null, directExecutor());
+            ListenableFuture<Void> probeReady = finishOnEmptyBuild ? whenAnyComplete(ImmutableList.of(buildReady, sourcePagesFinished)) : buildReady;
+            pages = pages.blocking(() -> probeReady);
         }
         this.pages = pages;
     }
@@ -83,6 +103,12 @@ public class LookupJoinOperator
     public WorkProcessor<Page> getOutputPages()
     {
         return pages;
+    }
+
+    @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return stateChange;
     }
 
     @Override
@@ -99,15 +125,12 @@ public class LookupJoinOperator
         }
         closed = true;
 
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             // `afterClose` must be run last.
             // Closer is documented to mimic try-with-resource, which implies close will happen in reverse order.
             closer.register(afterClose::run);
 
             closer.register(sourcePagesJoiner);
-        }
-        catch (IOException e) {
-            throw new RuntimeException(e);
         }
     }
 }

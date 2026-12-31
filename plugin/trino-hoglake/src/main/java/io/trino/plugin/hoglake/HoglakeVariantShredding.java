@@ -23,13 +23,13 @@ import com.google.common.base.Utf8;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import io.trino.parquet.variant.VariantShreddingSchema;
-import io.trino.parquet.variant.VariantShreddingSchema.ArrayValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectField;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectValue;
-import io.trino.parquet.variant.VariantShreddingSchema.PrimitiveValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ShreddedType;
-import io.trino.parquet.variant.VariantShreddingSchema.ShreddedValue;
+import io.trino.parquet.variant.VariantGroupLayout;
+import io.trino.parquet.variant.VariantGroupLayout.ArrayValue;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectField;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectValue;
+import io.trino.parquet.variant.VariantGroupLayout.PrimitiveValue;
+import io.trino.parquet.variant.VariantGroupLayout.ShreddedType;
+import io.trino.parquet.variant.VariantGroupLayout.ShreddedValue;
 import io.trino.plugin.hoglake.rest.HoglakeDtos;
 import io.trino.spi.ErrorCodeSupplier;
 import io.trino.spi.TrinoException;
@@ -168,7 +168,7 @@ final class HoglakeVariantShredding
     /**
      * The layout of a top-level column with a declaration.
      */
-    static VariantShreddingSchema schema(HoglakeColumnHandle column)
+    static VariantGroupLayout schema(HoglakeColumnHandle column)
     {
         Parser parser = new Parser(HOGLAKE_INVALID_VARIANT_SHREDDING, "type_params.shredding of column " + column.name());
         return parser.schema(parser.read(column.variantShredding().orElseThrow()));
@@ -221,11 +221,11 @@ final class HoglakeVariantShredding
             }
         }
 
-        private VariantShreddingSchema schema(JsonNode declaration)
+        private VariantGroupLayout schema(JsonNode declaration)
         {
             ShreddedValue value = value(declaration, "$", 0, 0, ImmutableSet.of());
             try {
-                return VariantShreddingSchema.of(value);
+                return VariantGroupLayout.of(value);
             }
             catch (IllegalArgumentException e) {
                 throw invalid(e.getMessage());

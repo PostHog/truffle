@@ -29,6 +29,8 @@ public interface RemoteTask
 
     String getNodeId();
 
+    String getNodeInstanceId();
+
     TaskInfo getTaskInfo();
 
     TaskStatus getTaskStatus();
@@ -72,7 +74,7 @@ public interface RemoteTask
     void failLocallyImmediately(Throwable cause);
 
     /**
-     * Fails task remotely; only transitions to failed state when we receive confirmation that remote operation is completed
+     * Fails task remotely; transitions to failed state once the remote node confirms or the termination timeout expires.
      */
     void failRemotely(Throwable cause);
 

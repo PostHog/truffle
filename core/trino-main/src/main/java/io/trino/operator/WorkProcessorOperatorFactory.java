@@ -13,8 +13,13 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.spi.Page;
 import io.trino.sql.planner.plan.PlanNodeId;
+
+import java.util.List;
+import java.util.function.Consumer;
 
 public interface WorkProcessorOperatorFactory
 {
@@ -24,11 +29,31 @@ public interface WorkProcessorOperatorFactory
 
     String getOperatorType();
 
+    /**
+     * @param sourcePagesFinished completes once {@code sourcePages} will produce no more pages
+     */
     WorkProcessorOperator create(
             OperatorContext operatorContext,
-            WorkProcessor<Page> sourcePages);
+            WorkProcessor<Page> sourcePages,
+            ListenableFuture<Void> sourcePagesFinished);
 
     WorkProcessorOperatorFactory duplicate();
+
+    /**
+     * @see OperatorFactory#propagateRuntimeConstraint
+     */
+    default void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+    {
+        context.stop(getOperatorType(), request);
+    }
+
+    /**
+     * @see OperatorFactory#getInputRuntimeConstraints
+     */
+    default List<RuntimeConstraintRequest> getInputRuntimeConstraints()
+    {
+        return ImmutableList.of();
+    }
 
     default void close()
     {

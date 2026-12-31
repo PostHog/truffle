@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.deltalake;
 
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.json.JsonMapperProvider;
 import io.airlift.units.Duration;
@@ -24,6 +23,7 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.containers.Floci;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Instant;
 import java.util.List;
@@ -80,11 +80,23 @@ public class TestDeltaLakeFlociAndLockBasedSynchronizerSmokeTest
     }
 
     @Test
-    public void testWritesLocked()
+    public void testInsertLocked()
             throws Exception
     {
         testWritesLocked("INSERT INTO %s VALUES (3, 'kota'), (4, 'psa')");
+    }
+
+    @Test
+    public void testUpdateLocked()
+            throws Exception
+    {
         testWritesLocked("UPDATE %s SET a_string = 'kota' WHERE a_number = 2");
+    }
+
+    @Test
+    public void testDeleteLocked()
+            throws Exception
+    {
         testWritesLocked("DELETE FROM %s WHERE a_number = 1");
     }
 

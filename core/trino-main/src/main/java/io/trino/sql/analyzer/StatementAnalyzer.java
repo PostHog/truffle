@@ -322,6 +322,7 @@ import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getMaxGroupingSets;
+import static io.trino.SystemSessionProperties.isConcurrentMetadataEnabled;
 import static io.trino.metadata.FunctionResolver.toPath;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.MetadataUtil.createQualifiedObjectName;
@@ -431,6 +432,7 @@ import static io.trino.sql.analyzer.Scope.BasisType.TABLE;
 import static io.trino.sql.analyzer.ScopeReferenceExtractor.getReferencesToScope;
 import static io.trino.sql.analyzer.ScopeReferenceExtractor.hasReferencesToScope;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
+import static io.trino.sql.analyzer.TableNamesExtractor.extractTableNames;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.toTypeDescriptor;
 import static io.trino.sql.tree.BooleanLiteral.TRUE_LITERAL;
@@ -518,6 +520,17 @@ class StatementAnalyzer
     public Scope analyze(Node node)
     {
         return analyze(node, Optional.empty(), true);
+    }
+
+    /**
+     * Looks up the tables the node reads concurrently, so that the analysis of the node, which
+     * looks them up one at a time, finds them already looked up.
+     */
+    public void prefetchTables(Node node)
+    {
+        if (isConcurrentMetadataEnabled(session)) {
+            metadata.prefetchRelations(session, extractTableNames(session, node));
+        }
     }
 
     public Scope analyze(Node node, Scope outerQueryScope)
@@ -2199,13 +2212,9 @@ class StatementAnalyzer
         private Scope visitTable(Table table, Optional<Scope> scope)
         {
             if (table.getName().getPrefix().isEmpty()) {
-                // is this a reference to a WITH query?
-                Optional<WithQuery> withQuery = createScope(scope).getNamedQuery(table.getName().getSuffix());
-                if (withQuery.isPresent()) {
-                    analysis.setRelationName(table, table.getName());
-                    return createScopeForCommonTableExpression(table, scope, withQuery.get());
-                }
                 // is this a recursive reference in expandable WITH query? If so, there's base scope recorded.
+                // This must be checked first, as the recursive query is not yet in scope while its step relation
+                // is analyzed, and the name could otherwise resolve to a WITH query of an enclosing query.
                 Optional<Scope> expandableBaseScope = analysis.getExpandableBaseScope(table);
                 if (expandableBaseScope.isPresent()) {
                     Scope baseScope = expandableBaseScope.get();
@@ -2216,6 +2225,12 @@ class StatementAnalyzer
                     analysis.setScope(table, resultScope);
                     analysis.setRelationName(table, table.getName());
                     return resultScope;
+                }
+                // is this a reference to a WITH query?
+                Optional<WithQuery> withQuery = createScope(scope).getNamedQuery(table.getName().getSuffix());
+                if (withQuery.isPresent()) {
+                    analysis.setRelationName(table, table.getName());
+                    return createScopeForCommonTableExpression(table, scope, withQuery.get());
                 }
             }
 
@@ -3548,7 +3563,7 @@ class StatementAnalyzer
                 }
             }
 
-            if (node instanceof Intersect || node instanceof Except || node instanceof Union && node.isDistinct()) {
+            if (node instanceof Intersect || node instanceof Except || (node instanceof Union && node.isDistinct())) {
                 for (Type type : outputFieldTypes) {
                     if (!type.isComparable()) {
                         throw semanticException(
@@ -5572,6 +5587,7 @@ class StatementAnalyzer
                 StatementAnalyzer analyzer = statementAnalyzerFactory
                         .withSpecializedAccessControl(viewAccessControl)
                         .createStatementAnalyzer(analysis, viewSession, warningCollector, CorrelationSupport.ALLOWED);
+                analyzer.prefetchTables(query);
                 Scope queryScope = analyzer.analyze(query);
                 return queryScope.getRelationType().withAlias(name.objectName(), null);
             }

@@ -45,6 +45,7 @@ import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryCollection;
 import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.geom.IntersectionMatrix;
 import org.locationtech.jts.geom.LineString;
 import org.locationtech.jts.geom.LinearRing;
 import org.locationtech.jts.geom.MultiLineString;
@@ -54,6 +55,7 @@ import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.geom.PrecisionModel;
 import org.locationtech.jts.geom.TopologyException;
+import org.locationtech.jts.geom.impl.CoordinateArraySequence;
 import org.locationtech.jts.geom.util.GeometryFixer;
 import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
@@ -85,6 +87,7 @@ import javax.xml.stream.events.XMLEvent;
 import java.io.Reader;
 import java.io.StringWriter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -105,10 +108,14 @@ import static io.trino.geospatial.GeometryType.MULTI_POINT;
 import static io.trino.geospatial.GeometryType.MULTI_POLYGON;
 import static io.trino.geospatial.GeometryType.POINT;
 import static io.trino.geospatial.GeometryType.POLYGON;
+import static io.trino.geospatial.GeometryUtils.expandByDistance;
+import static io.trino.geospatial.GeometryUtils.hasNaNBound;
 import static io.trino.geospatial.GeometryUtils.invalidInputGeometryException;
 import static io.trino.geospatial.GeometryUtils.jsonFromJtsGeometry;
 import static io.trino.geospatial.GeometryUtils.jtsGeometryFromJson;
 import static io.trino.geospatial.GeometryUtils.legacyLenientOverlay;
+import static io.trino.geospatial.GeometryUtils.normalizeSignedZeros;
+import static io.trino.geospatial.GeometryUtils.toFiniteEnvelope;
 import static io.trino.geospatial.serde.JtsGeometrySerde.hasZ;
 import static io.trino.geospatial.serde.JtsGeometrySerde.serializeWithoutSrid;
 import static io.trino.geospatial.serde.JtsGeometrySerde.validateAndGetSrid;
@@ -296,31 +303,57 @@ public final class GeoFunctions
     {
         validateFiniteZ(z);
 
-        Geometry result = geometry.copy();
-        result.apply(new CoordinateSequenceFilter()
-        {
-            @Override
-            public void filter(CoordinateSequence sequence, int index)
-            {
-                if (isNaN(sequence.getZ(index))) {
-                    sequence.setOrdinate(index, CoordinateSequence.Z, z);
-                }
-            }
-
-            @Override
-            public boolean isDone()
-            {
-                return false;
-            }
-
-            @Override
-            public boolean isGeometryChanged()
-            {
-                return true;
-            }
-        });
+        Geometry result = fillMissingZ(geometry, z);
         result.setSRID(geometry.getSRID());
         return result;
+    }
+
+    // Coordinate sequences of geometries read from WKB may have no Z slot, so they cannot be updated in place.
+    // GeometryEditor is not used for the rebuild because it drops empty collection members.
+    private static Geometry fillMissingZ(Geometry geometry, double z)
+    {
+        GeometryFactory geometryFactory = geometry.getFactory();
+        return switch (geometry) {
+            case Point point -> geometryFactory.createPoint(fillMissingZ(point.getCoordinateSequence(), z));
+            case LinearRing ring -> geometryFactory.createLinearRing(fillMissingZ(ring.getCoordinateSequence(), z));
+            case LineString lineString -> geometryFactory.createLineString(fillMissingZ(lineString.getCoordinateSequence(), z));
+            case Polygon polygon -> {
+                LinearRing shell = geometryFactory.createLinearRing(fillMissingZ(polygon.getExteriorRing().getCoordinateSequence(), z));
+                LinearRing[] holes = new LinearRing[polygon.getNumInteriorRing()];
+                for (int i = 0; i < holes.length; i++) {
+                    holes[i] = geometryFactory.createLinearRing(fillMissingZ(polygon.getInteriorRingN(i).getCoordinateSequence(), z));
+                }
+                yield geometryFactory.createPolygon(shell, holes);
+            }
+            case MultiPoint multiPoint -> geometryFactory.createMultiPoint(Arrays.copyOf(fillMissingZInParts(multiPoint, z), multiPoint.getNumGeometries(), Point[].class));
+            case MultiLineString multiLineString -> geometryFactory.createMultiLineString(Arrays.copyOf(fillMissingZInParts(multiLineString, z), multiLineString.getNumGeometries(), LineString[].class));
+            case MultiPolygon multiPolygon -> geometryFactory.createMultiPolygon(Arrays.copyOf(fillMissingZInParts(multiPolygon, z), multiPolygon.getNumGeometries(), Polygon[].class));
+            case GeometryCollection collection -> geometryFactory.createGeometryCollection(fillMissingZInParts(collection, z));
+            default -> throw new VerifyException("Unsupported geometry type: " + geometry.getGeometryType());
+        };
+    }
+
+    private static Geometry[] fillMissingZInParts(GeometryCollection collection, double z)
+    {
+        Geometry[] parts = new Geometry[collection.getNumGeometries()];
+        for (int i = 0; i < parts.length; i++) {
+            parts[i] = fillMissingZ(collection.getGeometryN(i), z);
+        }
+        return parts;
+    }
+
+    private static CoordinateSequence fillMissingZ(CoordinateSequence sequence, double z)
+    {
+        // Rebuilding the coordinates would silently drop the measure values
+        if (sequence.hasM()) {
+            throw new TrinoException(NOT_SUPPORTED, "Geospatial values with measure coordinates are not supported");
+        }
+        Coordinate[] coordinates = new Coordinate[sequence.size()];
+        for (int i = 0; i < coordinates.length; i++) {
+            double currentZ = sequence.getZ(i);
+            coordinates[i] = new Coordinate(sequence.getX(i), sequence.getY(i), isNaN(currentZ) ? z : currentZ);
+        }
+        return new CoordinateArraySequence(coordinates, 3);
     }
 
     @Description("Returns a Geometry collection from an array of geometries")
@@ -1667,7 +1700,17 @@ public final class GeoFunctions
         if (envelope.isNull()) {
             return withSrid(GEOMETRY_FACTORY.createPolygon(), geometry.getSRID());
         }
-        Geometry envelopeGeometry = geometry.getFactory().toGeometry(envelope);
+        Geometry envelopeGeometry;
+        if (hasNaNBound(envelope)) {
+            // A NaN bound cannot close a polygon ring, so the envelope is the line between its corners
+            envelopeGeometry = geometry.getFactory().createLineString(new Coordinate[] {
+                    new Coordinate(envelope.getMinX(), envelope.getMinY()),
+                    new Coordinate(envelope.getMaxX(), envelope.getMaxY()),
+            });
+        }
+        else {
+            envelopeGeometry = geometry.getFactory().toGeometry(envelope);
+        }
         envelopeGeometry.setSRID(geometry.getSRID());
         return envelopeGeometry;
     }
@@ -2009,7 +2052,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isContains();
+        return relate(leftGeometry, rightGeometry).isContains();
     }
 
     @SqlNullable
@@ -2023,7 +2066,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isCrosses(leftGeometry.getDimension(), rightGeometry.getDimension());
+        return relate(leftGeometry, rightGeometry).isCrosses(leftGeometry.getDimension(), rightGeometry.getDimension());
     }
 
     @SqlNullable
@@ -2037,7 +2080,7 @@ public final class GeoFunctions
             return true;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isDisjoint();
+        return relate(leftGeometry, rightGeometry).isDisjoint();
     }
 
     @SqlNullable
@@ -2048,7 +2091,7 @@ public final class GeoFunctions
     {
         validateAndGetSrid(leftGeometry, rightGeometry);
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isEquals(leftGeometry.getDimension(), rightGeometry.getDimension());
+        return relate(leftGeometry, rightGeometry).isEquals(leftGeometry.getDimension(), rightGeometry.getDimension());
     }
 
     @SqlNullable
@@ -2062,7 +2105,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isIntersects();
+        return relate(leftGeometry, rightGeometry).isIntersects();
     }
 
     @SqlNullable
@@ -2076,7 +2119,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isOverlaps(leftGeometry.getDimension(), rightGeometry.getDimension());
+        return relate(leftGeometry, rightGeometry).isOverlaps(leftGeometry.getDimension(), rightGeometry.getDimension());
     }
 
     @SqlNullable
@@ -2087,7 +2130,7 @@ public final class GeoFunctions
     {
         validateAndGetSrid(leftGeometry, rightGeometry);
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry, relation.toStringUtf8());
+        return RelateNG.relate(normalizeSignedZeros(leftGeometry), normalizeSignedZeros(rightGeometry), relation.toStringUtf8());
     }
 
     @SqlNullable
@@ -2101,7 +2144,7 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isTouches(leftGeometry.getDimension(), rightGeometry.getDimension());
+        return relate(leftGeometry, rightGeometry).isTouches(leftGeometry.getDimension(), rightGeometry.getDimension());
     }
 
     @SqlNullable
@@ -2115,7 +2158,12 @@ public final class GeoFunctions
             return false;
         }
         // Use RelateNG for better handling of edge cases and invalid geometries
-        return RelateNG.relate(leftGeometry, rightGeometry).isWithin();
+        return relate(leftGeometry, rightGeometry).isWithin();
+    }
+
+    private static IntersectionMatrix relate(Geometry leftGeometry, Geometry rightGeometry)
+    {
+        return RelateNG.relate(normalizeSignedZeros(leftGeometry), normalizeSignedZeros(rightGeometry));
     }
 
     @Description("Returns the type of the geometry")
@@ -2138,7 +2186,7 @@ public final class GeoFunctions
             return null;
         }
 
-        return spatialPartitions((KdbTree) kdbTree, new Rectangle(envelope.getMinX(), envelope.getMinY(), envelope.getMaxX(), envelope.getMaxY()));
+        return spatialPartitions((KdbTree) kdbTree, envelope);
     }
 
     @ScalarFunction("from_geojson_geometry")
@@ -2173,48 +2221,45 @@ public final class GeoFunctions
     @SqlType("array(integer)")
     public static Block spatialPartitions(@SqlType(StandardTypes.KDB_TREE) Object kdbTree, @SqlType(StandardTypes.GEOMETRY) Geometry geometry, @SqlType(DOUBLE) double distance)
     {
-        if (isNaN(distance)) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "distance is NaN");
-        }
-
-        if (isInfinite(distance)) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "distance is infinite");
-        }
-
-        if (distance < 0) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "distance is negative");
-        }
-
         Envelope envelope = geometry.getEnvelopeInternal();
         if (envelope.isNull()) {
             return null;
         }
 
-        Rectangle expandedEnvelope2D = new Rectangle(envelope.getMinX() - distance, envelope.getMinY() - distance, envelope.getMaxX() + distance, envelope.getMaxY() + distance);
-        return spatialPartitions((KdbTree) kdbTree, expandedEnvelope2D);
-    }
-
-    private static Block spatialPartitions(KdbTree kdbTree, Rectangle envelope)
-    {
-        Map<Integer, Rectangle> partitions = kdbTree.findIntersectingLeaves(envelope);
-        if (partitions.isEmpty()) {
+        // No point is within a NaN or negative distance
+        if (isNaN(distance) || distance < 0) {
             return EMPTY_ARRAY_OF_INTS;
         }
 
+        return spatialPartitions((KdbTree) kdbTree, expandByDistance(geometry, distance));
+    }
+
+    private static Block spatialPartitions(KdbTree kdbTree, Envelope envelope)
+    {
+        // A NaN bound covers the whole axis
+        Envelope finiteEnvelope = toFiniteEnvelope(envelope);
+        // The outermost partitions take geometries outside the tree extent
+        Rectangle extent = kdbTree.getRoot().getExtent();
+        Rectangle clampedEnvelope = new Rectangle(
+                extent.clampX(finiteEnvelope.getMinX()),
+                extent.clampY(finiteEnvelope.getMinY()),
+                extent.clampX(finiteEnvelope.getMaxX()),
+                extent.clampY(finiteEnvelope.getMaxY()));
+
+        Map<Integer, Rectangle> partitions = kdbTree.findIntersectingLeaves(clampedEnvelope);
+
         // For input rectangles that represent a single point, return at most one partition
-        // by excluding right and upper sides of partition rectangles. The logic that builds
-        // KDB tree needs to make sure to add some padding to the right and upper sides of the
-        // overall extent of the tree to avoid missing right-most and top-most points.
-        boolean point = (envelope.getWidth() == 0 && envelope.getHeight() == 0);
+        // by excluding right and upper sides of partition rectangles.
+        boolean point = (envelope.getMinX() == envelope.getMaxX() && envelope.getMinY() == envelope.getMaxY());
         if (point) {
             for (Entry<Integer, Rectangle> partition : partitions.entrySet()) {
-                if (envelope.getXMin() < partition.getValue().getXMax() && envelope.getYMin() < partition.getValue().getYMax()) {
+                if (clampedEnvelope.getXMin() < partition.getValue().getXMax() && clampedEnvelope.getYMin() < partition.getValue().getYMax()) {
                     BlockBuilder blockBuilder = IntegerType.INTEGER.createFixedSizeBlockBuilder(1);
                     IntegerType.INTEGER.writeInt(blockBuilder, partition.getKey());
                     return blockBuilder.build();
                 }
             }
-            throw new VerifyException(format("Cannot find half-open partition extent for a point: (%s, %s)", envelope.getXMin(), envelope.getYMin()));
+            throw new VerifyException(format("Cannot find half-open partition extent for a point: (%s, %s)", clampedEnvelope.getXMin(), clampedEnvelope.getYMin()));
         }
 
         BlockBuilder blockBuilder = IntegerType.INTEGER.createFixedSizeBlockBuilder(partitions.size());
@@ -2285,7 +2330,10 @@ public final class GeoFunctions
         return new WKTWriter(3).write(geometry)
                 .replace(" Z(", " Z (")
                 .replace(" M(", " M (")
-                .replace(" ZM(", " ZM (");
+                .replace(" ZM(", " ZM (")
+                .replace(" ZEMPTY", " Z EMPTY")
+                .replace(" MEMPTY", " M EMPTY")
+                .replace(" ZMEMPTY", " ZM EMPTY");
     }
 
     private static Geometry geometryFromEwkt(Slice input)

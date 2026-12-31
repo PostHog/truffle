@@ -97,12 +97,7 @@ public final class TestingMetadataManager
 
             GlobalFunctionCatalog globalFunctionCatalog = this.globalFunctionCatalog;
             if (globalFunctionCatalog == null) {
-                globalFunctionCatalog = new GlobalFunctionCatalog(
-                        () -> { throw new UnsupportedOperationException(); },
-                        () -> { throw new UnsupportedOperationException(); },
-                        () -> { throw new UnsupportedOperationException(); });
-                TypeOperators typeOperators = new TypeOperators();
-                globalFunctionCatalog.addFunctions(SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
+                globalFunctionCatalog = DefaultGlobalFunctionCatalogHolder.INSTANCE;
             }
 
             if (languageFunctionManager == null) {
@@ -121,7 +116,8 @@ public final class TestingMetadataManager
                     languageFunctionManager,
                     tableFunctionRegistry,
                     typeManager,
-                    NO_CATALOGS);
+                    NO_CATALOGS,
+                    new FeaturesConfig());
         }
     }
 
@@ -132,6 +128,22 @@ public final class TestingMetadataManager
         public Set<String> listEnabledRoles(Identity identity)
         {
             return ImmutableSet.of("system-role");
+        }
+    }
+
+    private static class DefaultGlobalFunctionCatalogHolder
+    {
+        private static final GlobalFunctionCatalog INSTANCE = createInstance();
+
+        private static GlobalFunctionCatalog createInstance()
+        {
+            GlobalFunctionCatalog globalFunctionCatalog = new GlobalFunctionCatalog(
+                    () -> { throw new UnsupportedOperationException(); },
+                    () -> { throw new UnsupportedOperationException(); },
+                    () -> { throw new UnsupportedOperationException(); });
+            TypeOperators typeOperators = new TypeOperators();
+            globalFunctionCatalog.addFunctions(SystemFunctionBundle.create(new FeaturesConfig(), typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
+            return globalFunctionCatalog;
         }
     }
 }

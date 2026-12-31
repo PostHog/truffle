@@ -16,12 +16,11 @@ package io.trino.operator.join;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
-
-import java.io.Closeable;
+import io.trino.spi.UncheckedCloseable;
 
 @NotThreadSafe
 public interface LookupSource
-        extends Closeable
+        extends UncheckedCloseable
 {
     long getInMemorySizeInBytes();
 
@@ -42,17 +41,6 @@ public interface LookupSource
 
     long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage, long rawHash);
 
-    /**
-     * The `result` array is global to the entire processed page, while the `positions` array may hold
-     * any number of selected positions from this page
-     */
-    default void getJoinPosition(int[] positions, Page hashChannelsPage, Page allChannelsPage, long[] result)
-    {
-        for (int i = 0; i < positions.length; i++) {
-            result[positions[i]] = getJoinPosition(positions[i], hashChannelsPage, allChannelsPage);
-        }
-    }
-
     long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage);
 
     long getNextJoinPosition(long currentJoinPosition, int probePosition, Page allProbeChannelsPage);
@@ -62,7 +50,4 @@ public interface LookupSource
     boolean isJoinPositionEligible(long currentJoinPosition, int probePosition, Page allProbeChannelsPage);
 
     boolean isEmpty();
-
-    @Override
-    void close();
 }

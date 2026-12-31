@@ -31,11 +31,13 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergTestUtils.checkParquetFileSorting;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getParquetFileMetadata;
 import static io.trino.plugin.iceberg.IcebergTestUtils.withSmallRowGroups;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -196,6 +198,25 @@ public abstract class BaseIcebergParquetConnectorTest
         }
     }
 
+    @Test
+    void testTableChangesReportsMemoryUsage()
+    {
+        try (TestTable table = newTrinoTable("test_table_changes_memory_", "AS SELECT CAST(1 AS integer) id, CAST('a' AS varchar) value WITH NO DATA")) {
+            long initialSnapshot = getMostRecentSnapshotId(table.getName());
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 'a'), (2, 'b')", 2);
+            long snapshotAfterInsert = getMostRecentSnapshotId(table.getName());
+            assertQueryStats(
+                    getSession(),
+                    "SELECT * FROM TABLE(system.table_changes(CURRENT_SCHEMA, '%s', %s, %s))".formatted(table.getName(), initialSnapshot, snapshotAfterInsert),
+                    queryStats -> assertThat(queryStats.getOperatorSummaries().stream()
+                            .filter(summary -> summary.getOperatorType().equals("LeafTableFunctionOperator"))
+                            .collect(onlyElement())
+                            .getPeakUserMemoryReservation().toBytes())
+                            .isGreaterThan(0),
+                    _ -> {});
+        }
+    }
+
     protected int getTableChangesSplitBatchSize()
     {
         return new QueryManagerConfig().getScheduleSplitBatchSize();
@@ -219,6 +240,35 @@ public abstract class BaseIcebergParquetConnectorTest
     private ZonedDateTime getSnapshotTime(String tableName, long snapshotId)
     {
         return (ZonedDateTime) computeScalar("SELECT committed_at FROM \"" + tableName + "$snapshots\" WHERE snapshot_id = " + snapshotId);
+    }
+
+    @Test
+    public void testCtasReadingFromParquetTableWithNestedRowFieldNotPresentInDataFile()
+    {
+        // Regression test for https://github.com/trinodb/trino/issues/9264
+        String targetTable = "test_nested_missing_row_field_target_" + randomNameSuffix();
+        try (TestTable source = newTrinoTable(
+                "test_nested_missing_row_field_source_",
+                "WITH (format = 'PARQUET') AS SELECT CAST(ROW(1, ROW(2, 3)) AS ROW(foo BIGINT, a_sub_struct ROW(x BIGINT, y BIGINT))) AS a_struct")) {
+            assertUpdate("ALTER TABLE " + source.getName() + " ADD COLUMN a_struct.a_sub_struct_2 ROW(z BIGINT)");
+            assertUpdate(
+                    "INSERT INTO " + source.getName() +
+                            " SELECT CAST(ROW(1, ROW(2, 3), ROW(4)) AS ROW(foo BIGINT, a_sub_struct ROW(x BIGINT, y BIGINT), a_sub_struct_2 ROW(z BIGINT))) AS a_struct",
+                    1);
+            assertUpdate("CREATE TABLE " + targetTable + " WITH (format = 'PARQUET') AS SELECT * FROM " + source.getName(), 2);
+            try {
+                assertThat(query("SELECT a_struct FROM " + targetTable))
+                        .matches(
+                                """
+                                VALUES
+                                    ROW(CAST(ROW(1, ROW(2, 3), NULL) AS ROW(foo BIGINT, a_sub_struct ROW(x BIGINT, y BIGINT), a_sub_struct_2 ROW(z BIGINT)))),
+                                    ROW(CAST(ROW(1, ROW(2, 3), ROW(4)) AS ROW(foo BIGINT, a_sub_struct ROW(x BIGINT, y BIGINT), a_sub_struct_2 ROW(z BIGINT))))
+                                """);
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + targetTable);
+            }
+        }
     }
 
     @Override

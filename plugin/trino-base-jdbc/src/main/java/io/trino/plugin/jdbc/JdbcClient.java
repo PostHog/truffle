@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.jdbc;
 
+import com.google.common.collect.ImmutableMap;
 import io.trino.plugin.jdbc.JdbcProcedureHandle.ProcedureQuery;
 import io.trino.plugin.jdbc.expression.ParameterizedExpression;
 import io.trino.spi.TrinoException;
@@ -63,6 +64,11 @@ public interface JdbcClient
     Set<String> getSchemaNames(ConnectorSession session);
 
     List<SchemaTableName> getTableNames(ConnectorSession session, Optional<String> schema);
+
+    /**
+     * May return multiple handles with the same {@link SchemaTableName}, which callers must detect.
+     */
+    List<JdbcTableHandle> getAllTableHandles(ConnectorSession session, Optional<String> schema);
 
     Optional<JdbcTableHandle> getTableHandle(ConnectorSession session, SchemaTableName schemaTableName);
 
@@ -270,6 +276,14 @@ public interface JdbcClient
     String quoted(RemoteTableName remoteTableName);
 
     Map<String, Object> getTableProperties(ConnectorSession session, JdbcTableHandle tableHandle);
+
+    /**
+     * Returns the properties of the given columns, keyed by Trino column name. Columns without properties may be omitted.
+     */
+    default Map<String, Map<String, Object>> getColumnProperties(ConnectorSession session, JdbcTableHandle tableHandle, List<JdbcColumnHandle> columns)
+    {
+        return ImmutableMap.of();
+    }
 
     default Optional<TableScanRedirectApplicationResult> getTableScanRedirection(ConnectorSession session, JdbcTableHandle tableHandle)
     {

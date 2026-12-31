@@ -235,7 +235,11 @@ public class HoglakePageSink
                     fileSystem.newOutputFile(location).create(memoryContext),
                     schema.messageType(),
                     schema.primitiveTypes(),
-                    ParquetWriterOptions.builder().build(),
+                    ParquetWriterOptions.builder()
+                            .setNormalizeShreddedVariants(true)
+                            // Page indexes would change the files this connector stores
+                            .setPageIndexEnabled(false)
+                            .build(),
                     SNAPPY,
                     trinoVersion,
                     Optional.empty(),

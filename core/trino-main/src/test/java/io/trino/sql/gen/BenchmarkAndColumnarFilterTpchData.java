@@ -109,6 +109,8 @@ public class BenchmarkAndColumnarFilterTpchData
                         getCharVarcharCoercion(TEST_SESSION),
                         columnarEvaluationEnabled,
                         true,
+                        true,
+                        false,
                         Optional.of(filterExpression),
                         Optional.empty(),
                         projections,

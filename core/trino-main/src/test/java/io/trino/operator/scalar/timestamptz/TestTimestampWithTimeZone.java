@@ -581,6 +581,11 @@ public class TestTimestampWithTimeZone
         assertThat(assertions.expression("CAST(TIMESTAMP '2020-05-01 12:34:56.1234567890 Asia/Kathmandu' AS DATE)")).matches("DATE '2020-05-01'");
         assertThat(assertions.expression("CAST(TIMESTAMP '2020-05-01 12:34:56.12345678901 Asia/Kathmandu' AS DATE)")).matches("DATE '2020-05-01'");
         assertThat(assertions.expression("CAST(TIMESTAMP '2020-05-01 12:34:56.123456789012 Asia/Kathmandu' AS DATE)")).matches("DATE '2020-05-01'");
+
+        // A day before 1970 that starts in a gap: in Cairo, 1940-07-15 started at 01:00
+        assertThat(assertions.expression("CAST(TIMESTAMP '1940-07-15 01:30:00 Africa/Cairo' AS DATE)")).matches("DATE '1940-07-15'");
+        assertThat(assertions.expression("CAST(TIMESTAMP '1940-07-15 01:30:00.123456 Africa/Cairo' AS DATE)")).matches("DATE '1940-07-15'");
+        assertThat(assertions.expression("CAST(TIMESTAMP '1940-07-14 23:30:00 Africa/Cairo' AS DATE)")).matches("DATE '1940-07-14'");
     }
 
     @Test
@@ -2158,6 +2163,20 @@ public class TestTimestampWithTimeZone
         assertThat(assertions.expression("CAST(TIMESTAMP '1970-01-01 00:00:00.999999999999 UTC' AS TIMESTAMP(9) WITH TIME ZONE)")).matches("TIMESTAMP '1970-01-01 00:00:01.000000000 UTC'");
         assertThat(assertions.expression("CAST(TIMESTAMP '1970-01-01 00:00:00.999999999999 UTC' AS TIMESTAMP(10) WITH TIME ZONE)")).matches("TIMESTAMP '1970-01-01 00:00:01.0000000000 UTC'");
         assertThat(assertions.expression("CAST(TIMESTAMP '1970-01-01 00:00:00.999999999999 UTC' AS TIMESTAMP(11) WITH TIME ZONE)")).matches("TIMESTAMP '1970-01-01 00:00:01.00000000000 UTC'");
+    }
+
+    @Test
+    public void testRoundUpOverflow()
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '73326-09-11 20:14:45.247 UTC' AS TIMESTAMP(2) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: 2251799813685250");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '73326-09-11 20:14:45.2475 UTC' AS TIMESTAMP(3) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: 2251799813685248");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '73326-09-11 20:14:45.247999999999 UTC' AS TIMESTAMP(9) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: 2251799813685248");
     }
 
     @Test
