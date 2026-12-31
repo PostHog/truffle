@@ -63,6 +63,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.block.BlockAssertions.createBlockOfReals;
+import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRowBlock;
@@ -78,6 +79,12 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.RowType.rowType;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeType.TIME_NANOS;
+import static io.trino.spi.type.TimeType.TIME_PICOS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -186,6 +193,88 @@ public class TestDynamicPageFilter
                 TupleDomain.withColumnDomains(ImmutableMap.of(column, Domain.notNull(INTEGER))),
                 ImmutableMap.of(column, 0));
         verifySelectedPositions(filterPage(page, filterEvaluator), new int[] {0, 1, 3});
+    }
+
+    @Test
+    public void testManyRangesCollapseToSpan()
+    {
+        SourcePage page = SourcePage.create(new Page(createLongSequenceBlock(0, 100)));
+
+        FilterEvaluator filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(ranges(4), false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(
+                filterPage(page, filterEvaluator),
+                IntStream.range(0, 70).filter(position -> (position / 10) % 2 == 0).toArray());
+
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(ranges(5), false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(page, filterEvaluator), IntStream.range(0, 90).toArray());
+
+        // Single values share one in-list, so they do not count as ranges
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(ranges(4).union(ValueSet.of(BIGINT, 91L, 93L, 95L)), false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(
+                filterPage(page, filterEvaluator),
+                IntStream.concat(IntStream.range(0, 70).filter(position -> (position / 10) % 2 == 0), IntStream.of(91, 93, 95)).toArray());
+
+        SourcePage doublePage = SourcePage.create(new Page(createDoubleSequenceBlock(0, 100)));
+        ValueSet doubleRanges = ValueSet.ofRanges(IntStream.range(0, 5)
+                .mapToObj(index -> Range.range(DOUBLE, index * 20.0, true, index * 20.0 + 10, false))
+                .collect(toImmutableList()));
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(doubleRanges, false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(doublePage, filterEvaluator), IntStream.range(0, 90).toArray());
+
+        // A span unbounded on both ends keeps only the null handling of the domain
+        SourcePage nullablePage = SourcePage.create(new Page(createLongsBlock(-5L, null, 15L, 85L, null)));
+        ValueSet unboundedRanges = ranges(5).union(ValueSet.ofRanges(Range.lessThan(BIGINT, -10L), Range.greaterThan(BIGINT, 100L)));
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(unboundedRanges, false))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(nullablePage, filterEvaluator), new int[] {0, 2, 3});
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(unboundedRanges, true))),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(nullablePage, filterEvaluator), 5);
+    }
+
+    private static ValueSet ranges(int count)
+    {
+        return ValueSet.ofRanges(IntStream.range(0, count)
+                .mapToObj(index -> Range.range(BIGINT, index * 20L, true, index * 20L + 10, false))
+                .collect(toImmutableList()));
+    }
+
+    @Test
+    public void testExcludedValueFilter()
+    {
+        // An integer column joined to decimal ranges [1.0, 4.6] and [5.4, 9.0] gets this domain
+        Domain domain = Domain.create(
+                ValueSet.ofRanges(
+                        Range.range(INTEGER, 1L, true, 5L, false),
+                        Range.range(INTEGER, 5L, false, 9L, true)),
+                false);
+        FilterEvaluator filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, domain)),
+                ImmutableMap.of(COLUMN, 0));
+        SourcePage page = SourcePage.create(new Page(createTypedLongsBlock(INTEGER, 0L, 1L, 4L, 5L, 6L, null, 9L, 10L)));
+        verifySelectedPositions(filterPage(page, filterEvaluator), new int[] {1, 2, 4, 6});
+
+        // Two consecutive excluded values are optimized to a negated range
+        domain = Domain.create(
+                ValueSet.ofRanges(
+                        Range.range(INTEGER, 1L, true, 5L, false),
+                        Range.range(INTEGER, 5L, false, 6L, false),
+                        Range.range(INTEGER, 6L, false, 9L, true)),
+                false);
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, domain)),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(page, filterEvaluator), new int[] {1, 2, 6});
     }
 
     @Test
@@ -583,6 +672,21 @@ public class TestDynamicPageFilter
     }
 
     @Test
+    public void testConsecutiveValues()
+    {
+        for (Type type : ImmutableList.of(TINYINT, SMALLINT, INTEGER, BIGINT, DATE, TIME_PICOS, TIMESTAMP_MICROS, DecimalType.createDecimalType(10, 2))) {
+            assertGeneratedFromExpression(type, multipleValues(type, LongStream.range(0, 10).boxed().collect(toImmutableList())));
+        }
+        // consecutive values of these types differ by more than one in their long representation
+        List<Long> stepValues = LongStream.range(0, 10).map(value -> value * 1000).boxed().collect(toImmutableList());
+        assertThat(buildCounts(TIME_NANOS, multipleValues(TIME_NANOS, stepValues))).isEqualTo(new Counts(1, 0));
+        assertThat(buildCounts(TIMESTAMP_MILLIS, multipleValues(TIMESTAMP_MILLIS, stepValues))).isEqualTo(new Counts(1, 0));
+        DecimalType longDecimal = DecimalType.createDecimalType(30, 2);
+        assertThat(buildCounts(longDecimal, multipleValues(longDecimal, LongStream.range(0, 10).mapToObj(Int128::valueOf).collect(toImmutableList()))))
+                .isEqualTo(new Counts(1, 0));
+    }
+
+    @Test
     public void testExtremeBigintValues()
     {
         Random random = new Random(121314);
@@ -634,8 +738,8 @@ public class TestDynamicPageFilter
             continuous.add(i);
         }
         assertGeneratedFromExpression(BIGINT, Domain.create(ValueSet.copyOf(BIGINT, continuous), false));
-        // ranges
-        assertGeneratedFromExpression(BIGINT, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 1L, true, 100L, true)), false));
+        // both bounds of a range are one filter
+        assertThat(buildCounts(BIGINT, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 1L, true, 100L, true)), false))).isEqualTo(new Counts(0, 1));
         // floating point
         assertGeneratedFromExpression(DOUBLE, Domain.create(ValueSet.copyOf(DOUBLE, randomValues(DOUBLE, 100, random)), false));
         // all values but null

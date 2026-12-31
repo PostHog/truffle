@@ -18,31 +18,32 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.SetMultimap;
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ForwardingListenableFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.connector.CatalogHandle;
 import io.trino.exchange.SpoolingExchangeInput;
 import io.trino.execution.TableExecuteContext;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.scheduler.ExchangeSplitSource;
 import io.trino.execution.scheduler.faulttolerant.SplitAssigner.AssignmentResult;
 import io.trino.metadata.Split;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.QueryId;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeSourceHandle;
 import io.trino.spi.exchange.ExchangeSourceHandleSource;
+import io.trino.split.EmptySplit;
 import io.trino.split.RemoteSplit;
 import io.trino.split.SplitSource;
 import io.trino.split.SplitSource.SplitBatch;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 
-import java.io.Closeable;
-import java.io.IOException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -68,7 +69,7 @@ import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
 class EventDrivenTaskSource
-        implements Closeable
+        implements UncheckedCloseable
 {
     private final QueryId queryId;
     private final TableExecuteContextManager tableExecuteContextManager;
@@ -96,7 +97,7 @@ class EventDrivenTaskSource
     @GuardedBy("this")
     private boolean closed;
     @GuardedBy("this")
-    private final Closer closer = Closer.create();
+    private final UncheckedCloser closer = UncheckedCloser.create();
 
     EventDrivenTaskSource(
             QueryId queryId,
@@ -219,12 +220,7 @@ class EventDrivenTaskSource
             return;
         }
         closed = true;
-        try {
-            closer.close();
-        }
-        catch (IOException e) {
-            throw new RuntimeException(e);
-        }
+        closer.close();
     }
 
     public String getDebugInfo()
@@ -245,7 +241,7 @@ class EventDrivenTaskSource
     }
 
     private static class IdempotentSplitSource
-            implements Closeable
+            implements UncheckedCloseable
     {
         private final QueryId queryId;
         private final TableExecuteContextManager tableExecuteContextManager;
@@ -261,6 +257,8 @@ class EventDrivenTaskSource
         private boolean closed;
         @GuardedBy("this")
         private boolean finished;
+        @GuardedBy("this")
+        private boolean splitsProduced;
 
         private IdempotentSplitSource(
                 QueryId queryId,
@@ -313,10 +311,21 @@ class EventDrivenTaskSource
             splitSource.close();
         }
 
-        private synchronized void advance(boolean lastBatch)
+        private synchronized SplitBatch advance(SplitBatch splitBatch)
         {
-            finished = lastBatch;
+            checkState(!finished, "split source is already finished");
+            finished = splitBatch.isLastBatch();
             future = Optional.empty();
+            if (!splitBatch.getSplits().isEmpty()) {
+                splitsProduced = true;
+                return splitBatch;
+            }
+            if (splitBatch.isLastBatch() && !splitsProduced && sourceFragmentId.isEmpty()) {
+                // Run a driver so a () grouping set still emits its default row
+                CatalogHandle catalogHandle = splitSource.getCatalogHandle();
+                return new SplitBatch(ImmutableList.of(new Split(catalogHandle, new EmptySplit(catalogHandle))), true);
+            }
+            return splitBatch;
         }
 
         @Override
@@ -353,8 +362,7 @@ class EventDrivenTaskSource
 
             public SplitBatch getSplitBatchAndAdvance()
             {
-                advance(splitBatch.isLastBatch());
-                return splitBatch;
+                return advance(splitBatch);
             }
         }
     }

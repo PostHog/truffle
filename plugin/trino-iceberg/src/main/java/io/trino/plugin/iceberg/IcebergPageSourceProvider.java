@@ -15,11 +15,10 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.AbstractIterator;
-import com.google.common.collect.BiMap;
-import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.SetMultimap;
 import io.airlift.slice.Slice;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -33,17 +32,20 @@ import io.trino.orc.OrcCorruptionException;
 import io.trino.orc.OrcDataSource;
 import io.trino.orc.OrcDataSourceId;
 import io.trino.orc.OrcReader;
-import io.trino.orc.OrcReader.ProjectedLayout;
 import io.trino.orc.OrcReaderOptions;
 import io.trino.orc.OrcRecordReader;
 import io.trino.orc.TupleDomainOrcPredicate;
 import io.trino.orc.TupleDomainOrcPredicate.TupleDomainOrcPredicateBuilder;
+import io.trino.orc.metadata.OrcType.OrcTypeKind;
 import io.trino.parquet.Column;
 import io.trino.parquet.Field;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.ParquetVariantUtils.ShreddedColumn;
+import io.trino.parquet.VariantValueField;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
 import io.trino.parquet.crypto.DecryptionKeyRetriever;
@@ -51,15 +53,17 @@ import io.trino.parquet.crypto.FileDecryptionProperties;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
+import io.trino.plugin.hive.ChannelPageMemory.ChannelView;
+import io.trino.plugin.hive.PrunedPageSource;
 import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.orc.OrcPageSource;
 import io.trino.plugin.hive.parquet.ParquetPageSource;
 import io.trino.plugin.iceberg.IcebergParquetColumnIOConverter.FieldContext;
-import io.trino.plugin.iceberg.IcebergSplit.ParquetFileDecryptionData;
 import io.trino.plugin.iceberg.delete.CallerDrainedExecutor;
 import io.trino.plugin.iceberg.delete.DeleteFile;
 import io.trino.plugin.iceberg.delete.DeleteManager;
@@ -67,7 +71,9 @@ import io.trino.plugin.iceberg.delete.DeleteManager.DeleteLoadContext;
 import io.trino.plugin.iceberg.delete.DeleteManager.SerializedDeletionVector;
 import io.trino.plugin.iceberg.delete.DeletePageSourceProvider;
 import io.trino.plugin.iceberg.delete.DeletionVector;
+import io.trino.plugin.iceberg.encryption.DeletionVectorDecryptionData;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
+import io.trino.plugin.iceberg.encryption.ParquetFileDecryptionData;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIoFactory;
 import io.trino.plugin.iceberg.fileio.ForwardingInputFile;
 import io.trino.plugin.iceberg.system.files.FilesTablePageSource;
@@ -118,18 +124,20 @@ import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.avro.AvroSchemaUtil;
+import org.apache.iceberg.encryption.AesGcmInputFile;
 import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.IOUtil;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.mapping.MappedField;
 import org.apache.iceberg.mapping.MappedFields;
 import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.parquet.ParquetSchemaUtil;
-import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
-import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
@@ -140,13 +148,14 @@ import org.apache.parquet.schema.PrimitiveType;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.ByteBuffer;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -156,6 +165,7 @@ import java.util.function.Function;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -164,11 +174,12 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static com.google.common.collect.Maps.uniqueIndex;
+import static com.google.common.collect.ImmutableSetMultimap.toImmutableSetMultimap;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.geospatial.serde.JtsGeometrySerde.OGC_CRS84_SRID;
 import static io.trino.geospatial.serde.JtsGeometrySerde.wkbToEwkb;
 import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
@@ -176,14 +187,19 @@ import static io.trino.orc.OrcReader.INITIAL_BATCH_SIZE;
 import static io.trino.orc.OrcReader.fullyProjectedLayout;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
+import static io.trino.parquet.ParquetVariantUtils.findShreddedColumn;
+import static io.trino.parquet.ParquetVariantUtils.parseValueField;
+import static io.trino.parquet.ParquetVariantUtils.pruneVariantType;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
 import static io.trino.plugin.iceberg.GeoSpatialUtils.isGeospatialType;
+import static io.trino.plugin.iceberg.IcebergColumnHandle.mergeBaseColumns;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_CANNOT_OPEN_SPLIT;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_CURSOR_ERROR;
+import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
@@ -202,12 +218,12 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetSmallFi
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isOrcBloomFiltersEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isOrcNestedLazy;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetIgnoreStatistics;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetPrefetchEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetUseColumnIndex;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetVectorizedDecodingEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFromMetadata;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.useParquetBloomFilter;
 import static io.trino.plugin.iceberg.IcebergSplitSource.partitionMatchesPredicate;
-import static io.trino.plugin.iceberg.IcebergTypes.convertIcebergValueToTrino;
 import static io.trino.plugin.iceberg.IcebergUtil.deserializePartitionValue;
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnHandle;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionFieldValues;
@@ -230,25 +246,22 @@ import static java.lang.Math.addExact;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
+import static java.util.Collections.nCopies;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
 import static java.util.function.Predicate.not;
-import static java.util.stream.Collectors.groupingBy;
-import static java.util.stream.Collectors.mapping;
-import static java.util.stream.Collectors.toUnmodifiableList;
 import static org.apache.iceberg.FileContent.EQUALITY_DELETES;
 import static org.apache.iceberg.FileContent.POSITION_DELETES;
 import static org.apache.iceberg.MetadataColumns.ROW_POSITION;
 import static org.apache.iceberg.TableProperties.ENCRYPTION_TABLE_KEY;
+import static org.apache.iceberg.encryption.Ciphers.GCM_STREAM_MAGIC_STRING;
 import static org.joda.time.DateTimeZone.UTC;
 
 public class IcebergPageSourceProvider
         implements ConnectorPageSourceProvider
 {
-    private static final String AVRO_FIELD_ID = "field-id";
-
     // This is used whenever a query doesn't reference any data columns.
     // We need to limit the number of rows per page in case there are projections
     // in the query that can cause page sizes to explode. For example: SELECT rand() FROM some_table
@@ -271,6 +284,7 @@ public class IcebergPageSourceProvider
     private final Map<Integer, Function<PartitionData, PartitionKey>> partitionKeyFactories = new ConcurrentHashMap<>();
     private final Map<PartitionKey, DeleteManager> partitionedDeleteManagers = new ConcurrentHashMap<>();
     private final Executor deleteLoadingExecutor;
+    private final ParquetPrefetchLimiter parquetPrefetchLimiter;
 
     public IcebergPageSourceProvider(
             IcebergFileSystemFactory fileSystemFactory,
@@ -284,7 +298,8 @@ public class IcebergPageSourceProvider
             EncryptionManagerFactory encryptionManagerFactory,
             MemoryContext sharedMemoryContext,
             int domainCompactionThreshold,
-            Executor deleteLoadingExecutor)
+            Executor deleteLoadingExecutor,
+            ParquetPrefetchLimiter parquetPrefetchLimiter)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.fileIoFactory = requireNonNull(fileIoFactory, "fileIoFactory is null");
@@ -296,6 +311,7 @@ public class IcebergPageSourceProvider
         this.blocksHashFactory = requireNonNull(blocksHashFactory, "blocksHashFactory is null");
         this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
         this.deleteLoadingExecutor = requireNonNull(deleteLoadingExecutor, "deleteLoadingExecutor is null");
+        this.parquetPrefetchLimiter = requireNonNull(parquetPrefetchLimiter, "parquetPrefetchLimiter is null");
         this.providerMemoryContext = newAggregatedMemoryContext(requireNonNull(sharedMemoryContext, "sharedMemoryContext is null"));
         this.deleteFilterCacheMemoryContext = providerMemoryContext.newLocalMemoryContext("EqualityDeleteFilterCache");
         checkArgument(domainCompactionThreshold >= 1, "domainCompactionThreshold must be at least 1");
@@ -314,6 +330,9 @@ public class IcebergPageSourceProvider
             DynamicFilter dynamicFilter,
             MemoryContext memoryContext)
     {
+        if (connectorSplit instanceof IcebergMetadataAggregationSplit split) {
+            return createMetadataAggregationPageSource((IcebergMetadataAggregationTableHandle) connectorTable, split, columns, memoryContext);
+        }
         verify(connectorTableCredentials.isPresent(), "connectorTableCredentials is empty");
         IcebergTableCredentials icebergTableCredentials = connectorTableCredentials.map(IcebergTableCredentials.class::cast).get();
         if (connectorSplit instanceof FilesTableSplit filesTableSplit) {
@@ -353,6 +372,7 @@ public class IcebergPageSourceProvider
                 split.deletes(),
                 dynamicFilter,
                 tableHandle.getUnenforcedPredicate(),
+                tableHandle.getVariantPredicates(),
                 split.fileStatisticsDomain(),
                 split.path(),
                 split.start(),
@@ -365,7 +385,39 @@ public class IcebergPageSourceProvider
                 split.fileFirstRowId(),
                 tableHandle.getNameMappingJson().map(NameMappingParser::fromJson),
                 newAggregatedMemoryContext(memoryContext),
-                split.parquetFileDecryptionData());
+                split.parquetFileDecryptionData(),
+                Optional.of(memoryContext));
+    }
+
+    private static ConnectorPageSource createMetadataAggregationPageSource(
+            IcebergMetadataAggregationTableHandle table,
+            IcebergMetadataAggregationSplit split,
+            List<ColumnHandle> columns,
+            MemoryContext memoryContext)
+    {
+        List<List<Optional<String>>> rows = split.rows();
+        Block[] blocks = new Block[columns.size()];
+        for (int channel = 0; channel < columns.size(); channel++) {
+            IcebergColumnHandle column = (IcebergColumnHandle) columns.get(channel);
+            int index = table.columns().indexOf(column);
+            verify(index >= 0, "Column %s is not in %s", column, table);
+            Type type = column.getType();
+            BlockBuilder blockBuilder = type.createBlockBuilder(null, rows.size());
+            for (List<Optional<String>> row : rows) {
+                Object value = deserializePartitionValue(type, row.get(index).orElse(null), column.getName());
+                writeNativeValue(type, blockBuilder, value);
+            }
+            blocks[channel] = blockBuilder.build();
+        }
+        return new FixedPageSource(ImmutableList.of(new Page(rows.size(), blocks)), memoryContext)
+        {
+            // The rows come from the manifests read during planning, so no input bytes are consumed
+            @Override
+            public long getCompletedBytes()
+            {
+                return 0;
+            }
+        };
     }
 
     public ConnectorPageSource createPageSource(
@@ -377,6 +429,7 @@ public class IcebergPageSourceProvider
             List<DeleteFile> deletes,
             DynamicFilter dynamicFilter,
             TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            Set<VariantPredicate> variantPredicates,
             TupleDomain<IcebergColumnHandle> fileStatisticsDomain,
             String path,
             long start,
@@ -390,6 +443,59 @@ public class IcebergPageSourceProvider
             Optional<NameMapping> nameMapping,
             AggregatedMemoryContext memoryContext,
             Optional<ParquetFileDecryptionData> parquetFileDecryptionData)
+    {
+        // Other callers do not account the split, so their readers report no page coverage, and they keep their reader lifecycle
+        return createPageSource(
+                session,
+                icebergColumns,
+                tableSchema,
+                partitionSpec,
+                partitionData,
+                deletes,
+                dynamicFilter,
+                unenforcedPredicate,
+                variantPredicates,
+                fileStatisticsDomain,
+                path,
+                start,
+                length,
+                fileSize,
+                fileRecordCount,
+                fileFormat,
+                tableCredentials,
+                dataSequenceNumber,
+                fileFirstRowId,
+                nameMapping,
+                memoryContext,
+                parquetFileDecryptionData,
+                Optional.empty());
+    }
+
+    /// The memory context must report to the split memory context, when there is one.
+    private ConnectorPageSource createPageSource(
+            ConnectorSession session,
+            List<IcebergColumnHandle> icebergColumns,
+            Schema tableSchema,
+            PartitionSpec partitionSpec,
+            PartitionData partitionData,
+            List<DeleteFile> deletes,
+            DynamicFilter dynamicFilter,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            Set<VariantPredicate> variantPredicates,
+            TupleDomain<IcebergColumnHandle> fileStatisticsDomain,
+            String path,
+            long start,
+            long length,
+            long fileSize,
+            long fileRecordCount,
+            IcebergFileFormat fileFormat,
+            IcebergTableCredentials tableCredentials,
+            OptionalLong dataSequenceNumber,
+            OptionalLong fileFirstRowId,
+            Optional<NameMapping> nameMapping,
+            AggregatedMemoryContext memoryContext,
+            Optional<ParquetFileDecryptionData> parquetFileDecryptionData,
+            Optional<MemoryContext> splitMemory)
     {
         Map<Integer, Optional<String>> partitionKeys = getPartitionKeys(partitionData, partitionSpec);
         // Only the $partition column and the partition fields projected out of it read the partition field values
@@ -429,9 +535,13 @@ public class IcebergPageSourceProvider
             throw new UncheckedIOException(e);
         }
 
-        List<IcebergColumnHandle> requiredColumns = new ArrayList<>(icebergColumns);
-
         Set<IcebergColumnHandle> deleteFilterRequiredColumns = requiredColumnsForDeletes(tableSchema, deletes);
+        List<IcebergColumnHandle> requiredColumns = new ArrayList<>();
+        for (IcebergColumnHandle column : icebergColumns) {
+            // An equality delete compares whole variants
+            boolean wholeVariant = !column.getVariantPaths().isEmpty() && deleteFilterRequiredColumns.stream().anyMatch(required -> required.getId() == column.getId());
+            requiredColumns.add(wholeVariant ? column.withoutVariantPaths() : column);
+        }
         // compare by field id not handle; IcebergColumnHandle can differ when fields have comments
         // skip metadata columns, as partition field ids can equal data column ids
         Set<Integer> projectedIds = icebergColumns.stream()
@@ -443,6 +553,7 @@ public class IcebergPageSourceProvider
                 .forEach(requiredColumns::add);
 
         Optional<FileDecryptionProperties> parquetFileDecryptionProperties = createParquetFileDecryptionProperties(parquetFileDecryptionData, arePlaintextFilesAllowedForEncryptedTables(session));
+        AggregatedMemoryContext readerMemoryContext = memoryContext.newAggregatedMemoryContext();
         ReaderPageSourceWithRowPositions readerPageSourceWithRowPositions = createDataPageSource(
                 session,
                 inputFile,
@@ -456,15 +567,21 @@ public class IcebergPageSourceProvider
                 tableSchema,
                 requiredColumns,
                 effectivePredicate,
+                variantPredicates,
                 nameMapping,
                 partitionFieldValues,
                 partitionKeys,
                 dataSequenceNumber,
                 fileFirstRowId,
-                memoryContext.newAggregatedMemoryContext(),
-                parquetFileDecryptionProperties);
+                readerMemoryContext,
+                parquetFileDecryptionProperties,
+                splitMemory.orElse(MemoryContext.NO_LIMIT));
 
         ConnectorPageSource pageSource = readerPageSourceWithRowPositions.pageSource();
+        if (splitMemory.isPresent() && readerPageSourceWithRowPositions.allRowsPruned()) {
+            // The reader's context also holds the file the data source cached. The page source owns the input now.
+            return PrunedPageSource.finish(pageSource, readerMemoryContext);
+        }
 
         // No need to load deletes if empty or all data rows are pruned so no pages will be produced
         if (!deletes.isEmpty() && !readerPageSourceWithRowPositions.allRowsPruned()) {
@@ -483,7 +600,7 @@ public class IcebergPageSourceProvider
                             readerPageSourceWithRowPositions.startRowPosition(),
                             readerPageSourceWithRowPositions.endRowPosition(),
                             new DeleteLoadContext(
-                                    deleteFile -> readDeletionVector(fileSystem, deleteFile, memoryContext),
+                                    deleteFile -> readDeletionVector(fileSystem, deleteFile, memoryContext, arePlaintextFilesAllowedForEncryptedTables(session)),
                                     deletePageSourceProvider(session, fileSystem, memoryContext::newAggregatedMemoryContext),
                                     // Equality delete loads are shared across splits and can outlive the split that started them,
                                     // so the page source is accounted to providerMemoryContext rather than the split's memoryContext
@@ -602,13 +719,42 @@ public class IcebergPageSourceProvider
         return requiredColumns.build();
     }
 
-    private static SerializedDeletionVector readDeletionVector(TrinoFileSystem fileSystem, DeleteFile delete, AggregatedMemoryContext memoryContext)
+    private static SerializedDeletionVector readDeletionVector(TrinoFileSystem fileSystem, DeleteFile delete, AggregatedMemoryContext memoryContext, boolean plaintextFilesAllowed)
     {
         verify(delete.isDeletionVector(), "Not a deletion vector: %s", delete);
         TrinoInputFile trinoInputFile = fileSystem.newInputFile(Location.of(delete.path()), delete.fileSizeInBytes());
         Slice slice;
-        try (TrinoInput trinoInput = trinoInputFile.newInput()) {
-            slice = trinoInput.readFully(delete.contentOffset().orElseThrow(), toIntExact(delete.contentSizeInBytes().orElseThrow()));
+        try {
+            long contentOffset = delete.contentOffset().orElseThrow();
+            int contentSize = toIntExact(delete.contentSizeInBytes().orElseThrow());
+            Optional<DeletionVectorDecryptionData> decryptionData = delete.fileDecryptionData().map(DeletionVectorDecryptionData.class::cast);
+            if (decryptionData.isPresent() && (!plaintextFilesAllowed || isAesGcmStream(trinoInputFile))) {
+                // Encrypted Puffin files are AES-GCM streams, and the content offset refers to the
+                // decrypted stream
+                AesGcmInputFile inputFile = new AesGcmInputFile(
+                        new ForwardingInputFile(trinoInputFile),
+                        decryptionData.get().fileEncryptionKey(),
+                        decryptionData.get().fileAadPrefix(),
+                        decryptionData.get().fileLength());
+                try (SeekableInputStream inputStream = inputFile.newStream()) {
+                    inputStream.seek(contentOffset);
+                    byte[] content = new byte[contentSize];
+                    IOUtil.readFully(inputStream, content, 0, contentSize);
+                    slice = wrappedBuffer(content);
+                }
+                catch (RuntimeException e) {
+                    // Iceberg reports a failed AES-GCM tag check as a RuntimeException
+                    if (e.getCause() instanceof GeneralSecurityException) {
+                        throw new TrinoException(ICEBERG_BAD_DATA, "Failed to decrypt deletion vector file: " + delete.path(), e);
+                    }
+                    throw e;
+                }
+            }
+            else {
+                try (TrinoInput trinoInput = trinoInputFile.newInput()) {
+                    slice = trinoInput.readFully(contentOffset, contentSize);
+                }
+            }
         }
         catch (IOException e) {
             throw new TrinoException(ICEBERG_CANNOT_OPEN_SPLIT, "Failed to read deletion vector file: " + delete.path(), e);
@@ -617,6 +763,19 @@ public class IcebergPageSourceProvider
         LocalMemoryContext readBufferMemoryContext = memoryContext.newLocalMemoryContext(DeletionVector.class.getSimpleName());
         readBufferMemoryContext.setBytes(slice.length());
         return new SerializedDeletionVector(slice, readBufferMemoryContext::close);
+    }
+
+    /**
+     * Checks for the magic that starts an AES-GCM stream, which tells an encrypted Puffin file
+     * from a plaintext one.
+     */
+    private static boolean isAesGcmStream(TrinoInputFile inputFile)
+            throws IOException
+    {
+        Slice magic = utf8Slice(GCM_STREAM_MAGIC_STRING);
+        try (TrinoInput trinoInput = inputFile.newInput()) {
+            return trinoInput.readFully(0, magic.length()).equals(magic);
+        }
     }
 
     private DeletePageSourceProvider deletePageSourceProvider(ConnectorSession session, TrinoFileSystem fileSystem, Supplier<AggregatedMemoryContext> memoryContext)
@@ -645,13 +804,15 @@ public class IcebergPageSourceProvider
                 schemaFromHandles(columns),
                 columns,
                 tupleDomain,
+                ImmutableSet.of(),
                 Optional.empty(),
                 ImmutableMap.of(),
                 ImmutableMap.of(),
                 OptionalLong.empty(),
                 OptionalLong.empty(),
                 memoryContext,
-                createParquetFileDecryptionProperties(delete.parquetFileDecryptionData(), arePlaintextFilesAllowedForEncryptedTables(session)))
+                createParquetFileDecryptionProperties(delete.fileDecryptionData().map(ParquetFileDecryptionData.class::cast), arePlaintextFilesAllowedForEncryptedTables(session)),
+                MemoryContext.NO_LIMIT)
                 .pageSource();
     }
 
@@ -668,13 +829,15 @@ public class IcebergPageSourceProvider
             Schema fileSchema,
             List<IcebergColumnHandle> dataColumns,
             TupleDomain<IcebergColumnHandle> predicate,
+            Set<VariantPredicate> variantPredicates,
             Optional<NameMapping> nameMapping,
             Map<Integer, Object> partitionFieldValues,
             Map<Integer, Optional<String>> partitionKeys,
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            MemoryContext splitMemory)
     {
         return switch (fileFormat) {
             case ORC -> createOrcPageSource(
@@ -709,7 +872,9 @@ public class IcebergPageSourceProvider
                     fileSchema,
                     dataColumns,
                     withSessionParquetReaderOptions(parquetReaderOptions, session),
+                    parquetPrefetchLimiter,
                     predicate,
+                    variantPredicates,
                     domainCompactionThreshold,
                     fileFormatDataSourceStats,
                     parquetFooterCache,
@@ -719,7 +884,8 @@ public class IcebergPageSourceProvider
                     dataSequenceNumber,
                     fileFirstRowId,
                     memoryContext,
-                    parquetFileDecryptionProperties);
+                    parquetFileDecryptionProperties,
+                    splitMemory);
             case AVRO -> createAvroPageSource(
                     inputFile,
                     start,
@@ -831,139 +997,52 @@ public class IcebergPageSourceProvider
                     .setDomainCompactionThreshold(domainCompactionThreshold);
             Map<IcebergColumnHandle, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
                     .orElseThrow(() -> new IllegalArgumentException("Effective predicate is none"));
-            for (IcebergColumnHandle column : columns) {
-                for (Entry<IcebergColumnHandle, Domain> domainEntry : effectivePredicateDomains.entrySet()) {
-                    IcebergColumnHandle predicateColumn = domainEntry.getKey();
-                    OrcColumn predicateOrcColumn = fileColumnsByIcebergId.get(predicateColumn.getId());
-                    if (predicateOrcColumn != null && column.getBaseColumnIdentity().equals(predicateColumn.getBaseColumnIdentity())) {
-                        predicateBuilder.addColumn(predicateOrcColumn.getColumnId(), domainEntry.getValue());
-                    }
+            Map<Integer, IcebergColumnHandle> mergedBaseColumns = mergeBaseColumns(columns);
+            for (Entry<IcebergColumnHandle, Domain> domainEntry : effectivePredicateDomains.entrySet()) {
+                IcebergColumnHandle predicateColumn = domainEntry.getKey();
+                OrcColumn predicateOrcColumn = fileColumnsByIcebergId.get(predicateColumn.getId());
+                if (predicateOrcColumn != null && mergedBaseColumns.containsKey(predicateColumn.getBaseColumnId())) {
+                    predicateBuilder.addColumn(predicateOrcColumn.getColumnId(), domainEntry.getValue());
                 }
             }
-
-            Map<Integer, List<List<Integer>>> projectionsByFieldId = columns.stream()
-                    .collect(groupingBy(
-                            column -> column.getBaseColumnIdentity().getId(),
-                            mapping(IcebergColumnHandle::getPath, toUnmodifiableList())));
 
             List<IcebergColumnHandle> baseColumns = new ArrayList<>(columns.size());
-            Map<Integer, Integer> baseColumnIdToOrdinal = new HashMap<>();
             List<OrcColumn> fileReadColumns = new ArrayList<>(columns.size());
             List<Type> fileReadTypes = new ArrayList<>(columns.size());
-            List<ProjectedLayout> projectedLayouts = new ArrayList<>(columns.size());
-            TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
-            boolean appendRowNumberColumn = false;
-
-            for (IcebergColumnHandle column : columns) {
-                if (column.isIsDeletedColumn()) {
-                    transforms.constantValue(writeNativeValue(BOOLEAN, false));
-                }
-                else if (!column.isMetadataColumn() && partitionKeys.containsKey(column.getId())) {
-                    Type trinoType = column.getType();
-                    transforms.constantValue(writeNativeValue(
-                            trinoType,
-                            deserializePartitionValue(trinoType, partitionKeys.get(column.getId()).orElse(null), column.getName())));
-                }
-                else if (column.isPartitionColumn()) {
-                    transforms.constantValue(writeNativeValue(column.getType(), getPartitionRow(IcebergPartitionColumn.fromColumnHandle(column), partitionFieldValues)));
-                }
-                else if (column.isPartitionField()) {
-                    transforms.constantValue(writeNativeValue(column.getType(), partitionFieldValues.get(column.getId())));
-                }
-                else if (column.isPathColumn()) {
-                    transforms.constantValue(writeNativeValue(FILE_PATH.getType(), utf8Slice(inputFile.location().toString())));
-                }
-                else if (column.isFileModifiedTimeColumn()) {
-                    transforms.constantValue(writeNativeValue(FILE_MODIFIED_TIME.getType(), packDateTimeWithZone(inputFile.lastModified().toEpochMilli(), UTC_KEY)));
-                }
-                else if (column.isMergeRowIdColumn()) {
-                    appendRowNumberColumn = true;
-                    Integer sourceRowIdOrdinal = baseColumnIdToOrdinal.get(IcebergMetadataColumn.ROW_ID.getId());
-                    if (sourceRowIdOrdinal == null && fileColumnsByIcebergId.containsKey(IcebergMetadataColumn.ROW_ID.getId())) {
-                        IcebergColumnHandle rowIdColumn = IcebergColumnHandle.rowIdColumnHandle();
-                        sourceRowIdOrdinal = baseColumns.size();
-                        baseColumns.add(rowIdColumn);
-                        baseColumnIdToOrdinal.put(rowIdColumn.getId(), sourceRowIdOrdinal);
-
-                        OrcColumn orcBaseColumn = requireNonNull(fileColumnsByIcebergId.get(rowIdColumn.getId()));
-                        fileReadColumns.add(orcBaseColumn);
-                        fileReadTypes.add(getOrcReadType(rowIdColumn.getType(), typeManager));
-                        projectedLayouts.add(IcebergOrcProjectedLayout.createProjectedLayout(
-                                orcBaseColumn,
-                                projectionsByFieldId.getOrDefault(rowIdColumn.getId(), ImmutableList.of())));
-                    }
-                    transforms.transform(MergeRowIdTransform.create(
-                            utf8Slice(inputFile.location().toString()),
-                            partitionSpecId,
-                            utf8Slice(partitionData),
-                            fileFirstRowId,
-                            sourceRowIdOrdinal,
-                            fileRecordCount,
-                            fileSize,
-                            ORC));
-                }
-                else if (column.isRowPositionColumn()) {
-                    appendRowNumberColumn = true;
-                    transforms.transform(new GetRowPositionFromSource());
-                }
-                else if (!fileColumnsByIcebergId.containsKey(column.getBaseColumnIdentity().getId())) {
-                    if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
-                        appendRowNumberColumn = true;
-                        transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
-                    }
-                    else if (column.isLastUpdatedSequenceNumberColumn()) {
-                        transforms.constantValue(writeNativeValue(column.getType(), dataSequenceNumber.orElseThrow(() ->
-                                new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber"))));
-                    }
-                    else {
-                        Object initialDefault = getInitialDefault(tableSchema, column.getBaseColumnIdentity().getId());
-                        transforms.constantValue(writeNativeValue(column.getType(), initialDefault));
-                    }
-                }
-                else {
-                    IcebergColumnHandle baseColumn = column.getBaseColumn();
-                    Integer ordinal = baseColumnIdToOrdinal.get(baseColumn.getId());
-                    if (ordinal == null) {
-                        ordinal = baseColumns.size();
+            ColumnTransforms columnTransforms = buildColumnTransforms(
+                    inputFile,
+                    fileSize,
+                    fileRecordCount,
+                    partitionSpecId,
+                    partitionData,
+                    ORC,
+                    tableSchema,
+                    columns,
+                    partitionFieldValues,
+                    partitionKeys,
+                    dataSequenceNumber,
+                    fileFirstRowId,
+                    fileColumnsByIcebergId.keySet(),
+                    column -> mergedBaseColumns.get(column.getBaseColumnId()),
+                    baseColumn -> {
                         baseColumns.add(baseColumn);
-                        baseColumnIdToOrdinal.put(baseColumn.getId(), ordinal);
+                        fileReadColumns.add(requireNonNull(fileColumnsByIcebergId.get(baseColumn.getId())));
+                        fileReadTypes.add(getFileReadType(baseColumn.getType(), typeManager));
+                        return true;
+                    });
 
-                        OrcColumn orcBaseColumn = requireNonNull(fileColumnsByIcebergId.get(baseColumn.getId()));
-                        fileReadColumns.add(orcBaseColumn);
-                        fileReadTypes.add(getOrcReadType(baseColumn.getType(), typeManager));
-                        projectedLayouts.add(IcebergOrcProjectedLayout.createProjectedLayout(
-                                orcBaseColumn,
-                                projectionsByFieldId.get(baseColumn.getId())));
-                    }
-
-                    if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
-                        appendRowNumberColumn = true;
-                        transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), ordinal));
-                    }
-                    else if (column.isLastUpdatedSequenceNumberColumn()) {
-                        transforms.transform(new DataSequenceNumberTransform(dataSequenceNumber.orElseThrow(() ->
-                                new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber")), ordinal));
-                    }
-                    else if (column.isBaseColumn()) {
-                        transforms.column(ordinal, getSridInjectionTransform(column, tableSchema));
-                    }
-                    else {
-                        transforms.dereferenceField(
-                                ImmutableList.<Integer>builder()
-                                        .add(ordinal)
-                                        .addAll(applyProjection(column, baseColumn))
-                                        .build(),
-                                getSridInjectionTransform(column, tableSchema));
-                    }
-                }
+            for (int i = 0; i < baseColumns.size(); i++) {
+                IcebergColumnHandle baseColumn = baseColumns.get(i);
+                verifyMapKeyFieldIds(baseColumn.getColumnIdentity(), fileReadColumns.get(i), false, baseColumn.getName(), inputFile.location());
             }
 
+            IcebergInitialDefaultPlan defaults = IcebergInitialDefaultPlan.create(tableSchema, columns, mergedBaseColumns, fileColumnsByIcebergId.keySet());
             OrcDataSourceId orcDataSourceId = orcDataSource.getId();
             OrcRecordReader recordReader = reader.createRecordReader(
                     fileReadColumns,
                     fileReadTypes,
-                    projectedLayouts,
-                    appendRowNumberColumn,
+                    nCopies(fileReadColumns.size(), fullyProjectedLayout()),
+                    columnTransforms.appendRowNumberColumn(),
                     predicateBuilder.build(),
                     start,
                     length,
@@ -982,7 +1061,7 @@ public class IcebergPageSourceProvider
                     stats,
                     reader.getCompressionKind());
 
-            pageSource = transforms.build(pageSource);
+            pageSource = columnTransforms.transforms().build(defaults.apply(pageSource, columnTransforms.baseColumnIdToOrdinal(), columnTransforms.appendRowNumberColumn()));
 
             return new ReaderPageSourceWithRowPositions(
                     pageSource,
@@ -1032,34 +1111,52 @@ public class IcebergPageSourceProvider
         return dereferenceChain.build();
     }
 
+    // Walks the fields the read reaches, matching struct fields by ID as IdBasedFieldMapper does.
+    // A struct field without a match reads as missing, which a map key cannot be.
+    private static void verifyMapKeyFieldIds(ColumnIdentity columnIdentity, OrcColumn column, boolean inMapKey, String columnName, Location location)
+    {
+        OrcTypeKind kind = column.getColumnType().getOrcTypeKind();
+        switch (columnIdentity.getTypeCategory()) {
+            case PRIMITIVE -> {}
+            case STRUCT -> {
+                if (kind != OrcTypeKind.STRUCT) {
+                    return;
+                }
+                Map<Integer, OrcColumn> fileFields = ImmutableMap.of();
+                if (column.getAttributes().containsKey(ORC_ICEBERG_ID_KEY)) {
+                    fileFields = column.getNestedColumns().stream()
+                            .filter(nestedColumn -> nestedColumn.getAttributes().containsKey(ORC_ICEBERG_ID_KEY))
+                            .collect(toImmutableMap(IcebergPageSourceProvider::getIcebergFieldId, identity()));
+                }
+                for (ColumnIdentity field : columnIdentity.getChildren()) {
+                    OrcColumn fileField = fileFields.get(field.getId());
+                    if (fileField != null) {
+                        verifyMapKeyFieldIds(field, fileField, inMapKey, columnName, location);
+                    }
+                    else if (inMapKey) {
+                        throw new TrinoException(ICEBERG_INVALID_METADATA, "Map key of column %s in file %s has fields without an Iceberg field ID, such as fields the name mapping does not list".formatted(columnName, location));
+                    }
+                }
+            }
+            case ARRAY -> {
+                if (kind == OrcTypeKind.LIST) {
+                    verifyMapKeyFieldIds(columnIdentity.getChildren().getFirst(), column.getNestedColumns().getFirst(), inMapKey, columnName, location);
+                }
+            }
+            case MAP -> {
+                if (kind == OrcTypeKind.MAP) {
+                    verifyMapKeyFieldIds(columnIdentity.getChildren().get(0), column.getNestedColumns().get(0), true, columnName, location);
+                    verifyMapKeyFieldIds(columnIdentity.getChildren().get(1), column.getNestedColumns().get(1), inMapKey, columnName, location);
+                }
+            }
+        }
+    }
+
     private static Integer getIcebergFieldId(OrcColumn column)
     {
         String icebergId = column.getAttributes().get(ORC_ICEBERG_ID_KEY);
         verify(icebergId != null, "column %s does not have %s property", column, ORC_ICEBERG_ID_KEY);
         return Integer.valueOf(icebergId);
-    }
-
-    private static Type getOrcReadType(Type columnType, TypeManager typeManager)
-    {
-        if (columnType instanceof ArrayType arrayType) {
-            return new ArrayType(getOrcReadType(arrayType.getElementType(), typeManager));
-        }
-        if (columnType instanceof MapType mapType) {
-            Type keyType = getOrcReadType(mapType.getKeyType(), typeManager);
-            Type valueType = getOrcReadType(mapType.getValueType(), typeManager);
-            return new MapType(keyType, valueType, typeManager.getTypeOperators());
-        }
-        if (columnType instanceof RowType rowType) {
-            return RowType.from(rowType.getFields().stream()
-                    .map(field -> new RowType.Field(field.getName(), getOrcReadType(field.getType(), typeManager)))
-                    .collect(toImmutableList()));
-        }
-        // Geometry/Geography are stored as binary, read as varbinary then transform
-        if (isGeospatialType(columnType)) {
-            return VARBINARY;
-        }
-
-        return columnType;
     }
 
     /**
@@ -1097,11 +1194,6 @@ public class IcebergPageSourceProvider
 
             ImmutableMap.Builder<Integer, Map<String, Integer>> mapping = ImmutableMap.builder();
             for (IcebergColumnHandle column : columns) {
-                if (column.isMergeRowIdColumn()) {
-                    // The merge $row_id column contains fields which should not be accounted for in the mapping.
-                    continue;
-                }
-
                 // Recursively compute subfield name to id mapping for every column
                 populateMapping(column.getColumnIdentity(), mapping);
             }
@@ -1112,9 +1204,15 @@ public class IcebergPageSourceProvider
         @Override
         public OrcReader.FieldMapper create(OrcColumn column)
         {
-            Map<Integer, OrcColumn> nestedColumns = uniqueIndex(
-                    column.getNestedColumns(),
-                    IcebergPageSourceProvider::getIcebergFieldId);
+            // A struct without an ID, such as a map value the name mapping does not list, has no fields to match
+            if (!column.getAttributes().containsKey(ORC_ICEBERG_ID_KEY)) {
+                return _ -> null;
+            }
+
+            // A nested column without an ID, such as one the name mapping does not list, cannot match
+            Map<Integer, OrcColumn> nestedColumns = column.getNestedColumns().stream()
+                    .filter(nestedColumn -> nestedColumn.getAttributes().containsKey(ORC_ICEBERG_ID_KEY))
+                    .collect(toImmutableMap(IcebergPageSourceProvider::getIcebergFieldId, identity()));
 
             int icebergId = getIcebergFieldId(column);
             return new IdBasedFieldMapper(nestedColumns, fieldNameToIdMappingForTableColumns.get(icebergId));
@@ -1170,7 +1268,9 @@ public class IcebergPageSourceProvider
             Schema tableSchema,
             List<IcebergColumnHandle> columns,
             ParquetReaderOptions options,
+            ParquetPrefetchLimiter prefetchLimiter,
             TupleDomain<IcebergColumnHandle> effectivePredicate,
+            Set<VariantPredicate> variantPredicates,
             int domainCompactionThreshold,
             FileFormatDataSourceStats fileFormatDataSourceStats,
             ParquetFooterCache parquetFooterCache,
@@ -1180,17 +1280,17 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            MemoryContext splitMemory)
     {
         ParquetDataSource dataSource = null;
         try {
-            dataSource = createDataSource(inputFile, OptionalLong.of(fileSize), options, memoryContext, fileFormatDataSourceStats);
+            dataSource = createDataSource(inputFile, OptionalLong.of(fileSize), options, memoryContext, fileFormatDataSourceStats, Optional.of(prefetchLimiter));
             ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), parquetFileDecryptionProperties, parquetFooterCache, new ParquetFooterCacheKey(inputFile.location().toString(), fileSize));
             FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
             MessageType fileSchema = fileMetaData.getSchema();
             if (nameMapping.isPresent() && !ParquetSchemaUtil.hasIds(fileSchema)) {
-                // NameMapping conversion is necessary because MetadataReader converts all column names to lowercase and NameMapping is case sensitive
-                fileSchema = ParquetSchemaUtil.applyNameMapping(fileSchema, convertToLowercase(nameMapping.get()));
+                fileSchema = ParquetSchemaUtil.applyNameMapping(fileSchema, convertToFileNames(nameMapping.get(), fileSchema));
             }
 
             // Mapping from Iceberg field ID to Parquet fields.
@@ -1206,128 +1306,57 @@ public class IcebergPageSourceProvider
                         .build();
             }
 
-            MessageType requestedSchema = getMessageType(columnsForRead, fileSchema.getName(), parquetIdToFieldName);
+            Set<VariantPredicate> usedVariantPredicates = options.isIgnoreStatistics() ? ImmutableSet.of() : variantPredicates;
+            Map<Integer, VariantValueField> variantFields = parseVariantFields(dataSource.getId(), columnsForRead, usedVariantPredicates, parquetIdToFieldName);
+            Map<Integer, IcebergColumnHandle> mergedBaseColumns = mergeBaseColumns(columns);
+            IcebergInitialDefaultPlan defaults = IcebergInitialDefaultPlan.create(tableSchema, columns, mergedBaseColumns, parquetIdToFieldName.keySet());
+            IcebergParquetProjection projection = IcebergParquetProjection.create(
+                    fileSchema.getName(),
+                    columnsForRead,
+                    pruneVariantTypes(columnsForRead, parquetIdToFieldName, variantFields),
+                    defaults.parentsWithDefaults());
+            MessageType requestedSchema = projection.requestedSchema();
+            Map<Integer, org.apache.parquet.schema.Type> presenceColumns = projection.presenceColumns();
             Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, requestedSchema);
             TupleDomain<ColumnDescriptor> parquetTupleDomain = options.isIgnoreStatistics() ? TupleDomain.all() : getParquetTupleDomain(descriptorsByPath, effectivePredicate);
-            TupleDomainParquetPredicate parquetPredicate = buildPredicate(requestedSchema, parquetTupleDomain, descriptorsByPath, UTC);
+            List<GuardedDomain> variantDomains = getVariantDomains(usedVariantPredicates, variantFields, descriptorsByPath, domainCompactionThreshold);
+            TupleDomainParquetPredicate parquetPredicate = buildPredicate(requestedSchema, parquetTupleDomain, variantDomains, descriptorsByPath, UTC);
 
             MessageColumnIO messageColumnIO = getColumnIO(fileSchema, requestedSchema);
 
-            Map<Integer, Integer> baseColumnIdToOrdinal = new HashMap<>();
-            TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
-            boolean appendRowNumberColumn = false;
-            int nextOrdinal = 0;
+            ParquetDataSourceId dataSourceId = dataSource.getId();
             ImmutableList.Builder<Column> parquetColumnFieldsBuilder = ImmutableList.builder();
-            for (IcebergColumnHandle column : columns) {
-                if (column.isIsDeletedColumn()) {
-                    transforms.constantValue(writeNativeValue(BOOLEAN, false));
-                }
-                else if (!column.isMetadataColumn() && partitionKeys.containsKey(column.getId())) {
-                    Type trinoType = column.getType();
-                    transforms.constantValue(writeNativeValue(
-                            trinoType,
-                            deserializePartitionValue(trinoType, partitionKeys.get(column.getId()).orElse(null), column.getName())));
-                }
-                else if (column.isPartitionColumn()) {
-                    transforms.constantValue(writeNativeValue(column.getType(), getPartitionRow(IcebergPartitionColumn.fromColumnHandle(column), partitionFieldValues)));
-                }
-                else if (column.isPartitionField()) {
-                    transforms.constantValue(writeNativeValue(column.getType(), partitionFieldValues.get(column.getId())));
-                }
-                else if (column.isPathColumn()) {
-                    transforms.constantValue(writeNativeValue(FILE_PATH.getType(), utf8Slice(inputFile.location().toString())));
-                }
-                else if (column.isFileModifiedTimeColumn()) {
-                    transforms.constantValue(writeNativeValue(FILE_MODIFIED_TIME.getType(), packDateTimeWithZone(inputFile.lastModified().toEpochMilli(), UTC_KEY)));
-                }
-                else if (column.isMergeRowIdColumn()) {
-                    appendRowNumberColumn = true;
-                    Integer sourceRowIdOrdinal = baseColumnIdToOrdinal.get(IcebergMetadataColumn.ROW_ID.getId());
-                    if (sourceRowIdOrdinal == null && parquetIdToFieldName.containsKey(IcebergMetadataColumn.ROW_ID.getId())) {
-                        IcebergColumnHandle rowIdColumn = IcebergColumnHandle.rowIdColumnHandle();
-                        String parquetFieldName = requireNonNull(parquetIdToFieldName.get(rowIdColumn.getId())).getName();
-                        Optional<Field> field = IcebergParquetColumnIOConverter.constructField(
-                                new FieldContext(rowIdColumn.getType(), rowIdColumn.getColumnIdentity()),
-                                messageColumnIO.getChild(parquetFieldName));
-                        if (field.isPresent()) {
-                            sourceRowIdOrdinal = nextOrdinal;
-                            nextOrdinal++;
-                            baseColumnIdToOrdinal.put(rowIdColumn.getId(), sourceRowIdOrdinal);
-                            parquetColumnFieldsBuilder.add(new Column(parquetFieldName, field.get()));
-                        }
-                    }
-                    transforms.transform(MergeRowIdTransform.create(
-                            utf8Slice(inputFile.location().toString()),
-                            partitionSpecId,
-                            utf8Slice(partitionData),
-                            fileFirstRowId,
-                            sourceRowIdOrdinal,
-                            fileRecordCount,
-                            fileSize,
-                            PARQUET));
-                }
-                else if (column.isRowPositionColumn()) {
-                    appendRowNumberColumn = true;
-                    transforms.transform(new GetRowPositionFromSource());
-                }
-                else if (!parquetIdToFieldName.containsKey(column.getBaseColumn().getId())) {
-                    if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
-                        appendRowNumberColumn = true;
-                        transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
-                    }
-                    else if (column.isLastUpdatedSequenceNumberColumn()) {
-                        transforms.constantValue(writeNativeValue(column.getType(), dataSequenceNumber.orElseThrow(() ->
-                                new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber"))));
-                    }
-                    else {
-                        Object initialDefault = getInitialDefault(tableSchema, column.getBaseColumn().getId());
-                        transforms.constantValue(writeNativeValue(column.getType(), initialDefault));
-                    }
-                }
-                else {
-                    IcebergColumnHandle baseColumn = column.getBaseColumn();
-                    Integer ordinal = baseColumnIdToOrdinal.get(baseColumn.getId());
-                    if (ordinal == null) {
+            ColumnTransforms columnTransforms = buildColumnTransforms(
+                    inputFile,
+                    fileSize,
+                    fileRecordCount,
+                    partitionSpecId,
+                    partitionData,
+                    PARQUET,
+                    tableSchema,
+                    columns,
+                    partitionFieldValues,
+                    partitionKeys,
+                    dataSequenceNumber,
+                    fileFirstRowId,
+                    parquetIdToFieldName.keySet(),
+                    column -> mergedBaseColumns.get(column.getBaseColumnId()),
+                    baseColumn -> {
                         String parquetFieldName = requireNonNull(parquetIdToFieldName.get(baseColumn.getId())).getName();
 
                         // The top level columns are already mapped by name/id appropriately.
                         Optional<Field> field = IcebergParquetColumnIOConverter.constructField(
+                                dataSourceId,
                                 new FieldContext(baseColumn.getType(), baseColumn.getColumnIdentity()),
-                                messageColumnIO.getChild(parquetFieldName));
+                                messageColumnIO.getChild(parquetFieldName),
+                                presenceColumns);
                         if (field.isEmpty()) {
-                            // base column is missing so return initial-default or null
-                            Object initialDefault = getInitialDefault(tableSchema, baseColumn.getId());
-                            transforms.constantValue(writeNativeValue(column.getType(), initialDefault));
-                            continue;
+                            return false;
                         }
 
-                        ordinal = nextOrdinal;
-                        nextOrdinal++;
-                        baseColumnIdToOrdinal.put(baseColumn.getId(), ordinal);
-
                         parquetColumnFieldsBuilder.add(new Column(parquetFieldName, field.get()));
-                    }
-                    if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
-                        appendRowNumberColumn = true;
-                        transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), ordinal));
-                    }
-                    else if (column.isLastUpdatedSequenceNumberColumn()) {
-                        transforms.transform(new DataSequenceNumberTransform(dataSequenceNumber.orElseThrow(() ->
-                                new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber")), ordinal));
-                    }
-                    else if (column.isBaseColumn()) {
-                        transforms.column(ordinal, getSridInjectionTransform(column, tableSchema));
-                    }
-                    else {
-                        transforms.dereferenceField(
-                                ImmutableList.<Integer>builder()
-                                        .add(ordinal)
-                                        .addAll(applyProjection(column, baseColumn))
-                                        .build(),
-                                getSridInjectionTransform(column, tableSchema));
-                    }
-                }
-            }
+                        return true;
+                    });
 
             List<RowGroupInfo> rowGroups = getFilteredRowGroups(
                     start,
@@ -1341,23 +1370,22 @@ public class IcebergPageSourceProvider
                     domainCompactionThreshold,
                     options);
 
-            ParquetDataSourceId dataSourceId = dataSource.getId();
             ParquetReader parquetReader = new ParquetReader(
                     Optional.ofNullable(fileMetaData.getCreatedBy()),
                     parquetColumnFieldsBuilder.build(),
-                    appendRowNumberColumn,
+                    columnTransforms.appendRowNumberColumn(),
                     rowGroups,
                     dataSource,
                     UTC,
                     memoryContext,
                     options,
                     exception -> handleException(dataSourceId, exception),
-                    Optional.of(parquetPredicate),
+                    ImmutableList.of(parquetPredicate),
                     Optional.empty(),
                     parquetMetadata.getDecryptionContext());
 
-            ConnectorPageSource pageSource = new ParquetPageSource(parquetReader);
-            pageSource = transforms.build(pageSource);
+            ConnectorPageSource pageSource = new ParquetPageSource(parquetReader, splitMemory);
+            pageSource = columnTransforms.transforms().build(defaults.apply(pageSource, columnTransforms.baseColumnIdToOrdinal(), columnTransforms.appendRowNumberColumn()));
 
             OptionalLong startRowPosition = OptionalLong.empty();
             OptionalLong endRowPosition = OptionalLong.empty();
@@ -1462,15 +1490,44 @@ public class IcebergPageSourceProvider
         }
     }
 
-    private static MessageType getMessageType(List<IcebergColumnHandle> regularColumns, String fileSchemaName, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    /// Parses the types of the variant columns that are read for only some fields, or that have a predicate on a field. The result, by
+    /// column id, does not have a column with a type that is not valid. Reading such a column fails.
+    private static Map<Integer, VariantValueField> parseVariantFields(
+            ParquetDataSourceId dataSourceId,
+            List<IcebergColumnHandle> columns,
+            Set<VariantPredicate> predicates,
+            Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
     {
-        return projectSufficientColumns(regularColumns).stream()
-                .map(column -> getColumnType(column, parquetIdToField))
-                .filter(Optional::isPresent)
-                .map(Optional::get)
-                .map(type -> new MessageType(fileSchemaName, type))
-                .reduce(MessageType::union)
-                .orElse(new MessageType(fileSchemaName, ImmutableList.of()));
+        ImmutableMap.Builder<Integer, VariantValueField> variantFields = ImmutableMap.builder();
+        Stream.concat(
+                        columns.stream().filter(column -> !column.getVariantPaths().isEmpty()),
+                        predicates.stream().map(VariantPredicate::column))
+                .map(IcebergColumnHandle::getId)
+                .distinct()
+                .forEach(id -> {
+                    if (parquetIdToField.get(id) instanceof GroupType variantType) {
+                        parseValueField(dataSourceId, variantType).ifPresent(value -> variantFields.put(id, value));
+                    }
+                });
+        return variantFields.buildOrThrow();
+    }
+
+    /// Returns the types by column id, where a variant column that is read for only some fields has only the columns of these fields.
+    private static Map<Integer, org.apache.parquet.schema.Type> pruneVariantTypes(
+            List<IcebergColumnHandle> columns,
+            Map<Integer, org.apache.parquet.schema.Type> parquetIdToField,
+            Map<Integer, VariantValueField> variantFields)
+    {
+        Map<Integer, org.apache.parquet.schema.Type> prunedTypes = new HashMap<>(parquetIdToField);
+        for (IcebergColumnHandle column : columns) {
+            if (!column.getVariantPaths().isEmpty() && variantFields.containsKey(column.getId())) {
+                List<List<String>> paths = column.getVariantPaths().stream()
+                        .map(VariantPath::fieldNames)
+                        .collect(toImmutableList());
+                prunedTypes.put(column.getId(), pruneVariantType(parquetIdToField.get(column.getId()).asGroupType(), variantFields.get(column.getId()), paths));
+            }
+        }
+        return prunedTypes;
     }
 
     private static ReaderPageSourceWithRowPositions createAvroPageSource(
@@ -1492,124 +1549,38 @@ public class IcebergPageSourceProvider
             AggregatedMemoryContext memoryContext)
     {
         InputFile file = new ForwardingInputFile(inputFile);
-        OptionalLong fileModifiedTime = OptionalLong.empty();
-        try {
-            if (columns.stream().anyMatch(IcebergColumnHandle::isFileModifiedTimeColumn)) {
-                fileModifiedTime = OptionalLong.of(inputFile.lastModified().toEpochMilli());
-            }
-        }
-        catch (IOException | UncheckedIOException e) {
-            throw new TrinoException(ICEBERG_CANNOT_OPEN_SPLIT, e);
-        }
 
         // The column orders in the generated schema might be different from the original order
         try (DataFileStream<?> avroFileReader = new DataFileStream<>(file.newStream(), new GenericDatumReader<>())) {
             org.apache.avro.Schema avroSchema = avroFileReader.getSchema();
-            boolean applyNameMapping = nameMapping.isPresent() && avroSchema.getFields().stream().anyMatch(not(IcebergPageSourceProvider::hasId));
-            List<org.apache.avro.Schema.Field> fileFields = avroSchema.getFields().stream()
-                    .map(field -> hasId(field) ? field : setMissingFieldId(field, nameMapping.orElse(null), ImmutableList.of(field.name())))
-                    .collect(toImmutableList());
-
-            Map<Integer, org.apache.avro.Schema.Field> fileColumnsByIcebergId = mapIdsToAvroFields(fileFields);
+            boolean applyNameMapping = nameMapping.isPresent() && avroSchema.getFields().stream().anyMatch(not(AvroSchemaUtil::hasFieldId));
+            Set<Integer> fileColumnIds = avroFileFieldIds(avroSchema, nameMapping, inputFile.location());
 
             ImmutableList.Builder<String> columnNames = ImmutableList.builder();
             ImmutableList.Builder<Type> columnTypes = ImmutableList.builder();
-            TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
-            boolean appendRowNumberColumn = false;
-            Map<Integer, Integer> baseColumnIdToOrdinal = new HashMap<>();
-
-            int nextOrdinal = 0;
-            for (IcebergColumnHandle column : columns) {
-                if (!column.isMetadataColumn() && partitionKeys.containsKey(column.getId())) {
-                    Type trinoType = column.getType();
-                    transforms.constantValue(writeNativeValue(
-                            trinoType,
-                            deserializePartitionValue(trinoType, partitionKeys.get(column.getId()).orElse(null), column.getName())));
-                }
-                else if (column.isPartitionColumn()) {
-                    transforms.constantValue(writeNativeValue(column.getType(), getPartitionRow(IcebergPartitionColumn.fromColumnHandle(column), partitionFieldValues)));
-                }
-                else if (column.isPartitionField()) {
-                    transforms.constantValue(writeNativeValue(column.getType(), partitionFieldValues.get(column.getId())));
-                }
-                else if (column.isPathColumn()) {
-                    transforms.constantValue(writeNativeValue(FILE_PATH.getType(), utf8Slice(file.location())));
-                }
-                else if (column.isFileModifiedTimeColumn()) {
-                    transforms.constantValue(writeNativeValue(FILE_MODIFIED_TIME.getType(), packDateTimeWithZone(fileModifiedTime.orElseThrow(), UTC_KEY)));
-                }
-                else if (column.isMergeRowIdColumn()) {
-                    appendRowNumberColumn = true;
-                    Integer sourceRowIdOrdinal = baseColumnIdToOrdinal.get(IcebergMetadataColumn.ROW_ID.getId());
-                    if (sourceRowIdOrdinal == null && fileColumnsByIcebergId.containsKey(IcebergMetadataColumn.ROW_ID.getId())) {
-                        IcebergColumnHandle rowIdColumn = IcebergColumnHandle.rowIdColumnHandle();
-                        sourceRowIdOrdinal = nextOrdinal;
-                        nextOrdinal++;
-                        baseColumnIdToOrdinal.put(rowIdColumn.getId(), sourceRowIdOrdinal);
-                        columnNames.add(getAvroColumnName(rowIdColumn));
-                        columnTypes.add(rowIdColumn.getType());
-                    }
-                    transforms.transform(MergeRowIdTransform.create(
-                            utf8Slice(file.location()),
-                            partitionSpecId,
-                            utf8Slice(partitionData),
-                            fileFirstRowId,
-                            sourceRowIdOrdinal,
-                            fileRecordCount,
-                            fileSize,
-                            AVRO));
-                }
-                else if (column.isRowPositionColumn()) {
-                    appendRowNumberColumn = true;
-                    transforms.transform(new GetRowPositionFromSource());
-                }
-                else if (!fileColumnsByIcebergId.containsKey(column.getBaseColumn().getId())) {
-                    if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
-                        appendRowNumberColumn = true;
-                        transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
-                    }
-                    else if (column.isLastUpdatedSequenceNumberColumn()) {
-                        transforms.constantValue(writeNativeValue(column.getType(), dataSequenceNumber.orElseThrow(() ->
-                                new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber"))));
-                    }
-                    else {
-                        Object initialDefault = getInitialDefault(fileSchema, column.getBaseColumn().getId());
-                        transforms.constantValue(writeNativeValue(column.getType(), initialDefault));
-                    }
-                }
-                else {
-                    IcebergColumnHandle baseColumn = column.getBaseColumn();
-                    Integer ordinal = baseColumnIdToOrdinal.get(baseColumn.getId());
-                    if (ordinal == null) {
-                        ordinal = nextOrdinal;
-                        nextOrdinal++;
-                        baseColumnIdToOrdinal.put(baseColumn.getId(), ordinal);
-
+            Map<Integer, IcebergColumnHandle> baseColumnsById = new HashMap<>();
+            ColumnTransforms columnTransforms = buildColumnTransforms(
+                    inputFile,
+                    fileSize,
+                    fileRecordCount,
+                    partitionSpecId,
+                    partitionData,
+                    AVRO,
+                    fileSchema,
+                    columns,
+                    partitionFieldValues,
+                    partitionKeys,
+                    dataSequenceNumber,
+                    fileFirstRowId,
+                    fileColumnIds,
+                    column -> baseColumnsById.computeIfAbsent(
+                            column.getBaseColumnId(),
+                            _ -> avroBaseColumn(column, fileSchema, typeManager)),
+                    baseColumn -> {
                         columnNames.add(getAvroColumnName(baseColumn));
                         columnTypes.add(getFileReadType(baseColumn.getType(), typeManager));
-                    }
-
-                    if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
-                        appendRowNumberColumn = true;
-                        transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), ordinal));
-                    }
-                    else if (column.isLastUpdatedSequenceNumberColumn()) {
-                        transforms.transform(new DataSequenceNumberTransform(dataSequenceNumber.orElseThrow(() ->
-                                new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber")), ordinal));
-                    }
-                    else if (column.isBaseColumn()) {
-                        transforms.column(ordinal, getSridInjectionTransform(column, fileSchema));
-                    }
-                    else {
-                        transforms.dereferenceField(
-                                ImmutableList.<Integer>builder()
-                                        .add(ordinal)
-                                        .addAll(applyProjection(column, baseColumn))
-                                        .build(),
-                                getSridInjectionTransform(column, fileSchema));
-                    }
-                }
-            }
+                        return true;
+                    });
 
             ConnectorPageSource pageSource = new IcebergAvroPageSource(
                     file,
@@ -1617,13 +1588,16 @@ public class IcebergPageSourceProvider
                     length,
                     fileSchema,
                     applyNameMapping ? nameMapping : Optional.empty(),
+                    avroSchema.getFields().stream()
+                            .map(org.apache.avro.Schema.Field::name)
+                            .collect(toImmutableSet()),
                     columnNames.build(),
                     columnTypes.build(),
-                    appendRowNumberColumn,
+                    columnTransforms.appendRowNumberColumn(),
                     fileFirstRowId,
                     dataSequenceNumber,
                     memoryContext.newLocalMemoryContext(IcebergAvroPageSource.class.getSimpleName())::setBytes);
-            pageSource = transforms.build(pageSource);
+            pageSource = columnTransforms.transforms().build(pageSource);
 
             // Avro does not prune blocks, so its row positions are unknown rather than empty
             return new ReaderPageSourceWithRowPositions(
@@ -1632,14 +1606,154 @@ public class IcebergPageSourceProvider
                     OptionalLong.empty(),
                     false);
         }
-        catch (IOException | UncheckedIOException e) {
+        catch (IOException | UncheckedIOException | NotFoundException e) {
             throw new TrinoException(ICEBERG_CANNOT_OPEN_SPLIT, e);
         }
     }
 
-    private static boolean hasId(org.apache.avro.Schema.Field field)
+    @FunctionalInterface
+    private interface FileReadColumnAdder
     {
-        return AvroSchemaUtil.hasFieldId(field);
+        boolean add(IcebergColumnHandle column)
+                throws IOException;
+    }
+
+    private record ColumnTransforms(
+            TransformConnectorPageSource.Builder transforms,
+            Map<Integer, Integer> baseColumnIdToOrdinal,
+            boolean appendRowNumberColumn) {}
+
+    /**
+     * Builds the column transforms for a file reader.
+     * {@code addFileReadColumn} must append exactly one reader column when it returns {@code true}
+     * and none when it returns {@code false}.
+     */
+    private static ColumnTransforms buildColumnTransforms(
+            TrinoInputFile inputFile,
+            long fileSize,
+            long fileRecordCount,
+            int partitionSpecId,
+            String partitionData,
+            IcebergFileFormat fileFormat,
+            Schema tableSchema,
+            List<IcebergColumnHandle> columns,
+            Map<Integer, Object> partitionFieldValues,
+            Map<Integer, Optional<String>> partitionKeys,
+            OptionalLong dataSequenceNumber,
+            OptionalLong fileFirstRowId,
+            Set<Integer> fileColumnIds,
+            Function<IcebergColumnHandle, IcebergColumnHandle> baseColumnResolver,
+            FileReadColumnAdder addFileReadColumn)
+            throws IOException
+    {
+        Map<Integer, Integer> baseColumnIdToOrdinal = new HashMap<>();
+        TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
+        boolean appendRowNumberColumn = false;
+
+        for (IcebergColumnHandle column : columns) {
+            if (column.isIsDeletedColumn()) {
+                transforms.constantValue(writeNativeValue(BOOLEAN, false));
+            }
+            else if (!column.isMetadataColumn() && partitionKeys.containsKey(column.getId())) {
+                Type trinoType = column.getType();
+                transforms.constantValue(writeNativeValue(
+                        trinoType,
+                        deserializePartitionValue(trinoType, partitionKeys.get(column.getId()).orElse(null), column.getName())));
+            }
+            else if (column.isPartitionColumn()) {
+                transforms.constantValue(writeNativeValue(column.getType(), getPartitionRow(IcebergPartitionColumn.fromColumnHandle(column), partitionFieldValues)));
+            }
+            else if (column.isPartitionField()) {
+                transforms.constantValue(writeNativeValue(column.getType(), partitionFieldValues.get(column.getId())));
+            }
+            else if (column.isPathColumn()) {
+                transforms.constantValue(writeNativeValue(FILE_PATH.getType(), utf8Slice(inputFile.location().toString())));
+            }
+            else if (column.isFileModifiedTimeColumn()) {
+                transforms.constantValue(writeNativeValue(FILE_MODIFIED_TIME.getType(), packDateTimeWithZone(inputFile.lastModified().toEpochMilli(), UTC_KEY)));
+            }
+            else if (column.isMergeRowIdColumn()) {
+                appendRowNumberColumn = true;
+                Integer sourceRowIdOrdinal = baseColumnIdToOrdinal.get(IcebergMetadataColumn.ROW_ID.getId());
+                if (sourceRowIdOrdinal == null && fileColumnIds.contains(IcebergMetadataColumn.ROW_ID.getId())) {
+                    IcebergColumnHandle rowIdColumn = IcebergColumnHandle.rowIdColumnHandle();
+                    if (addFileReadColumn.add(rowIdColumn)) {
+                        sourceRowIdOrdinal = baseColumnIdToOrdinal.size();
+                        baseColumnIdToOrdinal.put(rowIdColumn.getId(), sourceRowIdOrdinal);
+                    }
+                }
+                transforms.transform(MergeRowIdTransform.create(
+                        utf8Slice(inputFile.location().toString()),
+                        partitionSpecId,
+                        utf8Slice(partitionData),
+                        fileFirstRowId,
+                        sourceRowIdOrdinal,
+                        fileRecordCount,
+                        fileSize,
+                        fileFormat));
+            }
+            else if (column.isRowPositionColumn()) {
+                appendRowNumberColumn = true;
+                transforms.transform(new GetRowPositionFromSource());
+            }
+            else if (!fileColumnIds.contains(column.getBaseColumnId())) {
+                if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
+                    appendRowNumberColumn = true;
+                    transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
+                }
+                else if (column.isLastUpdatedSequenceNumberColumn()) {
+                    transforms.constantValue(writeNativeValue(column.getType(), dataSequenceNumber.orElseThrow(() ->
+                            new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber"))));
+                }
+                else {
+                    transforms.constantValue(IcebergInitialDefaultPlan.missingColumn(tableSchema, column));
+                }
+            }
+            else {
+                IcebergColumnHandle baseColumn = baseColumnResolver.apply(column);
+                Integer ordinal = baseColumnIdToOrdinal.get(baseColumn.getId());
+                if (ordinal == null) {
+                    if (!addFileReadColumn.add(baseColumn)) {
+                        transforms.constantValue(IcebergInitialDefaultPlan.missingColumn(tableSchema, column));
+                        continue;
+                    }
+
+                    ordinal = baseColumnIdToOrdinal.size();
+                    baseColumnIdToOrdinal.put(baseColumn.getId(), ordinal);
+                }
+
+                if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
+                    appendRowNumberColumn = true;
+                    transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), ordinal));
+                }
+                else if (column.isLastUpdatedSequenceNumberColumn()) {
+                    transforms.transform(new DataSequenceNumberTransform(dataSequenceNumber.orElseThrow(() ->
+                            new TrinoException(ICEBERG_BAD_DATA, "Cannot read $last_updated_sequence_number metadata column: Iceberg manifest is missing dataSequenceNumber")), ordinal));
+                }
+                else if (column.isBaseColumn()) {
+                    transforms.column(ordinal, getSridInjectionTransform(column, tableSchema));
+                }
+                else {
+                    transforms.dereferenceField(
+                            ImmutableList.<Integer>builder()
+                                    .add(ordinal)
+                                    .addAll(applyProjection(column, baseColumn))
+                                    .build(),
+                            getSridInjectionTransform(column, tableSchema));
+                }
+            }
+        }
+
+        return new ColumnTransforms(transforms, ImmutableMap.copyOf(baseColumnIdToOrdinal), appendRowNumberColumn);
+    }
+
+    // Avro records map to row fields by position, so a projected column reads every field of the base column in the supplied read schema
+    private static IcebergColumnHandle avroBaseColumn(IcebergColumnHandle column, Schema readSchema, TypeManager typeManager)
+    {
+        if (column.isBaseColumn()) {
+            return column;
+        }
+        return getColumnHandle(readSchema.findField(column.getBaseColumnId()), typeManager);
     }
 
     private static String getAvroColumnName(IcebergColumnHandle column)
@@ -1653,203 +1767,62 @@ public class IcebergPageSourceProvider
         return column.getName();
     }
 
-    private static org.apache.avro.Schema.Field setMissingFieldId(org.apache.avro.Schema.Field field, @Nullable NameMapping nameMapping, List<String> qualifiedPath)
+    private static Set<Integer> avroFileFieldIds(org.apache.avro.Schema avroSchema, Optional<NameMapping> nameMapping, Location location)
     {
-        MappedField mappedField = nameMapping == null ? null : nameMapping.find(qualifiedPath);
-        Integer fieldId = null;
-        if (mappedField != null) {
-            fieldId = mappedField.id();
-        }
-        if (fieldId == null) {
-            // Name mapping does not include metadata columns; assign well-known IDs when these fields are present.
-            if (field.name().equals(MetadataColumns.ROW_ID.name())) {
-                fieldId = MetadataColumns.ROW_ID.fieldId();
-            }
-            else if (field.name().equals(MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name())) {
-                fieldId = MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.fieldId();
-            }
-        }
-
-        org.apache.avro.Schema schema = field.schema();
-        if (fieldId != null) {
-            field.addProp(AVRO_FIELD_ID, fieldId);
-        }
-
-        return new org.apache.avro.Schema.Field(field, schema);
-    }
-
-    private static Map<Integer, org.apache.avro.Schema.Field> mapIdsToAvroFields(List<org.apache.avro.Schema.Field> fields)
-    {
-        ImmutableMap.Builder<Integer, org.apache.avro.Schema.Field> fieldsById = ImmutableMap.builder();
-        for (org.apache.avro.Schema.Field field : fields) {
+        Set<Integer> fieldIds = new HashSet<>();
+        for (org.apache.avro.Schema.Field field : avroSchema.getFields()) {
+            Integer fieldId;
             if (AvroSchemaUtil.hasFieldId(field)) {
-                fieldsById.put(AvroSchemaUtil.getFieldId(field), field);
+                fieldId = AvroSchemaUtil.getFieldId(field);
+            }
+            else {
+                fieldId = nameMapping
+                        .map(mapping -> mapping.find(ImmutableList.of(field.name())))
+                        .map(MappedField::id)
+                        .orElse(null);
+                if (fieldId == null) {
+                    // Name mapping does not include metadata columns; assign well-known IDs when these fields are present.
+                    if (field.name().equals(MetadataColumns.ROW_ID.name())) {
+                        fieldId = MetadataColumns.ROW_ID.fieldId();
+                    }
+                    else if (field.name().equals(MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name())) {
+                        fieldId = MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.fieldId();
+                    }
+                }
+            }
+            if (fieldId != null && !fieldIds.add(fieldId)) {
+                throw new TrinoException(ICEBERG_BAD_DATA, "Duplicate Iceberg field ID %s for Avro field '%s' in file %s".formatted(fieldId, field.name(), location));
             }
         }
-        return fieldsById.buildOrThrow();
+        return ImmutableSet.copyOf(fieldIds);
     }
 
-    /**
-     * Create a new NameMapping with the same names but converted to lowercase.
-     *
-     * @param nameMapping The original NameMapping, potentially containing non-lowercase characters
-     */
-    private static NameMapping convertToLowercase(NameMapping nameMapping)
+    /// Creates a new NameMapping that finds the names in the file schema, because NameMapping is case sensitive.
+    ///
+    /// MetadataReader converts column names to lowercase, except inside a group with the columns of a variant. That group
+    /// can also be a struct, so the mapping has the names as they are in the file too.
+    private static NameMapping convertToFileNames(NameMapping nameMapping, MessageType fileSchema)
     {
-        return NameMapping.of(convertToLowercase(nameMapping.asMappedFields().fields()));
+        SetMultimap<String, String> fileNames = fileSchema.getPaths().stream()
+                .flatMap(Arrays::stream)
+                .collect(toImmutableSetMultimap(name -> name.toLowerCase(ENGLISH), identity()));
+        return NameMapping.of(convertToFileNames(nameMapping.asMappedFields(), fileNames));
     }
 
-    private static MappedFields convertToLowercase(MappedFields mappedFields)
+    private static MappedFields convertToFileNames(@Nullable MappedFields mappedFields, SetMultimap<String, String> fileNames)
     {
         if (mappedFields == null) {
             return null;
         }
-        return MappedFields.of(convertToLowercase(mappedFields.fields()));
-    }
-
-    private static List<MappedField> convertToLowercase(List<MappedField> fields)
-    {
-        return fields.stream()
+        return MappedFields.of(mappedFields.fields().stream()
                 .map(mappedField -> {
-                    Set<String> lowercaseNames = mappedField.names().stream().map(name -> name.toLowerCase(ENGLISH)).collect(toImmutableSet());
-                    return MappedField.of(mappedField.id(), lowercaseNames, convertToLowercase(mappedField.nestedMapping()));
+                    Set<String> names = mappedField.names().stream()
+                            .map(name -> name.toLowerCase(ENGLISH))
+                            .flatMap(name -> Stream.concat(Stream.of(name), fileNames.get(name).stream()))
+                            .collect(toImmutableSet());
+                    return MappedField.of(mappedField.id(), names, convertToFileNames(mappedField.nestedMapping(), fileNames));
                 })
-                .collect(toImmutableList());
-    }
-
-    @Nullable
-    private static Object getInitialDefault(Schema schema, int columnId)
-    {
-        NestedField field = schema.findField(columnId);
-        if (field == null) {
-            return null;
-        }
-        var literal = field.initialDefaultLiteral();
-        if (literal == null) {
-            return null;
-        }
-        ByteBuffer buffer = literal.toByteBuffer();
-        if (buffer == null) {
-            return null;
-        }
-        Object icebergValue = Conversions.fromByteBuffer(field.type(), buffer);
-        return convertIcebergValueToTrino(field.type(), icebergValue);
-    }
-
-    private static class IcebergOrcProjectedLayout
-            implements ProjectedLayout
-    {
-        private final Map<Integer, ProjectedLayout> projectedLayoutForFieldId;
-
-        private IcebergOrcProjectedLayout(Map<Integer, ProjectedLayout> projectedLayoutForFieldId)
-        {
-            this.projectedLayoutForFieldId = ImmutableMap.copyOf(requireNonNull(projectedLayoutForFieldId, "projectedLayoutForFieldId is null"));
-        }
-
-        public static ProjectedLayout createProjectedLayout(OrcColumn root, List<List<Integer>> fieldIdDereferences)
-        {
-            if (fieldIdDereferences.stream().anyMatch(List::isEmpty)) {
-                return fullyProjectedLayout();
-            }
-
-            Map<Integer, List<List<Integer>>> dereferencesByField = fieldIdDereferences.stream()
-                    .collect(groupingBy(List::getFirst, mapping(sequence -> sequence.subList(1, sequence.size()), toUnmodifiableList())));
-
-            ImmutableMap.Builder<Integer, ProjectedLayout> fieldLayouts = ImmutableMap.builder();
-            for (OrcColumn nestedColumn : root.getNestedColumns()) {
-                Integer fieldId = getIcebergFieldId(nestedColumn);
-                if (dereferencesByField.containsKey(fieldId)) {
-                    fieldLayouts.put(fieldId, createProjectedLayout(nestedColumn, dereferencesByField.get(fieldId)));
-                }
-            }
-
-            return new IcebergOrcProjectedLayout(fieldLayouts.buildOrThrow());
-        }
-
-        @Override
-        public ProjectedLayout getFieldLayout(OrcColumn orcColumn)
-        {
-            int fieldId = getIcebergFieldId(orcColumn);
-            return projectedLayoutForFieldId.getOrDefault(fieldId, fullyProjectedLayout());
-        }
-    }
-
-    /**
-     * Creates a set of sufficient columns for the input projected columns and prepares a mapping between the two.
-     * For example, if input columns include columns "a.b" and "a.b.c", then they will be projected
-     * from a single column "a.b".
-     */
-    private static List<IcebergColumnHandle> projectSufficientColumns(List<IcebergColumnHandle> columns)
-    {
-        requireNonNull(columns, "columns is null");
-
-        if (columns.stream().allMatch(IcebergColumnHandle::isBaseColumn)) {
-            return columns;
-        }
-
-        ImmutableBiMap.Builder<DereferenceChain, IcebergColumnHandle> dereferenceChainsBuilder = ImmutableBiMap.builder();
-
-        for (IcebergColumnHandle column : columns) {
-            DereferenceChain dereferenceChain = new DereferenceChain(column.getBaseColumnIdentity(), column.getPath());
-            dereferenceChainsBuilder.put(dereferenceChain, column);
-        }
-
-        BiMap<DereferenceChain, IcebergColumnHandle> dereferenceChains = dereferenceChainsBuilder.build();
-
-        List<IcebergColumnHandle> sufficientColumns = new ArrayList<>();
-
-        Map<DereferenceChain, Integer> pickedColumns = new HashMap<>();
-
-        // Pick a covering column for every column
-        for (IcebergColumnHandle columnHandle : columns) {
-            DereferenceChain dereferenceChain = requireNonNull(dereferenceChains.inverse().get(columnHandle));
-            DereferenceChain chosenColumn = null;
-
-            // Shortest existing prefix is chosen as the input.
-            for (DereferenceChain prefix : dereferenceChain.orderedPrefixes()) {
-                if (dereferenceChains.containsKey(prefix)) {
-                    chosenColumn = prefix;
-                    break;
-                }
-            }
-
-            checkState(chosenColumn != null, "chosenColumn is null");
-
-            if (!pickedColumns.containsKey(chosenColumn)) {
-                // Add a new column for the reader
-                sufficientColumns.add(dereferenceChains.get(chosenColumn));
-                pickedColumns.put(chosenColumn, sufficientColumns.size() - 1);
-            }
-        }
-
-        return sufficientColumns;
-    }
-
-    private static Optional<org.apache.parquet.schema.Type> getColumnType(IcebergColumnHandle column, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
-    {
-        Optional<org.apache.parquet.schema.Type> baseColumnType = Optional.ofNullable(parquetIdToField.get(column.getBaseColumn().getId()));
-        if (baseColumnType.isEmpty() || column.getPath().isEmpty()) {
-            return baseColumnType;
-        }
-        GroupType baseType = baseColumnType.get().asGroupType();
-
-        List<org.apache.parquet.schema.Type> subfieldTypes = column.getPath().stream()
-                .filter(parquetIdToField::containsKey)
-                .map(parquetIdToField::get)
-                .collect(toImmutableList());
-
-        // if there is a mismatch between parquet schema and the Iceberg schema the column cannot be dereferenced
-        if (subfieldTypes.isEmpty()) {
-            return Optional.empty();
-        }
-
-        // Construct a stripped version of the original column type containing only the selected field and the hierarchy of its parents
-        org.apache.parquet.schema.Type type = subfieldTypes.getLast();
-        for (int i = subfieldTypes.size() - 2; i >= 0; --i) {
-            GroupType groupType = subfieldTypes.get(i).asGroupType();
-            type = new GroupType(groupType.getRepetition(), groupType.getName(), ImmutableList.of(type));
-        }
-        return Optional.of(new GroupType(baseType.getRepetition(), baseType.getName(), ImmutableList.of(type)));
+                .collect(toImmutableList()));
     }
 
     @VisibleForTesting
@@ -1874,6 +1847,36 @@ public class IcebergPageSourceProvider
             }
         });
         return TupleDomain.withColumnDomains(predicate.buildOrThrow());
+    }
+
+    /// Returns the domains of the shredded columns that hold the fields of the predicates. The value of a field can also be in an untyped
+    /// value column, so the domain does not hold for a row group with any untyped value of the field or of an object around it.
+    private static List<GuardedDomain> getVariantDomains(
+            Set<VariantPredicate> predicates,
+            Map<Integer, VariantValueField> variantFields,
+            Map<List<String>, ColumnDescriptor> descriptorsByPath,
+            int domainCompactionThreshold)
+    {
+        ImmutableList.Builder<GuardedDomain> domains = ImmutableList.builder();
+        for (VariantPredicate predicate : predicates) {
+            // The type in the file has all untyped value columns, including any that are not read
+            Optional<ShreddedColumn> shreddedColumn = Optional.ofNullable(variantFields.get(predicate.column().getId()))
+                    .flatMap(value -> findShreddedColumn(value, predicate.path().fieldNames()));
+            if (shreddedColumn.isEmpty()) {
+                continue;
+            }
+            Optional<Domain> domain = predicate.toColumnDomain(shreddedColumn.get().type());
+            if (domain.isEmpty()) {
+                continue;
+            }
+            ColumnDescriptor column = shreddedColumn.get().column();
+            List<ColumnDescriptor> untypedValues = shreddedColumn.get().untypedValues();
+            // Statistics are only available for the columns that are read
+            if (Stream.concat(Stream.of(column), untypedValues.stream()).allMatch(descriptor -> descriptorsByPath.containsKey(ImmutableList.copyOf(descriptor.getPath())))) {
+                domains.add(new GuardedDomain(column, domain.get().simplify(domainCompactionThreshold), untypedValues));
+            }
+        }
+        return domains.build();
     }
 
     private static TrinoException handleException(OrcDataSourceId dataSourceId, Exception exception)
@@ -2036,59 +2039,6 @@ public class IcebergPageSourceProvider
         }
     }
 
-    private static class DereferenceChain
-    {
-        private final ColumnIdentity baseColumnIdentity;
-        private final List<Integer> path;
-
-        public DereferenceChain(ColumnIdentity baseColumnIdentity, List<Integer> path)
-        {
-            this.baseColumnIdentity = requireNonNull(baseColumnIdentity, "baseColumnIdentity is null");
-            this.path = ImmutableList.copyOf(requireNonNull(path, "path is null"));
-        }
-
-        /**
-         * Get prefixes of this Dereference chain in increasing order of lengths.
-         */
-        public Iterable<DereferenceChain> orderedPrefixes()
-        {
-            return () -> new AbstractIterator<>()
-            {
-                private int prefixLength;
-
-                @Override
-                public DereferenceChain computeNext()
-                {
-                    if (prefixLength > path.size()) {
-                        return endOfData();
-                    }
-                    return new DereferenceChain(baseColumnIdentity, path.subList(0, prefixLength++));
-                }
-            };
-        }
-
-        @Override
-        public boolean equals(Object o)
-        {
-            if (this == o) {
-                return true;
-            }
-            if (o == null || getClass() != o.getClass()) {
-                return false;
-            }
-
-            DereferenceChain that = (DereferenceChain) o;
-            return Objects.equals(baseColumnIdentity, that.baseColumnIdentity) &&
-                    Objects.equals(path, that.path);
-        }
-
-        @Override
-        public int hashCode()
-        {
-            return Objects.hash(baseColumnIdentity, path);
-        }
-    }
-
     private record MergeRowIdTransform(
             VariableWidthBlock filePath,
             IntArrayBlock partitionSpecId,
@@ -2229,7 +2179,7 @@ public class IcebergPageSourceProvider
     }
 
     private record PrefixColumnsSourcePage(SourcePage sourcePage, int channelCount, int[] channels)
-            implements SourcePage
+            implements ChannelView
     {
         private static final long INSTANCE_SIZE = instanceSize(PrefixColumnsSourcePage.class);
 
@@ -2244,6 +2194,13 @@ public class IcebergPageSourceProvider
         private PrefixColumnsSourcePage(SourcePage sourcePage, int channelCount)
         {
             this(sourcePage, channelCount, IntStream.range(0, channelCount).toArray());
+        }
+
+        @Override
+        public int sourceChannel(int channel)
+        {
+            checkIndex(channel, channelCount);
+            return channel;
         }
 
         @Override
@@ -2300,6 +2257,13 @@ public class IcebergPageSourceProvider
         }
 
         @Override
+        public Optional<Domain> getValueBounds(int channel)
+        {
+            checkIndex(channel, channelCount);
+            return sourcePage.getValueBounds(channel);
+        }
+
+        @Override
         public Page getColumns(int[] channels)
         {
             for (int channel : channels) {
@@ -2338,6 +2302,7 @@ public class IcebergPageSourceProvider
                 .withBloomFilter(useParquetBloomFilter(session))
                 .withUseColumnIndex(isParquetUseColumnIndex(session))
                 .withVectorizedDecodingEnabled(isParquetVectorizedDecodingEnabled(session))
+                .withPrefetchEnabled(isParquetPrefetchEnabled(session))
                 .build();
     }
 }

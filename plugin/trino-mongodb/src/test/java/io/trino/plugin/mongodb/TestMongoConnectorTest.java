@@ -22,6 +22,8 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Collation;
 import com.mongodb.client.model.CreateCollectionOptions;
+import com.mongodb.client.model.IndexOptions;
+import com.mongodb.client.model.Indexes;
 import io.trino.Session;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.LimitNode;
@@ -52,6 +54,8 @@ import java.util.Set;
 
 import static com.mongodb.client.model.CollationCaseFirst.LOWER;
 import static com.mongodb.client.model.CollationStrength.PRIMARY;
+import static com.mongodb.client.model.CollationStrength.SECONDARY;
+import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.plugin.mongodb.MongoQueryRunner.createMongoClient;
 import static io.trino.plugin.mongodb.TypeUtils.isPushdownSupportedType;
 import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
@@ -741,6 +745,23 @@ public class TestMongoConnectorTest
     }
 
     @Test
+    @SuppressWarnings("deprecation")
+    public void testInsertUnordered()
+    {
+        try (TestTable table = newTrinoTable("test_insert_unordered", "(x bigint)")) {
+            client.getDatabase("tpch").getCollection(table.getName())
+                    .createIndex(Indexes.ascending("x"), new IndexOptions().unique(true));
+
+            // Unordered inserts continue with the remaining rows after a duplicate key
+            assertThat(query("INSERT INTO " + table.getName() + " VALUES 1, 1, 2"))
+                    // TODO should be TrinoException
+                    .nonTrinoExceptionFailure().hasMessageContaining("E11000 duplicate key error");
+            assertThat(query("SELECT count(*) FROM " + table.getName()))
+                    .matches("VALUES BIGINT '2'");
+        }
+    }
+
+    @Test
     public void testDBRef()
     {
         testDBRef("String type", "varchar 'String type'", "varchar");
@@ -1071,6 +1092,30 @@ public class TestMongoConnectorTest
     }
 
     @Test
+    public void testDeleteWithCollation()
+    {
+        String tableName = "test_delete_collation" + randomNameSuffix();
+        Collation collation = Collation.builder().locale("en_US").collationStrength(SECONDARY).build();
+        client.getDatabase("test").createCollection(tableName, new CreateCollectionOptions().collation(collation));
+        client.getDatabase("test").getCollection(tableName)
+                .insertMany(ImmutableList.of(
+                        new Document("key", 1).append("text", "a"),
+                        new Document("key", 2).append("text", "A"),
+                        new Document("key", 3).append("text", "b"),
+                        new Document("key", 4).append("text", "B")));
+
+        // DELETE must use the same collation as SELECT, so it removes only the rows that the filter selects
+        assertQuery("SELECT key FROM test." + tableName + " WHERE text = 'a'", "VALUES 1");
+        assertUpdate("DELETE FROM test." + tableName + " WHERE text = 'a'", 1);
+        assertQuery("SELECT key FROM test." + tableName, "VALUES 2, 3, 4");
+
+        assertUpdate("DELETE FROM test." + tableName + " WHERE text IN ('b')", 1);
+        assertQuery("SELECT key FROM test." + tableName, "VALUES 2, 4");
+
+        assertUpdate("DROP TABLE test." + tableName);
+    }
+
+    @Test
     public void testCollationNumericOrdering()
     {
         String tableName = "test_collation_numeric_ordering" + randomNameSuffix();
@@ -1243,11 +1288,16 @@ public class TestMongoConnectorTest
     public void testListTablesFromSchemaWithBigAmountOfTables()
     {
         MongoDatabase database = client.getDatabase("huge_schema");
-        for (int i = 0; i < 10_000; i++) {
-            database.createCollection("table_" + i);
-        }
+        try {
+            for (int i = 0; i < 10_000; i++) {
+                database.createCollection("table_" + i);
+            }
 
-        assertThat(getQueryRunner().execute("SHOW TABLES FROM mongodb.huge_schema").getRowCount()).isEqualTo(10_000);
+            assertThat(getQueryRunner().execute("SHOW TABLES FROM mongodb.huge_schema").getRowCount()).isEqualTo(10_000);
+        }
+        finally {
+            database.drop();
+        }
     }
 
     @Test
@@ -1922,6 +1972,48 @@ public class TestMongoConnectorTest
     }
 
     @Test
+    void testEmptyCollection()
+    {
+        String tableName = "test_empty" + randomNameSuffix();
+
+        MongoDatabase database = client.getDatabase("test");
+        database.createCollection(tableName);
+        try {
+            assertQueryReturnsEmptyResult("DESCRIBE test." + tableName);
+            assertThat(database.getCollection("_schema").find(new Document("table", tableName)))
+                    .as("Empty collection should not be added to _schema")
+                    .isEmpty();
+        }
+        finally {
+            database.getCollection(tableName).drop();
+        }
+    }
+
+    @Test
+    void testListColumnsSkipsDeniedCollections()
+    {
+        String schema = "test_denied_columns_" + randomNameSuffix();
+        MongoDatabase database = client.getDatabase(schema);
+        executeExclusively(() -> {
+            try {
+                database.getCollection("visible_table").insertOne(new Document("x", 1));
+                database.getCollection("hidden_table").insertOne(new Document("x", 1));
+                getQueryRunner().getAccessControl().denyTables(schemaTableName -> !schemaTableName.getTableName().equals("hidden_table"));
+
+                assertQuery(
+                        "SELECT table_name, column_name FROM information_schema.columns WHERE table_catalog = 'mongodb' AND table_schema = '" + schema + "'",
+                        "VALUES ('visible_table', 'x')");
+                assertThat(database.getCollection("_schema").find(new Document("table", "visible_table")).first()).isNotNull();
+                assertThat(database.getCollection("_schema").find(new Document("table", "hidden_table")).first()).isNull();
+            }
+            finally {
+                getQueryRunner().getAccessControl().reset();
+                database.drop();
+            }
+        });
+    }
+
+    @Test
     @Override
     public void testProjectionPushdownReadsLessData()
     {
@@ -2002,5 +2094,41 @@ public class TestMongoConnectorTest
         assertThat(results.getMaterializedRows().get(0).getFieldCount())
                 .isEqualTo(1);
         assertThat(results.getMaterializedRows().get(0).getField(0)).isNotNull();
+    }
+
+    @Test
+    public void testCollatedVarcharPushdownCorrectness()
+    {
+        assertSelectPushdownCorrectness(
+                getSession(),
+                () -> createCollatedVarcharTable("test_collated_varchar_pushdown_correctness"),
+                "varchar(10)",
+                varcharPushdownValues(),
+                varcharPushdownPredicates());
+    }
+
+    @Test
+    public void testDeleteWithCollatedVarcharPushdownCorrectness()
+    {
+        assertDeletePushdownCorrectness(
+                getSession(),
+                () -> createCollatedVarcharTable("test_delete_collated_varchar_pushdown_correctness"),
+                varcharPushdownValues(),
+                varcharPushdownPredicates());
+    }
+
+    private TestTable createCollatedVarcharTable(String namePrefix)
+    {
+        TestTable table = newTrinoTable(namePrefix, "(k integer, v varchar(10))");
+        try {
+            MongoDatabase database = client.getDatabase(getSession().getSchema().orElseThrow());
+            database.getCollection(table.getName()).drop();
+            database.createCollection(table.getName(), new CreateCollectionOptions().collation(Collation.builder().locale("en_US").collationStrength(SECONDARY).build()));
+        }
+        catch (Exception e) {
+            closeAllSuppress(e, table);
+            throw e;
+        }
+        return table;
     }
 }

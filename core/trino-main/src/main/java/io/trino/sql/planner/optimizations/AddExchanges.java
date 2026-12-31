@@ -598,7 +598,10 @@ public class AddExchanges
         {
             PlanWithProperties child = planChild(node, PreferredProperties.undistributed());
 
-            if (isDistributedSortEnabled(session)) {
+            // distributed sort requires all stages of the query to run concurrently, which
+            // task-level retries do not guarantee (stages may run independently). Query-level
+            // retries re-run the whole query with pipelined execution, so they are compatible.
+            if (getRetryPolicy(session) != RetryPolicy.TASK && isDistributedSortEnabled(session)) {
                 child = planChild(node, PreferredProperties.any());
                 // insert round robin exchange to eliminate skewness issues
                 PlanNode source = roundRobinExchange(idAllocator.getNextId(), REMOTE, child.getNode());
@@ -1308,10 +1311,11 @@ public class AddExchanges
                 Partitioning desiredParentPartitioning = selectUnionPartitioning(node, parentPartitioningPreference);
 
                 ImmutableList.Builder<PlanNode> partitionedSources = ImmutableList.builder();
-                ImmutableListMultimap.Builder<Symbol, Symbol> outputToSourcesMapping = ImmutableListMultimap.builder();
+                ImmutableListMultimap.Builder<Symbol, Symbol> outputToSourcesMappingBuilder = ImmutableListMultimap.builder();
 
                 for (int sourceIndex = 0; sourceIndex < node.getSources().size(); sourceIndex++) {
-                    Partitioning childPartitioning = desiredParentPartitioning.translate(createDirectTranslator(createMapping(node.getOutputSymbols(), node.sourceOutputLayout(sourceIndex))));
+                    List<Symbol> sourceOutputLayout = node.sourceOutputLayout(sourceIndex);
+                    Partitioning childPartitioning = desiredParentPartitioning.translate(createDirectTranslator(createMapping(node.getOutputSymbols(), sourceOutputLayout)));
 
                     PreferredProperties childPreferred = PreferredProperties.builder()
                             .global(PreferredProperties.Global.distributed(PreferredProperties.PartitioningProperties.partitioned(childPartitioning)
@@ -1337,14 +1341,15 @@ public class AddExchanges
                     partitionedSources.add(source.getNode());
 
                     for (int column = 0; column < node.getOutputSymbols().size(); column++) {
-                        outputToSourcesMapping.put(node.getOutputSymbols().get(column), node.sourceOutputLayout(sourceIndex).get(column));
+                        outputToSourcesMappingBuilder.put(node.getOutputSymbols().get(column), sourceOutputLayout.get(column));
                     }
                 }
+                ImmutableListMultimap<Symbol, Symbol> outputToSourcesMapping = outputToSourcesMappingBuilder.build();
                 UnionNode newNode = new UnionNode(
                         node.getId(),
                         partitionedSources.build(),
-                        outputToSourcesMapping.build(),
-                        ImmutableList.copyOf(outputToSourcesMapping.build().keySet()));
+                        outputToSourcesMapping,
+                        ImmutableList.copyOf(outputToSourcesMapping.keySet()));
 
                 return new PlanWithProperties(
                         newNode,

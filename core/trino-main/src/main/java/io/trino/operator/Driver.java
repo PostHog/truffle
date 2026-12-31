@@ -30,8 +30,8 @@ import io.trino.execution.SplitRunner;
 import io.trino.metadata.Split;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -65,7 +65,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 // time and state changer threads are not blocked.
 //
 public class Driver
-        implements Closeable
+        implements UncheckedCloseable
 {
     private static final Logger log = Logger.get(Driver.class);
 
@@ -182,6 +182,11 @@ public class Driver
 
         // if we can get the lock, attempt a clean shutdown; otherwise someone else will shutdown
         tryWithLockUninterruptibly(() -> TRUE);
+    }
+
+    public void reinterrupt()
+    {
+        exclusiveLock.interruptCurrentOwner();
     }
 
     public boolean isFinished()
@@ -301,9 +306,9 @@ public class Driver
         Optional<ListenableFuture<Void>> result = tryWithLock(100, TimeUnit.MILLISECONDS, true, () -> {
             OperationTimer operationTimer = createTimer();
             driverContext.startProcessTimer();
-            driverContext.getYieldSignal().setWithDelay(maxRuntimeInNanos, driverContext.getYieldExecutor());
+            long start = System.nanoTime();
+            driverContext.getYieldSignal().setWithDelay(maxRuntimeInNanos, start);
             try {
-                long start = System.nanoTime();
                 int iterations = 0;
                 while (!isTerminatingOrDoneInternal()) {
                     ListenableFuture<Void> future = processInternal(operationTimer);
@@ -379,6 +384,9 @@ public class Driver
         handleMemoryRevoke();
 
         processNewSources();
+
+        // state changes that already happened are observed by the loops below
+        List<ListenableFuture<Void>> pendingStateChanges = getPendingStateChanges();
 
         // One of the operators is already finished (and removed from activeOperators list). Finish bottommost operator.
         // Some operators (LookupJoinOperator and HashBuildOperator) are broken and requires finish to be called continuously
@@ -464,10 +472,8 @@ public class Driver
             }
 
             if (!blockedFutures.isEmpty()) {
-                // allow for operators to unblock drivers when they become finished
-                for (Operator operator : activeOperators) {
-                    operator.getOperatorContext().getFinishedFuture().ifPresent(blockedFutures::add);
-                }
+                // allow operators to unblock the driver when their state changes
+                blockedFutures.addAll(pendingStateChanges);
 
                 // unblock when the first future is complete
                 ListenableFuture<Void> blocked = firstFinishedFuture(blockedFutures);
@@ -491,6 +497,25 @@ public class Driver
         }
 
         return NOT_BLOCKED;
+    }
+
+    @GuardedBy("exclusiveLock")
+    private List<ListenableFuture<Void>> getPendingStateChanges()
+    {
+        List<ListenableFuture<Void>> pendingStateChanges = null;
+        for (Operator operator : activeOperators) {
+            ListenableFuture<Void> stateChange = operator.stateChange();
+            if (!stateChange.isDone()) {
+                if (pendingStateChanges == null) {
+                    pendingStateChanges = new ArrayList<>();
+                }
+                pendingStateChanges.add(stateChange);
+            }
+        }
+        if (pendingStateChanges == null) {
+            return ImmutableList.of();
+        }
+        return pendingStateChanges;
     }
 
     @GuardedBy("exclusiveLock")
@@ -879,7 +904,7 @@ public class Driver
 
         public synchronized void interruptCurrentOwner()
         {
-            if (!currentOwnerInterruptionAllowed) {
+            if (!currentOwnerInterruptionAllowed || state.get() != State.NEED_DESTRUCTION) {
                 return;
             }
             // there is a benign race condition here were the lock holder

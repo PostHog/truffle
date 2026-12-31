@@ -111,6 +111,12 @@ public final class StatisticsAwareJdbcClient
     }
 
     @Override
+    public List<JdbcTableHandle> getAllTableHandles(ConnectorSession session, Optional<String> schema)
+    {
+        return stats.getGetAllTableHandles().wrap(() -> delegate().getAllTableHandles(session, schema));
+    }
+
+    @Override
     public Optional<JdbcTableHandle> getTableHandle(ConnectorSession session, SchemaTableName schemaTableName)
     {
         return stats.getGetTableHandle().wrap(() -> delegate().getTableHandle(session, schemaTableName));
@@ -522,6 +528,12 @@ public final class StatisticsAwareJdbcClient
     public Map<String, Object> getTableProperties(ConnectorSession session, JdbcTableHandle tableHandle)
     {
         return delegate().getTableProperties(session, tableHandle);
+    }
+
+    @Override
+    public Map<String, Map<String, Object>> getColumnProperties(ConnectorSession session, JdbcTableHandle tableHandle, List<JdbcColumnHandle> columns)
+    {
+        return delegate().getColumnProperties(session, tableHandle, columns);
     }
 
     @Override

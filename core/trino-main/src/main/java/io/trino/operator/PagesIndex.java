@@ -22,7 +22,9 @@ import io.airlift.units.DataSize;
 import io.trino.FeaturesConfig;
 import io.trino.Session;
 import io.trino.geospatial.Rectangle;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate;
+import io.trino.operator.SpatialRTreeBuilder.SpatialRTree;
 import io.trino.operator.join.JoinHashSupplier;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.LookupSourceSupplier;
@@ -31,7 +33,11 @@ import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.JoinCompiler;
@@ -66,6 +72,8 @@ import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.SyntheticAddress.encodeSyntheticAddress;
 import static io.trino.operator.join.JoinUtils.getSingleBigintJoinChannel;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -82,14 +90,19 @@ public class PagesIndex
 {
     private static final int INSTANCE_SIZE = instanceSize(PagesIndex.class);
     private static final Logger log = Logger.get(PagesIndex.class);
+    // Copying a range has a fixed cost, to find the size of its values and to set up the copy of each column.
+    // For a shorter run of rows that costs more than it saves compared to appending the values one at a time.
+    private static final int MIN_VARIABLE_WIDTH_RANGE_LENGTH = 8;
 
     private final OrderingCompiler orderingCompiler;
     private final JoinCompiler joinCompiler;
+    private final NullSafeHashCompiler hashCompiler;
     private final BlockTypeOperators blockTypeOperators;
 
     private final List<Type> types;
     private final LongArrayList valueAddresses;
     private final ObjectArrayList<Block>[] channels;
+    private final boolean[] variableWidthChannels;
     private final IntArrayList positionCounts;
     private final boolean eagerCompact;
 
@@ -103,6 +116,7 @@ public class PagesIndex
     private PagesIndex(
             OrderingCompiler orderingCompiler,
             JoinCompiler joinCompiler,
+            NullSafeHashCompiler hashCompiler,
             BlockTypeOperators blockTypeOperators,
             List<Type> types,
             int expectedPositions,
@@ -110,6 +124,7 @@ public class PagesIndex
     {
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
         this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
+        this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         this.types = ImmutableList.copyOf(requireNonNull(types, "types is null"));
         this.valueAddresses = new LongArrayList(expectedPositions);
@@ -119,6 +134,11 @@ public class PagesIndex
         channels = (ObjectArrayList<Block>[]) new ObjectArrayList[types.size()];
         for (int i = 0; i < channels.length; i++) {
             channels[i] = ObjectArrayList.wrap(new Block[1024], 0);
+        }
+
+        variableWidthChannels = new boolean[types.size()];
+        for (int i = 0; i < variableWidthChannels.length; i++) {
+            variableWidthChannels[i] = !(types.get(i) instanceof FixedWidthType);
         }
 
         positionCounts = new IntArrayList(1024);
@@ -137,6 +157,7 @@ public class PagesIndex
         public static final TypeOperators TYPE_OPERATORS = new TypeOperators();
         private static final OrderingCompiler ORDERING_COMPILER = new OrderingCompiler(TYPE_OPERATORS);
         private final JoinCompiler joinCompiler;
+        private static final NullSafeHashCompiler NULL_SAFE_HASH_COMPILER = new NullSafeHashCompiler(TYPE_OPERATORS);
         private static final BlockTypeOperators TYPE_OPERATOR_FACTORY = new BlockTypeOperators(TYPE_OPERATORS);
         private final boolean eagerCompact;
 
@@ -154,7 +175,7 @@ public class PagesIndex
         @Override
         public PagesIndex newPagesIndex(List<Type> types, int expectedPositions)
         {
-            return new PagesIndex(ORDERING_COMPILER, joinCompiler, TYPE_OPERATOR_FACTORY, types, expectedPositions, eagerCompact);
+            return new PagesIndex(ORDERING_COMPILER, joinCompiler, NULL_SAFE_HASH_COMPILER, TYPE_OPERATOR_FACTORY, types, expectedPositions, eagerCompact);
         }
     }
 
@@ -163,14 +184,16 @@ public class PagesIndex
     {
         private final OrderingCompiler orderingCompiler;
         private final JoinCompiler joinCompiler;
+        private final NullSafeHashCompiler hashCompiler;
         private final boolean eagerCompact;
         private final BlockTypeOperators blockTypeOperators;
 
         @Inject
-        public DefaultFactory(OrderingCompiler orderingCompiler, JoinCompiler joinCompiler, FeaturesConfig featuresConfig, BlockTypeOperators blockTypeOperators)
+        public DefaultFactory(OrderingCompiler orderingCompiler, JoinCompiler joinCompiler, NullSafeHashCompiler hashCompiler, FeaturesConfig featuresConfig, BlockTypeOperators blockTypeOperators)
         {
             this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
             this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
+            this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
             this.eagerCompact = featuresConfig.isPagesIndexEagerCompactionEnabled();
             this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         }
@@ -178,7 +201,7 @@ public class PagesIndex
         @Override
         public PagesIndex newPagesIndex(List<Type> types, int expectedPositions)
         {
-            return new PagesIndex(orderingCompiler, joinCompiler, blockTypeOperators, types, expectedPositions, eagerCompact);
+            return new PagesIndex(orderingCompiler, joinCompiler, hashCompiler, blockTypeOperators, types, expectedPositions, eagerCompact);
         }
     }
 
@@ -336,6 +359,187 @@ public class PagesIndex
         output.append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(blockPosition));
     }
 
+    /**
+     * Appends up to {@code length} rows, starting at {@code position}, and stops after the row that fills the page
+     * with its variable width values. The fixed width values of these rows are not counted. Consecutive rows from
+     * the same input page are copied as a range. The page builder must have the default maximum page size.
+     *
+     * @return the number of appended rows, which is at least one if {@code length} is positive
+     */
+    public int appendRows(int[] outputChannels, int position, int length, PageBuilder pageBuilder)
+    {
+        checkFromIndexSize(position, length, positionCount);
+        if (length == 1) {
+            pageBuilder.declarePosition();
+            for (int i = 0; i < outputChannels.length; i++) {
+                appendTo(outputChannels[i], position, pageBuilder.getBlockBuilder(i));
+            }
+            return 1;
+        }
+
+        int rowCount = length;
+        if (hasVariableWidthChannel(outputChannels)) {
+            // the variable width values decide the number of rows
+            rowCount = appendVariableWidthValues(outputChannels, position, length, pageBuilder);
+        }
+        else {
+            pageBuilder.declarePositions(length);
+        }
+
+        for (int i = 0; i < outputChannels.length; i++) {
+            if (!variableWidthChannels[outputChannels[i]]) {
+                appendFixedWidthValues(outputChannels[i], position, rowCount, pageBuilder.getBlockBuilder(i));
+            }
+        }
+        return rowCount;
+    }
+
+    private void appendFixedWidthValues(int channel, int position, int length, BlockBuilder output)
+    {
+        int endPosition = position + length;
+        while (position < endPosition) {
+            int runLength = findRunLength(position, endPosition);
+            if (runLength == 1) {
+                appendTo(channel, position, output);
+            }
+            else {
+                long pageAddress = valueAddresses.getLong(position);
+                output.appendBlockRange(channels[channel].get(decodeSliceIndex(pageAddress)), decodePosition(pageAddress), runLength);
+            }
+            position += runLength;
+        }
+    }
+
+    private int appendVariableWidthValues(int[] outputChannels, int position, int length, PageBuilder pageBuilder)
+    {
+        int currentPosition = position;
+        int endPosition = position + length;
+        while (currentPosition < endPosition) {
+            long pageAddress = valueAddresses.getLong(currentPosition);
+            int pageIndex = decodeSliceIndex(pageAddress);
+            int blockPosition = decodePosition(pageAddress);
+
+            // One address rules out most rows that do not start a long enough run. If it matches, the rows
+            // in between can still be in another order, so the run is counted.
+            int lookahead = MIN_VARIABLE_WIDTH_RANGE_LENGTH - 1;
+            int runLength = 1;
+            if (currentPosition + lookahead < endPosition &&
+                    valueAddresses.getLong(currentPosition + lookahead) == pageAddress + lookahead &&
+                    hasOnlyVariableWidthBlocks(outputChannels, pageIndex)) {
+                runLength = findRunLength(currentPosition, endPosition);
+            }
+
+            if (runLength >= MIN_VARIABLE_WIDTH_RANGE_LENGTH) {
+                int rangeLength = countRowsToFill(outputChannels, pageIndex, blockPosition, runLength, DEFAULT_MAX_PAGE_SIZE_IN_BYTES - pageBuilder.getSizeInBytes());
+                pageBuilder.declarePositions(rangeLength);
+                for (int i = 0; i < outputChannels.length; i++) {
+                    if (variableWidthChannels[outputChannels[i]]) {
+                        pageBuilder.getBlockBuilder(i).appendBlockRange(channels[outputChannels[i]].get(pageIndex), blockPosition, rangeLength);
+                    }
+                }
+                currentPosition += rangeLength;
+            }
+            else {
+                pageBuilder.declarePosition();
+                for (int i = 0; i < outputChannels.length; i++) {
+                    if (variableWidthChannels[outputChannels[i]]) {
+                        Block block = channels[outputChannels[i]].get(pageIndex);
+                        pageBuilder.getBlockBuilder(i).append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(blockPosition));
+                    }
+                }
+                currentPosition++;
+            }
+
+            if (pageBuilder.isFull()) {
+                break;
+            }
+        }
+        return currentPosition - position;
+    }
+
+    /**
+     * Counts how many of the {@code length} rows are needed for {@code maxBytes} of variable width values, including
+     * the row that reaches {@code maxBytes}. Returns {@code length} if the rows have fewer bytes.
+     */
+    private int countRowsToFill(int[] outputChannels, int pageIndex, int blockPosition, int length, long maxBytes)
+    {
+        if (calculateVariableWidthSize(outputChannels, pageIndex, blockPosition, length) < maxBytes) {
+            return length;
+        }
+
+        int low = 1;
+        int high = length;
+        while (low < high) {
+            int middle = (low + high) >>> 1;
+            if (calculateVariableWidthSize(outputChannels, pageIndex, blockPosition, middle) < maxBytes) {
+                low = middle + 1;
+            }
+            else {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
+    private boolean hasVariableWidthChannel(int[] outputChannels)
+    {
+        for (int channel : outputChannels) {
+            if (variableWidthChannels[channel]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Blocks of arrays, maps, rows and variants can report a smaller size than the values have in the page
+     * builder, so a range of them cannot be cut at the row that fills the page.
+     */
+    private boolean hasOnlyVariableWidthBlocks(int[] outputChannels, int pageIndex)
+    {
+        for (int channel : outputChannels) {
+            if (variableWidthChannels[channel] && !(channels[channel].get(pageIndex).getUnderlyingValueBlock() instanceof VariableWidthBlock)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private long calculateVariableWidthSize(int[] outputChannels, int pageIndex, int blockPosition, int length)
+    {
+        long size = 0;
+        for (int channel : outputChannels) {
+            if (variableWidthChannels[channel]) {
+                Block block = channels[channel].get(pageIndex);
+                if (block instanceof DictionaryBlock dictionaryBlock) {
+                    // a dictionary only reports the average size of its values
+                    ValueBlock dictionary = dictionaryBlock.getUnderlyingValueBlock();
+                    for (int i = 0; i < length; i++) {
+                        size += dictionary.getRegionSizeInBytes(dictionaryBlock.getUnderlyingValuePosition(blockPosition + i), 1);
+                    }
+                }
+                else {
+                    size += block.getRegionSizeInBytes(blockPosition, length);
+                }
+            }
+        }
+        return size;
+    }
+
+    /**
+     * Counts the rows from {@code position} that are consecutive rows of the same input page.
+     */
+    private int findRunLength(int position, int endPosition)
+    {
+        long[] addresses = valueAddresses.elements();
+        long firstAddress = addresses[position];
+        int runLength = 1;
+        while (position + runLength < endPosition && addresses[position + runLength] == firstAddress + runLength) {
+            runLength++;
+        }
+        return runLength;
+    }
+
     public boolean isNull(int channel, int position)
     {
         long pageAddress = valueAddresses.getLong(position);
@@ -411,11 +615,6 @@ public class PagesIndex
         return decodePosition(pageAddress);
     }
 
-    public void sort(List<Integer> sortChannels, List<SortOrder> sortOrders)
-    {
-        sort(createPagesIndexComparator(sortChannels, sortOrders), 0, getPositionCount());
-    }
-
     public void sort(PagesIndexOrdering pagesIndexOrdering)
     {
         sort(pagesIndexOrdering, 0, getPositionCount());
@@ -426,6 +625,43 @@ public class PagesIndex
         requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
         modificationCount++;
         pagesIndexOrdering.sort(this, startPosition, endPosition);
+    }
+
+    public void sort(List<Integer> sortChannels, List<SortOrder> sortOrders, LocalMemoryContext memoryContext)
+    {
+        sort(createPagesIndexComparator(sortChannels, sortOrders), memoryContext);
+    }
+
+    public void sort(PagesIndexOrdering pagesIndexOrdering, LocalMemoryContext memoryContext)
+    {
+        sort(pagesIndexOrdering, 0, getPositionCount(), memoryContext);
+    }
+
+    /**
+     * Sorts the given range of positions. Attempts to reserve transient working memory for sort
+     * key prefixes in {@code memoryContext}, falling back to comparator-only sorting if there is
+     * no room.
+     */
+    public void sort(PagesIndexOrdering pagesIndexOrdering, int startPosition, int endPosition, LocalMemoryContext memoryContext)
+    {
+        requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
+        modificationCount++;
+        pagesIndexOrdering.sort(this, startPosition, endPosition, memoryContext);
+    }
+
+    /**
+     * Sorts each contiguous presorted group defined by {@code groupHashStrategy}, reserving and
+     * reusing a single sort key prefix buffer sized to the largest group.
+     */
+    public void sortPresortedGroups(PagesIndexOrdering pagesIndexOrdering, PagesHashStrategy groupHashStrategy, LocalMemoryContext memoryContext)
+    {
+        requireNonNull(pagesIndexOrdering, "pagesIndexOrdering is null");
+        requireNonNull(groupHashStrategy, "groupHashStrategy is null");
+        if (getPositionCount() <= 1) {
+            return;
+        }
+        modificationCount++;
+        pagesIndexOrdering.sortPresortedGroups(this, groupHashStrategy, memoryContext);
     }
 
     public boolean positionIdenticalToPosition(PagesHashStrategy partitionHashStrategy, int leftPosition, int rightPosition)
@@ -465,13 +701,8 @@ public class PagesIndex
 
     public PagesHashStrategy createPagesHashStrategy(List<Integer> joinChannels)
     {
-        return createPagesHashStrategy(joinChannels, Optional.empty());
-    }
-
-    private PagesHashStrategy createPagesHashStrategy(List<Integer> joinChannels, Optional<List<Integer>> outputChannels)
-    {
         try {
-            return joinCompiler.compilePagesHashStrategyFactory(types, joinChannels, outputChannels)
+            return joinCompiler.compilePagesHashStrategyFactory(types, joinChannels)
                     .createPagesHashStrategy(ImmutableList.copyOf(channels));
         }
         catch (Exception e) {
@@ -481,7 +712,7 @@ public class PagesIndex
         // if compilation fails, use interpreter
         return new SimplePagesHashStrategy(
                 types,
-                outputChannels.orElseGet(() -> rangeList(types.size())),
+                rangeList(types.size()),
                 ImmutableList.copyOf(channels),
                 joinChannels,
                 Optional.empty(),
@@ -506,18 +737,18 @@ public class PagesIndex
 
     public PagesSpatialIndexSupplier createPagesSpatialIndex(
             Session session,
-            int geometryChannel,
+            SpatialRTree rtree,
             OptionalInt radiusChannel,
             OptionalDouble constantRadius,
-            OptionalInt partitionChannel,
-            SpatialPredicate spatialRelationshipTest,
+            SpatialPredicate spatialPredicate,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             List<Integer> outputChannels,
-            Map<Integer, Rectangle> partitions)
+            Map<Integer, Rectangle> partitions,
+            LocalMemoryContext pointLocatorMemoryContext)
     {
         // TODO probably shouldn't copy to reduce memory and for memory accounting's sake
         List<ObjectArrayList<Block>> channels = ImmutableList.copyOf(this.channels);
-        return new PagesSpatialIndexSupplier(session, valueAddresses, outputChannels, channels, geometryChannel, radiusChannel, constantRadius, partitionChannel, spatialRelationshipTest, filterFunctionFactory, partitions);
+        return new PagesSpatialIndexSupplier(session, valueAddresses, outputChannels, channels, rtree, radiusChannel, constantRadius, spatialPredicate, filterFunctionFactory, partitions, pointLocatorMemoryContext);
     }
 
     public LookupSourceSupplier createLookupSourceSupplier(
@@ -531,14 +762,21 @@ public class PagesIndex
     {
         List<ObjectArrayList<Block>> channels = ImmutableList.copyOf(this.channels);
         LookupSourceSupplierFactory lookupSourceFactory = joinCompiler.compileLookupSourceFactory(types, joinChannels, sortChannel, outputChannels);
+        int[] joinChannelsArray = joinChannels.stream().mapToInt(Integer::intValue).toArray();
+        List<Type> joinChannelTypes = joinChannels.stream().map(types::get).collect(toImmutableList());
+        InterpretedHashGenerator hashGenerator = InterpretedHashGenerator.createChannelsHashGenerator(
+                joinChannelTypes, joinChannelsArray, hashCompiler);
         return lookupSourceFactory.createLookupSourceSupplier(
                 session,
                 valueAddresses,
                 channels,
+                positionCounts,
                 filterFunctionFactory,
                 sortChannel,
                 searchFunctionFactories,
-                hashArraySizeSupplier);
+                hashArraySizeSupplier,
+                joinChannels,
+                hashGenerator);
     }
 
     private static List<Integer> rangeList(int endExclusive)

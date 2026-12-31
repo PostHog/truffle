@@ -24,6 +24,7 @@ import io.trino.blob.cache.alluxio.AlluxioCacheConfig;
 import io.trino.blob.cache.alluxio.AlluxioCacheStats;
 import io.trino.blob.cache.memory.MemoryBlobCache;
 import io.trino.blob.cache.memory.MemoryBlobCacheConfig;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -1699,7 +1700,7 @@ final class TestHoglakeParquetPrefetch
             cache = new AlluxioCache(OpenTelemetry.noop().getTracer("test"), new AlluxioCacheConfig()
                     .setCacheDirectories(List.of(directory.toString()))
                     .setMaxCacheSizes(List.of(DataSize.of(64, MEGABYTE)))
-                    .setCachePageSize(DataSize.ofBytes(PAGE_SIZE)));
+                    .setCachePageSize(DataSize.ofBytes(PAGE_SIZE)), new LocalDiskSpaceManager());
             // The cache starts in the background, and drops writes until it has started
             TrinoInputFile probe = cached(new HookedInputFile("s3://bucket/probe", new byte[1], (_, _, _) -> {}));
             waitUntil(() -> {

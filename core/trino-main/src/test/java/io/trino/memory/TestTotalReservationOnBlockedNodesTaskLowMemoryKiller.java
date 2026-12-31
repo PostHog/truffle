@@ -29,6 +29,7 @@ import io.trino.execution.buffer.OutputBufferInfo;
 import io.trino.execution.buffer.OutputBufferStatus;
 import io.trino.operator.TaskStats;
 import io.trino.plugin.base.metrics.TDigestHistogram;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
@@ -245,7 +246,10 @@ public class TestTotalReservationOnBlockedNodesTaskLowMemoryKiller
                         Duration.valueOf("0s"),
                         0,
                         1,
-                        1),
+                        1,
+                        0,
+                        0,
+                        ImmutableSet.of()),
                 Instant.now(),
                 new OutputBufferInfo(
                         "TESTING",
@@ -307,6 +311,7 @@ public class TestTotalReservationOnBlockedNodesTaskLowMemoryKiller
                         new Duration(0, MILLISECONDS),
                         ImmutableList.of()),
                 Optional.empty(),
-                false);
+                false,
+                RuntimeConstraintWiringReport.EMPTY);
     }
 }

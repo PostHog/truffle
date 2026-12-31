@@ -49,6 +49,7 @@ import io.trino.testing.sql.JdbcSqlExecutor;
 import io.trino.testing.sql.SqlExecutor;
 import io.trino.testing.sql.TestTable;
 import io.trino.testing.sql.TestView;
+import org.assertj.core.error.AssertJMultipleFailuresError;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -87,6 +88,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
 import static java.util.stream.IntStream.range;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * @see TestPostgreSqlConnectorSmokeTest
@@ -117,6 +119,12 @@ public class TestPostgreSqlConnectorTest
         onRemoteDatabase().execute("CREATE EXTENSION IF NOT EXISTS file_fdw");
     }
 
+    @BeforeAll
+    public void createCaseInsensitiveCollation()
+    {
+        onRemoteDatabase().execute("CREATE COLLATION IF NOT EXISTS case_insensitive (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+    }
+
     @Override
     protected boolean hasBehavior(TestingConnectorBehavior connectorBehavior)
     {
@@ -133,7 +141,8 @@ public class TestPostgreSqlConnectorTest
                  SUPPORTS_MAP_TYPE,
                  SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_INEQUALITY,
                  SUPPORTS_RENAME_TABLE_ACROSS_SCHEMAS,
-                 SUPPORTS_ROW_TYPE -> false;
+                 SUPPORTS_ROW_TYPE,
+                 SUPPORTS_TOPN_PUSHDOWN_WITH_CHAR -> false;
             default -> super.hasBehavior(connectorBehavior);
         };
     }
@@ -558,9 +567,7 @@ public class TestPostgreSqlConnectorTest
     @Test
     public void testStringPushdownWithCollate()
     {
-        Session session = Session.builder(getSession())
-                .setCatalogSessionProperty("postgresql", "enable_string_pushdown_with_collate", "true")
-                .build();
+        Session session = withCollatePushdown(getSession());
 
         // varchar range
         assertThat(query(session, "SELECT regionkey, nationkey, name FROM nation WHERE name BETWEEN 'POLAND' AND 'RPA'"))
@@ -626,16 +633,11 @@ public class TestPostgreSqlConnectorTest
                                         ExchangeNode.Type.REPLICATE,
                                         node(TableScanNode.class))));
 
-        Session sessionWithCollatePushdown = Session.builder(getSession())
-                .setCatalogSessionProperty("postgresql", "enable_string_pushdown_with_collate", "true")
-                .build();
-
-        Session session = joinPushdownEnabled(sessionWithCollatePushdown);
+        Session session = joinPushdownEnabled(withCollatePushdown(getSession()));
 
         // Disable DF here for the sake of negative test cases' expected plan. With DF enabled, some operators return in DF's FilterNode and some do not.
-        Session withoutDynamicFiltering = Session.builder(getSession())
+        Session withoutDynamicFiltering = Session.builder(withCollatePushdown(getSession()))
                 .setSystemProperty("enable_dynamic_filtering", "false")
-                .setCatalogSessionProperty("postgresql", "enable_string_pushdown_with_collate", "true")
                 .build();
 
         List<String> nonEqualities = Stream.concat(
@@ -1582,5 +1584,144 @@ public class TestPostgreSqlConnectorTest
         String tableName = testTable.getName();
         onRemoteDatabase().execute(format("ALTER TABLE %s ADD CONSTRAINT %s PRIMARY KEY (%s)", tableName, "pk_" + tableName, primaryKey));
         return testTable;
+    }
+
+    @Test
+    @Override
+    public void testCollatedVarcharPushdownCorrectness()
+    {
+        // TODO Correctness issue: the connector pushes = and IN down for columns with a nondeterministic collation. LIKE fails on them in PostgreSQL 12 and ignores case in PostgreSQL 18
+        assertThatThrownBy(super::testCollatedVarcharPushdownCorrectness)
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(12))
+                .hasMessageContaining("[Incorrect results for v = 'a']")
+                .hasMessageContaining("[Incorrect results for v IN ('a', 'b')]")
+                .hasMessageContaining("[Incorrect results for v LIKE 'a%']")
+                .hasMessageContaining("[Incorrect results for v NOT LIKE 'a%']")
+                .hasMessageContaining("[Incorrect results for v LIKE '_']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%\\_%']")
+                .hasMessageContaining("[Incorrect results for v LIKE '_[a]']")
+                .hasMessageContaining("[Incorrect results for v LIKE '_[a]' ESCAPE '!']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%\\\\%' ESCAPE '\\']")
+                .hasMessageContaining("[Incorrect results for v LIKE 'x!_%' ESCAPE '!']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%!%%' ESCAPE '!']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%a\\%b%']");
+    }
+
+    @Test
+    @Override
+    public void testDeleteWithCollatedVarcharPushdownCorrectness()
+    {
+        // TODO Correctness issue: the connector pushes = and IN down for columns with a nondeterministic collation. LIKE fails on them in PostgreSQL 12 and ignores case in PostgreSQL 18
+        assertThatThrownBy(super::testDeleteWithCollatedVarcharPushdownCorrectness)
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(12))
+                .hasMessageContaining("[Incorrect results for v = 'a']")
+                .hasMessageContaining("[Incorrect results for v IN ('a', 'b')]")
+                .hasMessageContaining("[Incorrect results for v LIKE 'a%']")
+                .hasMessageContaining("[Incorrect results for v NOT LIKE 'a%']")
+                .hasMessageContaining("[Incorrect results for v LIKE '_']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%\\_%']")
+                .hasMessageContaining("[Incorrect results for v LIKE '_[a]']")
+                .hasMessageContaining("[Incorrect results for v LIKE '_[a]' ESCAPE '!']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%\\\\%' ESCAPE '\\']")
+                .hasMessageContaining("[Incorrect results for v LIKE 'x!_%' ESCAPE '!']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%!%%' ESCAPE '!']")
+                .hasMessageContaining("[Incorrect results for v LIKE '%a\\%b%']");
+    }
+
+    @Test
+    @Override
+    public void testCollatedVarcharJoinPushdownCorrectness()
+    {
+        // TODO Correctness issue: the connector pushes =, <> and IS NOT DISTINCT FROM joins down for columns with a nondeterministic collation
+        assertThatThrownBy(super::testCollatedVarcharJoinPushdownCorrectness)
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(3))
+                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l JOIN %1$s r ON l.v = r.v]")
+                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v <> r.v]")
+                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v IS NOT DISTINCT FROM r.v]");
+    }
+
+    @Test
+    public void testVarcharPushdownCorrectnessWithCollate()
+    {
+        assertSelectPushdownCorrectness(
+                withCollatePushdown(getSession()),
+                () -> newTrinoTable("test_varchar_collate_pushdown_correctness", "(k integer, v varchar(10))"),
+                "varchar(10)",
+                varcharPushdownValues(),
+                varcharPushdownPredicates());
+    }
+
+    @Test
+    public void testCharPushdownCorrectnessWithCollate()
+    {
+        assertSelectPushdownCorrectness(
+                withCollatePushdown(getSession()),
+                () -> newTrinoTable("test_char_collate_pushdown_correctness", "(k integer, v char(10))"),
+                "char(10)",
+                charPushdownValues(),
+                charPushdownPredicates());
+    }
+
+    @Test
+    public void testDeleteWithVarcharPushdownCorrectnessWithCollate()
+    {
+        assertDeletePushdownCorrectness(
+                withCollatePushdown(getSession()),
+                () -> createTestTableForWrites("test_delete_varchar_collate_pushdown_correctness", "(k integer, v varchar(10))", "k"),
+                varcharPushdownValues(),
+                varcharPushdownPredicates());
+    }
+
+    @Test
+    public void testDeleteWithCharPushdownCorrectnessWithCollate()
+    {
+        assertDeletePushdownCorrectness(
+                withCollatePushdown(getSession()),
+                () -> createTestTableForWrites("test_delete_char_collate_pushdown_correctness", "(k integer, v char(10))", "k"),
+                charPushdownValues(),
+                charPushdownPredicates());
+    }
+
+    @Test
+    public void testVarcharJoinPushdownCorrectnessWithCollate()
+    {
+        assertJoinPushdownCorrectness(
+                withCollatePushdown(joinPushdownEnabled(getSession())),
+                () -> newTrinoTable("test_varchar_join_collate_pushdown_correctness", "(k integer, v varchar(10))"),
+                varcharPushdownValues());
+    }
+
+    @Test
+    public void testCharJoinPushdownCorrectnessWithCollate()
+    {
+        assertJoinPushdownCorrectness(
+                withCollatePushdown(joinPushdownEnabled(getSession())),
+                () -> newTrinoTable("test_char_join_collate_pushdown_correctness", "(k integer, v char(10))"),
+                charPushdownValues());
+    }
+
+    @Test
+    public void testCharLegacyJoinPushdownCorrectnessWithCollate()
+    {
+        Session legacyJoinPushdown = Session.builder(withCollatePushdown(joinPushdownEnabled(getSession())))
+                .setCatalogSessionProperty("postgresql", "complex_join_pushdown_enabled", "false")
+                .build();
+        assertJoinPushdownCorrectness(
+                legacyJoinPushdown,
+                () -> newTrinoTable("test_char_legacy_join_collate_pushdown_correctness", "(k integer, v char(10))"),
+                charPushdownValues());
+    }
+
+    private static Session withCollatePushdown(Session session)
+    {
+        return Session.builder(session)
+                .setCatalogSessionProperty("postgresql", "enable_string_pushdown_with_collate", "true")
+                .build();
+    }
+
+    @Override
+    protected TestTable createCollatedVarcharTable(String namePrefix)
+    {
+        return new TestTable(onRemoteDatabase(), "tpch." + namePrefix, "(k integer PRIMARY KEY, v varchar(10) COLLATE case_insensitive)");
     }
 }

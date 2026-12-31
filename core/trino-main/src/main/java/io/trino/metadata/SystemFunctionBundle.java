@@ -102,6 +102,7 @@ import io.trino.operator.scalar.ArrayElementAtFunction;
 import io.trino.operator.scalar.ArrayExceptFunction;
 import io.trino.operator.scalar.ArrayFilterFunction;
 import io.trino.operator.scalar.ArrayFirstFunction;
+import io.trino.operator.scalar.ArrayFlattenFunction;
 import io.trino.operator.scalar.ArrayHistogramFunction;
 import io.trino.operator.scalar.ArrayIntersectFunction;
 import io.trino.operator.scalar.ArrayJoin;
@@ -169,6 +170,9 @@ import io.trino.operator.scalar.MultimapFromEntriesFunction;
 import io.trino.operator.scalar.QuantileDigestFunctions;
 import io.trino.operator.scalar.Re2JRegexpFunctions;
 import io.trino.operator.scalar.Re2JRegexpReplaceLambdaFunction;
+import io.trino.operator.scalar.RegulatorRegexpCasts;
+import io.trino.operator.scalar.RegulatorRegexpFunctions;
+import io.trino.operator.scalar.RegulatorRegexpReplaceLambdaFunction;
 import io.trino.operator.scalar.RepeatFunction;
 import io.trino.operator.scalar.SequenceFunction;
 import io.trino.operator.scalar.SessionFunctions;
@@ -276,9 +280,11 @@ import io.trino.type.HyperLogLogOperators;
 import io.trino.type.IntegerOperators;
 import io.trino.type.IpAddressOperators;
 import io.trino.type.LikeFunctions;
+import io.trino.type.LikePatternFunctions;
 import io.trino.type.NumberOperators;
 import io.trino.type.QuantileDigestOperators;
 import io.trino.type.RealOperators;
+import io.trino.type.RegulatorLikePatternFunctions;
 import io.trino.type.SmallintOperators;
 import io.trino.type.TDigestOperators;
 import io.trino.type.TinyintOperators;
@@ -293,7 +299,6 @@ import io.trino.type.setdigest.SetDigestOperators;
 
 import static io.trino.operator.aggregation.ReduceAggregationFunction.REDUCE_AGG;
 import static io.trino.operator.scalar.ArrayConcatFunction.ARRAY_CONCAT_FUNCTION;
-import static io.trino.operator.scalar.ArrayFlattenFunction.ARRAY_FLATTEN_FUNCTION;
 import static io.trino.operator.scalar.ArrayReduceFunction.ARRAY_REDUCE_FUNCTION;
 import static io.trino.operator.scalar.ArraySubscriptOperator.ARRAY_SUBSCRIPT;
 import static io.trino.operator.scalar.ArrayToElementConcatFunction.ARRAY_TO_ELEMENT_CONCAT_FUNCTION;
@@ -551,6 +556,7 @@ public final class SystemFunctionBundle
                 .scalars(JsonOperators.class)
                 .scalars(FailureFunction.class)
                 .scalars(JoniRegexpCasts.class)
+                .scalars(RegulatorRegexpCasts.class)
                 .scalars(CharacterStringCasts.class)
                 .scalars(CharToVarcharCast.class)
                 .scalars(LuhnCheckFunction.class)
@@ -599,9 +605,10 @@ public final class SystemFunctionBundle
                 .function(MAP_ELEMENT_AT)
                 .function(new MapConcatFunction(blockTypeOperators))
                 .function(new MapToMapCast(blockTypeOperators))
-                .function(ARRAY_FLATTEN_FUNCTION)
+                .scalar(ArrayFlattenFunction.class)
                 .function(ARRAY_CONCAT_FUNCTION)
-                .functions(ARRAY_SUBSCRIPT, JSON_TO_ARRAY, JSON_STRING_TO_ARRAY, JSON_STRING_ARRAY_EXTRACT_SCALAR)
+                .function(ARRAY_SUBSCRIPT)
+                .functions(JSON_TO_ARRAY, JSON_STRING_TO_ARRAY, JSON_STRING_ARRAY_EXTRACT_SCALAR)
                 .aggregates(ArrayAggregationFunction.class)
                 .aggregates(ListaggAggregationFunction.class)
                 .functions(new MapSubscriptOperator())
@@ -684,11 +691,6 @@ public final class SystemFunctionBundle
                 .aggregates(BigintApproximateMostFrequent.class)
                 .aggregates(VarcharApproximateMostFrequent.class)
                 .scalar(ArrayHistogramFunction.class);
-
-        // TODO (https://github.com/trinodb/trino/issues/30778) Restore char/varchar dynamic filtering domain coercion
-//        if (featuresConfig.isLegacyVarcharToCharCoercion()) {
-//            builder.scalars(LegacyVarcharToCharSaturatedFloorCast.class);
-//        }
 
         // timestamp operators and functions
         builder
@@ -822,10 +824,19 @@ public final class SystemFunctionBundle
                 builder.scalars(JoniRegexpFunctions.class);
                 builder.scalar(JoniRegexpReplaceLambdaFunction.class);
             }
+            case REGULATOR -> {
+                builder.scalars(RegulatorRegexpFunctions.class);
+                builder.scalar(RegulatorRegexpReplaceLambdaFunction.class);
+            }
             case RE2J -> {
                 builder.scalars(Re2JRegexpFunctions.class);
                 builder.scalar(Re2JRegexpReplaceLambdaFunction.class);
             }
+        }
+
+        switch (featuresConfig.getLikeLibrary()) {
+            case TRINO -> builder.scalars(LikePatternFunctions.class);
+            case REGULATOR -> builder.scalars(RegulatorLikePatternFunctions.class);
         }
 
         return builder.build();

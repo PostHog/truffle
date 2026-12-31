@@ -22,10 +22,9 @@ import io.trino.blob.cache.alluxio.AlluxioBlobCachePlugin;
 import io.trino.plugin.iceberg.util.FileOperationUtils.FileType;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,8 +42,8 @@ import static io.trino.plugin.iceberg.util.FileOperationUtils.FileType.SNAPSHOT;
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 import static java.util.stream.Collectors.toCollection;
 
-// single-threaded as DistributedQueryRunner.spans is shared mutable state
-@Execution(ExecutionMode.SAME_THREAD)
+// Run methods sequentially as DistributedQueryRunner.spans is shared mutable state
+@SequentialMethods
 public class TestIcebergAlluxioCacheFileOperations
         extends AbstractTestQueryFramework
 {
@@ -103,7 +102,6 @@ public class TestIcebergAlluxioCacheFileOperations
                         .add(new CacheOperation("Alluxio.readCached", METADATA_JSON))
                         .add(new CacheOperation("Alluxio.writeCache", METADATA_JSON))
                         .add(new CacheOperation("Alluxio.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("Input.readFully", MANIFEST), 2)
                         .addCopies(new CacheOperation("Alluxio.readCached", MANIFEST), 2)
                         .addCopies(new CacheOperation("Alluxio.writeCache", MANIFEST), 2)
@@ -114,9 +112,7 @@ public class TestIcebergAlluxioCacheFileOperations
                 ImmutableMultiset.<CacheOperation>builder()
                         .addCopies(new CacheOperation("Alluxio.readCached", DATA), 2)
                         .add(new CacheOperation("Alluxio.readCached", METADATA_JSON))
-                        .add(new CacheOperation("InputFile.length", METADATA_JSON))
                         .add(new CacheOperation("Alluxio.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("Alluxio.readCached", MANIFEST), 2)
                         .build());
 
@@ -135,7 +131,6 @@ public class TestIcebergAlluxioCacheFileOperations
                         .addCopies(new CacheOperation("Alluxio.readCached", METADATA_JSON), 2)
                         .add(new CacheOperation("Alluxio.writeCache", METADATA_JSON))
                         .add(new CacheOperation("Alluxio.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("Input.readFully", MANIFEST), 3)
                         .addCopies(new CacheOperation("Alluxio.readCached", MANIFEST), 5)
                         .addCopies(new CacheOperation("Alluxio.writeCache", MANIFEST), 3)
@@ -147,8 +142,6 @@ public class TestIcebergAlluxioCacheFileOperations
                         .addCopies(new CacheOperation("Alluxio.readCached", METADATA_JSON), 2)
                         .add(new CacheOperation("Alluxio.readCached", SNAPSHOT))
                         .addCopies(new CacheOperation("Alluxio.readCached", MANIFEST), 5)
-                        .add(new CacheOperation("InputFile.length", METADATA_JSON))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .build());
     }
 

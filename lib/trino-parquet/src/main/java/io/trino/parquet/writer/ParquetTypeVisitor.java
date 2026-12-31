@@ -111,7 +111,7 @@ public class ParquetTypeVisitor<T>
             }
         }
         if (LogicalTypeAnnotation.variantType(Header.VERSION).equals(annotation)) {
-            // The visitor checks the fields, which are metadata, value, and for a shredded VARIANT, typed_value
+            checkArgument(group.containsField("metadata") && group.containsField("value"), "Invalid variant: expected at least the fields metadata and value: %s", group);
             return visitor.variant(group);
         }
         return visitor.struct(group, visitFields(group, visitor));

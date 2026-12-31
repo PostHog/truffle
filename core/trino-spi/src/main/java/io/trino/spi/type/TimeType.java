@@ -26,6 +26,8 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.Optional;
+import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
@@ -34,11 +36,11 @@ import static io.trino.spi.function.OperatorType.HASH_CODE;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.rescale;
-import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
 import static java.lang.String.format;
 import static java.lang.invoke.MethodHandles.lookup;
 
@@ -49,7 +51,11 @@ public final class TimeType
         extends AbstractLongType
 {
     public static final String NAME = "time";
-    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = extractOperatorDeclaration(TimeType.class, lookup(), long.class);
+    private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = TypeOperatorDeclaration.builder(long.class)
+            .addOperators(TimeType.class, lookup())
+            .sortKeyPrefixExact(true)
+            .sortKeyPrefixBits(57)
+            .build();
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
     public static final int MAX_PRECISION = 12;
@@ -70,11 +76,15 @@ public final class TimeType
     public static final TimeType TIME_PICOS = createTimeType(12);
 
     private final int precision;
+    private final long step;
+    private final Range range;
 
     private TimeType(int precision)
     {
         super(new TypeDescriptor(NAME, TypeParameter.numericParameter(precision)));
         this.precision = precision;
+        this.step = rescale(PICOSECONDS_PER_SECOND, precision, 0);
+        this.range = new Range(0L, PICOSECONDS_PER_DAY - step);
     }
 
     public static TimeType createTimeType(int precision)
@@ -88,12 +98,6 @@ public final class TimeType
     public int getPrecision()
     {
         return precision;
-    }
-
-    @Override
-    public String getDisplayName()
-    {
-        return NAME + "(" + precision + ")";
     }
 
     @Override
@@ -115,7 +119,7 @@ public final class TimeType
     @Override
     public Optional<Range> getRange()
     {
-        return Optional.of(new Range(0L, PICOSECONDS_PER_DAY));
+        return Optional.of(range);
     }
 
     @Override
@@ -125,17 +129,30 @@ public final class TimeType
         if (0 == value) {
             return Optional.empty();
         }
-        return Optional.of(value - rescale(PICOSECONDS_PER_SECOND, getPrecision(), 0));
+        return Optional.of(value - step);
     }
 
     @Override
     public Optional<Object> getNextValue(Object object)
     {
         long value = (long) object;
-        if (PICOSECONDS_PER_DAY == value) {
+        if ((long) range.getMax() == value) {
             return Optional.empty();
         }
-        return Optional.of(value + rescale(PICOSECONDS_PER_SECOND, getPrecision(), 0));
+        return Optional.of(value + step);
+    }
+
+    @Override
+    public Optional<Stream<?>> getDiscreteValues(Range range)
+    {
+        long min = (long) range.getMin();
+        long max = (long) range.getMax();
+        if (min % step != 0 || max % step != 0) {
+            return Optional.empty();
+        }
+        return Optional.of(LongStream.rangeClosed(min / step, max / step)
+                .map(value -> value * step)
+                .boxed());
     }
 
     @ScalarOperator(READ_VALUE)
@@ -175,6 +192,13 @@ public final class TimeType
     private static long xxHash64Operator(long value)
     {
         return XxHash64.hash(value);
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixOperator(long value)
+    {
+        // picoseconds of day fit in 57 bits
+        return value << 7;
     }
 
     @ScalarOperator(COMPARISON_UNORDERED_LAST)

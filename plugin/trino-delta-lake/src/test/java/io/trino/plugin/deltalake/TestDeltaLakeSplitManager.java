@@ -26,6 +26,7 @@ import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler;
 import io.trino.plugin.deltalake.metastore.file.DeltaLakeFileMetastoreTableOperationsProvider;
 import io.trino.plugin.deltalake.statistics.CachingExtendedStatisticsAccess;
+import io.trino.plugin.deltalake.statistics.CachingTableStatisticsProvider;
 import io.trino.plugin.deltalake.statistics.ExtendedStatistics;
 import io.trino.plugin.deltalake.statistics.MetaDirStatisticsAccess;
 import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
@@ -70,6 +71,7 @@ import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorS
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.node.TestingInternalNodeManager.CURRENT_NODE;
+import static io.trino.plugin.deltalake.metastore.DeltaTableType.MANAGED_TABLE;
 import static io.trino.plugin.hive.metastore.file.TestingFileHiveMetastore.createTestingFileHiveMetastore;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.Math.clamp;
@@ -92,7 +94,7 @@ public class TestDeltaLakeSplitManager
     private static final DeltaLakeTableHandle tableHandle = new DeltaLakeTableHandle(
             "schema",
             "table",
-            true,
+            MANAGED_TABLE,
             TABLE_PATH,
             metadataEntry,
             new ProtocolEntry(1, 2, Optional.empty(), Optional.empty()),
@@ -106,7 +108,7 @@ public class TestDeltaLakeSplitManager
     private static final DeltaLakeTableHandle optimizeTableHandle = new DeltaLakeTableHandle(
             "schema",
             "table",
-            true,
+            MANAGED_TABLE,
             TABLE_PATH,
             metadataEntry,
             new ProtocolEntry(1, 2, Optional.empty(), Optional.empty()),
@@ -143,7 +145,7 @@ public class TestDeltaLakeSplitManager
         List<AddFileEntry> addFileEntries = ImmutableList.of(addFileEntryOfSize(absoluteRawEncodedFilePath, fileSize));
         DeltaLakeConfig deltaLakeConfig = new DeltaLakeConfig()
                 .setMaxSplitSize(DataSize.ofBytes(5_000));
-        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight();
+        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight().toDouble();
 
         DeltaLakeSplitManager splitManager = setupSplitManager(addFileEntries, deltaLakeConfig);
         List<DeltaLakeSplit> splits = getSplits(splitManager, deltaLakeConfig);
@@ -165,7 +167,7 @@ public class TestDeltaLakeSplitManager
         List<AddFileEntry> addFileEntries = ImmutableList.of(addFileEntryOfSize(FILE_PATH, fileSize));
         DeltaLakeConfig deltaLakeConfig = new DeltaLakeConfig()
                 .setMaxSplitSize(DataSize.ofBytes(20_000));
-        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight();
+        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight().toDouble();
 
         DeltaLakeSplitManager splitManager = setupSplitManager(addFileEntries, deltaLakeConfig);
         List<DeltaLakeSplit> splits = getSplits(splitManager, deltaLakeConfig);
@@ -188,7 +190,7 @@ public class TestDeltaLakeSplitManager
         List<AddFileEntry> addFileEntries = ImmutableList.of(addFileEntryOfSize(FILE_PATH, firstFileSize), addFileEntryOfSize(FILE_PATH, secondFileSize));
         DeltaLakeConfig deltaLakeConfig = new DeltaLakeConfig()
                 .setMaxSplitSize(DataSize.ofBytes(10_000));
-        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight();
+        double minimumAssignedSplitWeight = deltaLakeConfig.getMinimumAssignedSplitWeight().toDouble();
 
         DeltaLakeSplitManager splitManager = setupSplitManager(addFileEntries, deltaLakeConfig);
 
@@ -257,10 +259,12 @@ public class TestDeltaLakeSplitManager
                 new FileFormatDataSourceStats(),
                 jsonCodec(LastCheckpoint.class),
                 new DeltaLakeConfig(),
+                new ParquetWriterConfig(),
                 newDirectExecutorService());
 
         TransactionLogReaderFactory transactionLogReaderFactory = new FileSystemTransactionLogReaderFactory(fileSystemFactory);
         HiveMetastoreFactory hiveMetastoreFactory = HiveMetastoreFactory.ofInstance(createTestingFileHiveMetastore(new MemoryFileSystemFactory(), Location.of("memory:///")), false);
+        CachingExtendedStatisticsAccess statisticsAccess = new CachingExtendedStatisticsAccess(new MetaDirStatisticsAccess(new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()), new JsonCodecFactory().jsonCodec(ExtendedStatistics.class)), new DeltaLakeConfig());
         DeltaLakeMetadataFactory metadataFactory = new DeltaLakeMetadataFactory(
                 hiveMetastoreFactory,
                 new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()),
@@ -272,7 +276,8 @@ public class TestDeltaLakeSplitManager
                 new FileSystemTransactionLogWriterFactory(new TransactionLogSynchronizerManager(ImmutableMap.of(), new NoIsolationSynchronizer(new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider())))),
                 CURRENT_NODE,
                 checkpointWriterManager,
-                new CachingExtendedStatisticsAccess(new MetaDirStatisticsAccess(new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()), new JsonCodecFactory().jsonCodec(ExtendedStatistics.class))),
+                statisticsAccess,
+                new CachingTableStatisticsProvider(typeManager, transactionLogAccess, statisticsAccess, new DeltaLakeConfig()),
                 true,
                 false,
                 new NodeVersion("test_version"),
@@ -285,7 +290,7 @@ public class TestDeltaLakeSplitManager
         ConnectorSession session = testingConnectorSessionWithConfig(deltaLakeConfig);
         DeltaLakeTransactionManager deltaLakeTransactionManager = new DeltaLakeTransactionManager(metadataFactory);
         deltaLakeTransactionManager.begin(transactionHandle);
-        deltaLakeTransactionManager.get(transactionHandle, session.getIdentity()).getSnapshot(session, tableHandle, Optional.empty());
+        deltaLakeTransactionManager.get(transactionHandle, session.getIdentity()).getSnapshot(session, tableHandle);
         return new DeltaLakeSplitManager(
                 typeManager,
                 transactionLogAccess,

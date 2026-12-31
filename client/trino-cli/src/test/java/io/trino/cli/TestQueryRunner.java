@@ -110,7 +110,9 @@ public class TestQueryRunner
                 httpClient,
                 segmentHttpClient,
                 1000,
-                500);
+                500,
+                AgentLimits.DEFAULT,
+                false);
 
         queryRunner.close();
 
@@ -120,11 +122,14 @@ public class TestQueryRunner
         assertThat(segmentHttpClient.cache().isClosed()).isTrue();
     }
 
-    static TrinoUri createTrinoUri(MockWebServer server, boolean insecureSsl)
+    static TrinoUri createTrinoUri(MockWebServer server, boolean skipSslVerification)
     {
         Properties properties = new Properties();
         properties.setProperty(PropertyName.EXTERNAL_AUTHENTICATION_REDIRECT_HANDLERS.toString(), PRINT.name());
-        properties.setProperty(PropertyName.SSL.toString(), Boolean.toString(!insecureSsl));
+        properties.setProperty(PropertyName.SSL.toString(), "true");
+        if (skipSslVerification) {
+            properties.setProperty(PropertyName.SSL_VERIFICATION.toString(), "NONE");
+        }
         return TrinoUri.create(server.url("/").uri(), properties);
     }
 
@@ -147,19 +152,23 @@ public class TestQueryRunner
 
     static String createResults(MockWebServer server)
     {
+        return createResults(server, 123);
+    }
+
+    static String createResults(MockWebServer server, long value)
+    {
         QueryResults queryResults = new QueryResults(
                 "20160128_214710_00012_rk68b",
                 server.url("/query.html?20160128_214710_00012_rk68b").uri(),
                 null,
                 null,
                 ImmutableList.of(new Column("_col0", BIGINT, new ClientTypeSignature(BIGINT))),
-                TypedQueryData.of(ImmutableList.of(ImmutableList.of(123))),
+                TypedQueryData.of(ImmutableList.of(ImmutableList.of(value))),
                 StatementStats.builder()
                         .setState("FINISHED")
                         .setProgressPercentage(OptionalDouble.empty())
                         .setRunningPercentage(OptionalDouble.empty())
                         .build(),
-                // new StatementStats("FINISHED", false, true, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null),
                 null,
                 ImmutableList.of(),
                 null,
@@ -175,7 +184,9 @@ public class TestQueryRunner
                 clientSession,
                 false,
                 1000,
-                500);
+                500,
+                AgentLimits.DEFAULT,
+                false);
     }
 
     static PrintStream nullPrintStream()

@@ -13,7 +13,6 @@
  */
 package io.trino.sql.planner;
 
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.json.JsonCodec;
@@ -54,6 +53,7 @@ import io.trino.type.InternalTypeManager;
 import io.trino.type.SqlJsonPathType;
 import io.trino.type.TypeDescriptorDeserializer;
 import io.trino.type.TypeDeserializer;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -68,6 +68,12 @@ public final class TestingPlannerContext
 {
     public static final PlannerContext PLANNER_CONTEXT = plannerContextBuilder().build();
 
+    private static class DefaultSystemFunctionsHolder
+    {
+        private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
+        private static final FunctionBundle SYSTEM_FUNCTIONS = SystemFunctionBundle.create(new FeaturesConfig(), TYPE_OPERATORS, new BlockTypeOperators(TYPE_OPERATORS), UNKNOWN);
+    }
+
     private TestingPlannerContext() {}
 
     public static Builder plannerContextBuilder()
@@ -79,6 +85,7 @@ public final class TestingPlannerContext
     {
         private Metadata metadata;
         private TransactionManager transactionManager;
+        private FeaturesConfig featuresConfig;
         private final List<Type> types = new ArrayList<>();
         private final List<ParametricType> parametricTypes = new ArrayList<>();
         private final List<FunctionBundle> functionBundles = new ArrayList<>();
@@ -98,6 +105,12 @@ public final class TestingPlannerContext
             checkState(this.metadata == null, "metadata already set");
             checkState(this.transactionManager == null, "transactionManager already set");
             this.transactionManager = requireNonNull(transactionManager, "transactionManager is null");
+            return this;
+        }
+
+        public Builder withFeaturesConfig(FeaturesConfig featuresConfig)
+        {
+            this.featuresConfig = requireNonNull(featuresConfig, "featuresConfig is null");
             return this;
         }
 
@@ -121,8 +134,14 @@ public final class TestingPlannerContext
 
         public PlannerContext build()
         {
-            FeaturesConfig featuresConfig = new FeaturesConfig();
-            TypeOperators typeOperators = new TypeOperators();
+            FeaturesConfig featuresConfig = this.featuresConfig == null ? new FeaturesConfig() : this.featuresConfig;
+            boolean useDefaultSystemFunctions = this.featuresConfig == null
+                    && types.isEmpty()
+                    && parametricTypes.isEmpty()
+                    && functionBundles.stream().allMatch(bundle -> bundle.getFunctions().isEmpty());
+            TypeOperators typeOperators = useDefaultSystemFunctions
+                    ? DefaultSystemFunctionsHolder.TYPE_OPERATORS
+                    : new TypeOperators();
 
             TypeRegistry typeRegistry = new TypeRegistry(typeOperators, featuresConfig);
             TypeManager typeManager = new InternalTypeManager(typeRegistry);
@@ -133,7 +152,9 @@ public final class TestingPlannerContext
                     () -> { throw new UnsupportedOperationException(); },
                     () -> { throw new UnsupportedOperationException(); },
                     () -> { throw new UnsupportedOperationException(); });
-            globalFunctionCatalog.addFunctions(SystemFunctionBundle.create(featuresConfig, typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
+            globalFunctionCatalog.addFunctions(useDefaultSystemFunctions
+                    ? DefaultSystemFunctionsHolder.SYSTEM_FUNCTIONS
+                    : SystemFunctionBundle.create(featuresConfig, typeOperators, new BlockTypeOperators(typeOperators), UNKNOWN));
             functionBundles.forEach(globalFunctionCatalog::addFunctions);
 
             BlockEncodingSerde blockEncodingSerde = new InternalBlockEncodingSerde(TESTING_BLOCK_ENCODING_MANAGER, typeManager);

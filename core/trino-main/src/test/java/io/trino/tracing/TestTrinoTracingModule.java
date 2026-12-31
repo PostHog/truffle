@@ -13,7 +13,6 @@
  */
 package io.trino.tracing;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Injector;
@@ -56,6 +55,7 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -262,7 +262,7 @@ public class TestTrinoTracingModule
             try {
                 assertThat(child.isRecording()).isTrue();
                 assertThat(child.getSpanContext().getTraceId()).isEqualTo(parent.getTraceId());
-                ObjectMapper mapper = injector.getInstance(ObjectMapper.class);
+                JsonMapper mapper = injector.getInstance(JsonMapper.class);
                 Span deserialized = mapper.readValue(mapper.writeValueAsString(child), Span.class);
                 assertThat(deserialized.getSpanContext().getTraceId()).isEqualTo(child.getSpanContext().getTraceId());
                 assertThat(deserialized.getSpanContext().getSpanId()).isEqualTo(child.getSpanContext().getSpanId());

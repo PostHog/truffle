@@ -15,6 +15,7 @@ package io.trino.parquet.writer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.OutputStreamSliceOutput;
 import io.airlift.slice.Slice;
@@ -32,6 +33,7 @@ import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
+import io.trino.parquet.reader.TrinoColumnIndexStore;
 import io.trino.parquet.writer.ColumnWriter.BufferData;
 import io.trino.parquet.writer.ColumnWriter.CompressionStats;
 import io.trino.spi.Page;
@@ -55,6 +57,7 @@ import org.apache.parquet.format.TypeDefinedOrder;
 import org.apache.parquet.format.Uncompressed;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.format.XxHash;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
@@ -65,10 +68,12 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -76,10 +81,12 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.slice.SizeOf.SIZE_OF_INT;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.parquet.ParquetMetadataConverter.toParquetOffsetIndex;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
@@ -108,17 +115,26 @@ public class ParquetWriter
 
     private final OutputStreamSliceOutput outputStream;
     private final ParquetWriterOptions writerOption;
-    private final MessageType messageType;
     private final int chunkMaxBytes;
     private final Map<List<String>, Type> primitiveTypes;
     private final CompressionCodec compressionCodec;
     private final CompressionBuffers compressionBuffers = new CompressionBuffers();
     private final Optional<DateTimeZone> parquetTimeZone;
-    private final FileFooter fileFooter;
+    private final String createdBy;
     private final ImmutableList.Builder<List<Optional<BloomFilter>>> bloomFilterGroups = ImmutableList.builder();
     private final Optional<ParquetWriteValidationBuilder> validationBuilder;
 
-    private List<ColumnWriter> columnWriters;
+    private MessageType messageType;
+    // Holds the first pages while the schema of the file still depends on them, and is null afterward
+    @Nullable
+    private VariantSchemaSelector schemaSelector;
+    // Null while there is a schema selector, and after writing the first pages failed
+    @Nullable
+    private FileFooter fileFooter;
+    private List<ColumnWriter> columnWriters = ImmutableList.of();
+    private final List<List<PageIndexes>> rowGroupPageIndexes = new ArrayList<>();
+    private long pageIndexRetainedBytes;
+    private long bufferedPageIndexBytes;
     private int rows;
     private long estimatedBufferedBytes;
     // the page sink asks for the retained size before and after every page, and walking all column writers each time is costly
@@ -145,26 +161,27 @@ public class ParquetWriter
         this.validationBuilder = requireNonNull(validationBuilder, "validationBuilder is null");
         this.outputStream = new OutputStreamSliceOutput(requireNonNull(outputStream, "outputStream is null"));
         this.messageType = requireNonNull(messageType, "messageType is null");
-        // The validation reads the file back with ParquetReader, which does not read shredded VARIANT groups
-        checkArgument(validationBuilder.isEmpty() || !hasShreddedVariant(messageType), "Write validation does not support shredded VARIANT columns");
         this.primitiveTypes = requireNonNull(primitiveTypes, "primitiveTypes is null");
         this.writerOption = requireNonNull(writerOption, "writerOption is null");
+        // The validation compares the exact variants, and normalizing changes them
+        checkArgument(validationBuilder.isEmpty() || !writerOption.isNormalizeShreddedVariants() || !hasShreddedVariant(messageType), "Write validation does not support normalized shredded VARIANT columns");
         this.compressionCodec = requireNonNull(compressionCodec, "compressionCodec is null");
         this.parquetTimeZone = requireNonNull(parquetTimeZone, "parquetTimeZone is null");
-        String createdBy = formatCreatedBy(requireNonNull(trinoVersion, "trinoVersion is null"));
-        this.fileFooter = new FileFooter(messageType, createdBy, parquetTimeZone);
+        this.createdBy = formatCreatedBy(requireNonNull(trinoVersion, "trinoVersion is null"));
 
         recordValidation(validation -> validation.setTimeZone(parquetTimeZone.map(DateTimeZone::getID)));
-        recordValidation(validation -> validation.setColumns(messageType.getColumns()));
         recordValidation(validation -> validation.setCreatedBy(createdBy));
-        initColumnWriters();
         this.chunkMaxBytes = max(1, writerOption.getMaxRowGroupSize() / 2);
+        this.schemaSelector = VariantSchemaSelector.create(messageType, writerOption.getVariantShreddingMode(), chunkMaxBytes).orElse(null);
+        if (schemaSelector == null) {
+            initFile();
+        }
         updateRetainedBytes();
     }
 
     public long getEstimatedWrittenBytes()
     {
-        return outputStream.longSize() + estimatedBufferedBytes;
+        return outputStream.longSize() + (schemaSelector == null ? 0 : schemaSelector.getSizeInBytes()) + estimatedBufferedBytes + bufferedPageIndexBytes;
     }
 
     public long getRetainedBytes()
@@ -181,10 +198,49 @@ public class ParquetWriter
             return;
         }
 
-        checkArgument(page.getChannelCount() == columnWriters.size());
+        checkArgument(page.getChannelCount() == messageType.getFieldCount());
 
         recordValidation(validation -> validation.addPage(page));
 
+        if (schemaSelector == null) {
+            writePage(page);
+        }
+        else {
+            schemaSelector.addPage(page);
+            if (schemaSelector.isReady()) {
+                writeSamplePages();
+            }
+        }
+        updateRetainedBytes();
+    }
+
+    private void writeSamplePages()
+            throws IOException
+    {
+        VariantSchemaSelector selector = schemaSelector;
+        try {
+            messageType = selector.selectSchema();
+            initFile();
+            for (Page page : selector.getPages()) {
+                writePage(page);
+            }
+        }
+        catch (Throwable e) {
+            // The file must not be finished without these rows
+            fileFooter = null;
+            throw e;
+        }
+        finally {
+            // The pages must not stay in memory when a write fails
+            schemaSelector = null;
+            updateRetainedBytes();
+        }
+    }
+
+    private void writePage(Page page)
+            throws IOException
+    {
+        checkFileInitialized();
         int writeOffset = 0;
         while (writeOffset < page.getPositionCount()) {
             Page chunk = page.getRegion(writeOffset, min(page.getPositionCount() - writeOffset, min(writerOption.getBatchSize(), writerOption.getMaxRowGroupRowCount() - rows)));
@@ -197,7 +253,11 @@ public class ParquetWriter
             writeOffset += chunk.getPositionCount();
             writeChunk(chunk);
         }
-        updateRetainedBytes();
+    }
+
+    private void checkFileInitialized()
+    {
+        checkState(fileFooter != null, "File is not initialized, because an earlier write failed");
     }
 
     private void writeChunk(Page page)
@@ -229,12 +289,18 @@ public class ParquetWriter
         closed = true;
 
         try (outputStream) {
+            if (schemaSelector != null) {
+                writeSamplePages();
+            }
+            checkFileInitialized();
             columnWriters.forEach(ColumnWriter::close);
             flush();
             columnWriters = ImmutableList.of();
             compressionBuffers.clear();
             fileMetaData = fileFooter.createFileMetadata();
             writeBloomFilters(fileMetaData.getRow_groups(), bloomFilterGroups.build());
+            // Page indexes go right before the footer so the reader's footer tail read covers them
+            writePageIndexes();
             writeFooter();
         }
         estimatedBufferedBytes = 0;
@@ -256,8 +322,9 @@ public class ParquetWriter
                 }
             }
         }
-        catch (IOException e) {
-            if (e instanceof ParquetCorruptionException pce) {
+        catch (IOException | UncheckedIOException e) {
+            Throwable cause = e instanceof UncheckedIOException ioException ? ioException.getCause() : e;
+            if (cause instanceof ParquetCorruptionException pce) {
                 throw pce;
             }
             throw new ParquetCorruptionException(input.getId(), "Validation failed with exception %s", e);
@@ -290,15 +357,22 @@ public class ParquetWriter
             columnFields.add(new Column(
                     messageColumnIO.getName(),
                     constructField(
+                            input.getId(),
                             writeValidation.getTypes().get(i),
                             lookupColumnByName(messageColumnIO, writeValidation.getColumnNames().get(i)))
                             .orElseThrow()));
         }
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileMetaData.getSchema(), fileMetaData.getSchema());
+        Set<ColumnPath> columnsRead = descriptorsByPath.values().stream()
+                .map(descriptor -> ColumnPath.get(descriptor.getPath()))
+                .collect(toImmutableSet());
         long nextStart = 0;
         ImmutableList.Builder<RowGroupInfo> rowGroupInfoBuilder = ImmutableList.builder();
         for (BlockMetadata block : parquetMetadata.getBlocks()) {
-            rowGroupInfoBuilder.add(new RowGroupInfo(createPrunedColumnsMetadata(block, input.getId(), descriptorsByPath), nextStart, Optional.empty()));
+            rowGroupInfoBuilder.add(new RowGroupInfo(
+                    createPrunedColumnsMetadata(block, input.getId(), descriptorsByPath),
+                    nextStart,
+                    Optional.of(new TrinoColumnIndexStore(input, block, columnsRead, ImmutableSet.of(), Optional.empty(), Optional.empty()))));
             nextStart += block.rowCount();
         }
         return new ParquetReader(
@@ -311,10 +385,13 @@ public class ParquetWriter
                 newSimpleAggregatedMemoryContext(),
                 ParquetReaderOptions.defaultOptions(),
                 exception -> {
+                    if (exception instanceof IOException ioException) {
+                        return new UncheckedIOException(ioException);
+                    }
                     throwIfUnchecked(exception);
                     return new RuntimeException(exception);
                 },
-                Optional.empty(),
+                ImmutableList.of(),
                 Optional.of(writeValidation),
                 Optional.empty());
     }
@@ -339,10 +416,17 @@ public class ParquetWriter
     // Parquet File Layout:
     //
     // MAGIC
-    // variable: Data
+    // variable: Data (row groups)
+    // variable: Bloom Filters (optional)
+    // variable: Page Indexes (optional, grouped per row group: column indexes then offset indexes)
     // variable: Metadata
     // 4 bytes: MetadataLength
     // MAGIC
+    //
+    // Unlike parquet-java (which writes all column indexes, all offset indexes, then Bloom filters),
+    // Bloom filters are written first so large filters do not push page indexes out of the reader's
+    // footer tail read, and page indexes are grouped per row group so a partial tail read is more
+    // likely to cover an entire row group.
     private void flush()
             throws IOException
     {
@@ -385,12 +469,32 @@ public class ParquetWriter
         CompressionStats compressionStats = columnWriters.stream()
                 .map(ColumnWriter::getCompressionStats)
                 .reduce(CompressionStats.EMPTY, CompressionStats::add);
-        updateRowGroups(columnMetaDataBuilder.build(), outputStream.longSize(), compressionStats);
+        RowGroup rowGroup = updateRowGroups(columnMetaDataBuilder.build(), outputStream.longSize(), compressionStats);
 
         // flush pages
         for (BufferData bufferData : bufferDataList) {
             bufferData.getData()
                     .forEach(data -> data.writeData(outputStream));
+        }
+
+        if (writerOption.isPageIndexEnabled()) {
+            ImmutableList.Builder<PageIndexes> rowGroupIndexes = ImmutableList.builderWithExpectedSize(bufferDataList.size());
+            for (int i = 0; i < bufferDataList.size(); i++) {
+                BufferData bufferData = bufferDataList.get(i);
+                Slice columnIndex = Slices.EMPTY_SLICE;
+                if (bufferData.getColumnIndex().isPresent()) {
+                    DynamicSliceOutput output = new DynamicSliceOutput(64);
+                    Util.writeColumnIndex(bufferData.getColumnIndex().orElseThrow(), output);
+                    columnIndex = output.slice();
+                }
+                DynamicSliceOutput output = new DynamicSliceOutput(64);
+                Util.writeOffsetIndex(toParquetOffsetIndex(bufferData.getOffsetIndexBuilder().build(bufferData.getMetaData().getData_page_offset())), output);
+                PageIndexes indexes = new PageIndexes(rowGroup.getColumns().get(i), columnIndex, output.slice());
+                rowGroupIndexes.add(indexes);
+                pageIndexRetainedBytes += indexes.retainedSize();
+                bufferedPageIndexBytes += (long) columnIndex.length() + output.size();
+            }
+            rowGroupPageIndexes.add(rowGroupIndexes.build());
         }
 
         bloomFilterGroups.add(bufferDataList.stream().map(BufferData::getBloomFilter).collect(toImmutableList()));
@@ -410,6 +514,27 @@ public class ParquetWriter
 
         createDataOutput(MAGIC).writeData(outputStream);
         footerReadSize = OptionalInt.of(footer.length() + SIZE_OF_INT + MAGIC.length());
+    }
+
+    private void writePageIndexes()
+    {
+        for (List<PageIndexes> rowGroupIndexes : rowGroupPageIndexes) {
+            for (PageIndexes indexes : rowGroupIndexes) {
+                if (indexes.columnIndex().length() > 0) {
+                    indexes.chunk().setColumn_index_offset(outputStream.longSize());
+                    indexes.chunk().setColumn_index_length(indexes.columnIndex().length());
+                    outputStream.writeBytes(indexes.columnIndex());
+                }
+            }
+            for (PageIndexes indexes : rowGroupIndexes) {
+                indexes.chunk().setOffset_index_offset(outputStream.longSize());
+                indexes.chunk().setOffset_index_length(indexes.offsetIndex().length());
+                outputStream.writeBytes(indexes.offsetIndex());
+            }
+        }
+        rowGroupPageIndexes.clear();
+        pageIndexRetainedBytes = 0;
+        bufferedPageIndexBytes = 0;
     }
 
     private void writeBloomFilters(List<RowGroup> rowGroups, List<List<Optional<BloomFilter>>> rowGroupBloomFilters)
@@ -446,15 +571,17 @@ public class ParquetWriter
         }
     }
 
-    private void updateRowGroups(List<ColumnMetaData> columnMetaData, long fileOffset, CompressionStats compressionStats)
+    private RowGroup updateRowGroups(List<ColumnMetaData> columnMetaData, long fileOffset, CompressionStats compressionStats)
     {
         long totalCompressedBytes = columnMetaData.stream().mapToLong(ColumnMetaData::getTotal_compressed_size).sum();
         long totalBytes = columnMetaData.stream().mapToLong(ColumnMetaData::getTotal_uncompressed_size).sum();
         previousCompressionStats = previousCompressionStats.add(compressionStats);
         List<org.apache.parquet.format.ColumnChunk> columnChunks = columnMetaData.stream().map(ParquetWriter::toColumnChunk).collect(toImmutableList());
-        fileFooter.addRowGroup(new RowGroup(columnChunks, totalBytes, rows)
+        RowGroup rowGroup = new RowGroup(columnChunks, totalBytes, rows)
                 .setTotal_compressed_size(totalCompressedBytes)
-                .setFile_offset(fileOffset));
+                .setFile_offset(fileOffset);
+        fileFooter.addRowGroup(rowGroup);
+        return rowGroup;
     }
 
     private void updateEstimatedBufferedBytes()
@@ -502,7 +629,16 @@ public class ParquetWriter
                 outputStream.getRetainedSize() +
                 compressionBuffers.getRetainedSize() +
                 columnWritersRetainedBytes +
+                pageIndexRetainedBytes +
+                (schemaSelector == null ? 0 : schemaSelector.getRetainedSizeInBytes()) +
                 validationBuilder.map(ParquetWriteValidationBuilder::getRetainedSize).orElse(0L);
+    }
+
+    private void initFile()
+    {
+        fileFooter = new FileFooter(messageType, createdBy, parquetTimeZone);
+        recordValidation(validation -> validation.setColumns(messageType.getColumns()));
+        initColumnWriters();
     }
 
     private void initColumnWriters()
@@ -514,6 +650,16 @@ public class ParquetWriter
                 compressionBuffers,
                 writerOption,
                 parquetTimeZone);
+    }
+
+    private record PageIndexes(org.apache.parquet.format.ColumnChunk chunk, Slice columnIndex, Slice offsetIndex)
+    {
+        private static final int INSTANCE_SIZE = instanceSize(PageIndexes.class);
+
+        public long retainedSize()
+        {
+            return INSTANCE_SIZE + (columnIndex.length() == 0 ? 0 : columnIndex.getRetainedSize()) + offsetIndex.getRetainedSize();
+        }
     }
 
     private static class FileFooter

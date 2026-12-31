@@ -53,6 +53,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -66,6 +67,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -226,6 +228,42 @@ public class TestDriver
     }
 
     @Test
+    @Timeout(30)
+    public void testReinterruptStuckOperatorWhileDestroying()
+            throws Exception
+    {
+        SwallowingFirstInterruptOperator operator = new SwallowingFirstInterruptOperator(driverContext.addOperatorContext(0, new PlanNodeId("test"), "source"));
+        Driver driver = Driver.createDriver(driverContext, operator, createSinkOperator(ImmutableList.of()));
+
+        try {
+            Future<Boolean> driverProcessFor = executor.submit(() -> driver.processForDuration(new Duration(1, TimeUnit.SECONDS)).isDone());
+            assertThat(operator.started.await(10, TimeUnit.SECONDS)).isTrue();
+
+            driver.close();
+            assertThat(operator.firstInterruptSwallowed.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(driver.isFinished()).isTrue();
+            assertThat(driver.getDestroyedFuture().isDone()).isFalse();
+            assertThat(driverProcessFor.isDone()).isFalse();
+
+            // A repeat close() on an already-destroying driver is a no-op; reinterrupt() re-interrupts the stuck owner
+            driver.close();
+            assertThat(operator.secondInterruptReceived.getCount()).isEqualTo(1);
+            assertThat(driverProcessFor.isDone()).isFalse();
+
+            driver.reinterrupt();
+            assertThat(operator.secondInterruptReceived.await(10, TimeUnit.SECONDS)).isTrue();
+
+            assertThatThrownBy(() -> driverProcessFor.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCause(new TrinoException(GENERIC_INTERNAL_ERROR, "Driver was interrupted"));
+            assertThat(driver.getDestroyedFuture().isDone()).isTrue();
+        }
+        finally {
+            operator.unblock.countDown();
+        }
+    }
+
+    @Test
     public void testBrokenOperatorProcessWhileClosing()
             throws Exception
     {
@@ -297,6 +335,53 @@ public class TestDriver
 
         sink.setFinished();
         assertThat(blocked.isDone()).isTrue();
+    }
+
+    @Test
+    public void testCompletedStateChangeDoesNotUnblock()
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT, BIGINT);
+        TableScanOperator source = new AlwaysBlockedTableScanOperator(
+                driverContext.addOperatorContext(99, new PlanNodeId("test"), "scan"),
+                new PlanNodeId("source"),
+                (_, _, _, _, _, _, memoryContext) -> new FixedPageSource(
+                        rowPagesBuilder(types)
+                                .addSequencePage(10, 20, 30, 40)
+                                .build(),
+                        memoryContext),
+                TEST_TABLE_HANDLE,
+                ImmutableList.of());
+
+        MaterializedResult.Builder resultBuilder = MaterializedResult.resultBuilder(types);
+        Operator sink = new StateChangingSinkOperator(driverContext.addOperatorContext(1, new PlanNodeId("test"), "sink"), resultBuilder::page, immediateVoidFuture());
+        Driver driver = Driver.createDriver(driverContext, source, sink);
+
+        ListenableFuture<Void> blocked = driver.processForDuration(new Duration(100, TimeUnit.MILLISECONDS));
+        assertThat(blocked.isDone()).isFalse();
+    }
+
+    @Test
+    public void testStateChangeWhileProcessingUnblocks()
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT, BIGINT);
+        TableScanOperator source = new AlwaysBlockedTableScanOperator(
+                driverContext.addOperatorContext(99, new PlanNodeId("test"), "scan"),
+                new PlanNodeId("source"),
+                (_, _, _, _, _, _, memoryContext) -> new FixedPageSource(
+                        rowPagesBuilder(types)
+                                .addSequencePage(10, 20, 30, 40)
+                                .build(),
+                        memoryContext),
+                TEST_TABLE_HANDLE,
+                ImmutableList.of());
+
+        MaterializedResult.Builder resultBuilder = MaterializedResult.resultBuilder(types);
+        FinishingWhenBlockCheckedSinkOperator sink = new FinishingWhenBlockCheckedSinkOperator(driverContext.addOperatorContext(1, new PlanNodeId("test"), "sink"), resultBuilder::page);
+        Driver driver = Driver.createDriver(driverContext, source, sink);
+
+        ListenableFuture<Void> blocked = driver.processForDuration(new Duration(100, TimeUnit.MILLISECONDS));
+        assertThat(sink.isFinished()).isTrue();
+        assertThat(blocked.isDone() || driver.isFinished()).isTrue();
     }
 
     @Test
@@ -588,6 +673,55 @@ public class TestDriver
         }
     }
 
+    private static class StateChangingSinkOperator
+            extends PageConsumerOperator
+    {
+        private final ListenableFuture<Void> stateChange;
+
+        public StateChangingSinkOperator(OperatorContext operatorContext, Consumer<Page> pageConsumer, ListenableFuture<Void> stateChange)
+        {
+            super(operatorContext, pageConsumer, Function.identity());
+            this.stateChange = requireNonNull(stateChange, "stateChange is null");
+        }
+
+        @Override
+        public ListenableFuture<Void> stateChange()
+        {
+            return stateChange;
+        }
+    }
+
+    private static class FinishingWhenBlockCheckedSinkOperator
+            extends PageConsumerOperator
+    {
+        private final SettableFuture<Void> finished = SettableFuture.create();
+
+        public FinishingWhenBlockCheckedSinkOperator(OperatorContext operatorContext, Consumer<Page> pageConsumer)
+        {
+            super(operatorContext, pageConsumer, Function.identity());
+        }
+
+        @Override
+        public ListenableFuture<Void> stateChange()
+        {
+            return finished;
+        }
+
+        @Override
+        public ListenableFuture<Void> isBlocked()
+        {
+            // finishes after the driver checked whether operators are finished, like an operator finished by another thread
+            finished.set(null);
+            return NOT_BLOCKED;
+        }
+
+        @Override
+        public boolean isFinished()
+        {
+            return finished.isDone();
+        }
+    }
+
     private static class BlockedSinkOperator
             extends PageConsumerOperator
     {
@@ -599,7 +733,12 @@ public class TestDriver
                 Function<Page, Page> pagePreprocessor)
         {
             super(operatorContext, pageConsumer, pagePreprocessor);
-            operatorContext.setFinishedFuture(finished);
+        }
+
+        @Override
+        public ListenableFuture<Void> stateChange()
+        {
+            return finished;
         }
 
         @Override
@@ -666,6 +805,69 @@ public class TestDriver
         public ListenableFuture<Void> startMemoryRevoke()
         {
             return revoked;
+        }
+    }
+
+    private static class SwallowingFirstInterruptOperator
+            implements Operator
+    {
+        private final OperatorContext operatorContext;
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch firstInterruptSwallowed = new CountDownLatch(1);
+        private final CountDownLatch secondInterruptReceived = new CountDownLatch(1);
+        private final CountDownLatch unblock = new CountDownLatch(1);
+
+        private SwallowingFirstInterruptOperator(OperatorContext operatorContext)
+        {
+            this.operatorContext = operatorContext;
+        }
+
+        @Override
+        public OperatorContext getOperatorContext()
+        {
+            return operatorContext;
+        }
+
+        @Override
+        public void finish() {}
+
+        @Override
+        public boolean isFinished()
+        {
+            return false;
+        }
+
+        @Override
+        public boolean needsInput()
+        {
+            return false;
+        }
+
+        @Override
+        public void addInput(Page page) {}
+
+        @Override
+        public Page getOutput()
+        {
+            started.countDown();
+            try {
+                unblock.await();
+                return null;
+            }
+            catch (InterruptedException _) {
+                // Swallow the first interrupt without restoring the interrupted flag
+                firstInterruptSwallowed.countDown();
+            }
+
+            try {
+                unblock.await();
+            }
+            catch (InterruptedException e) {
+                secondInterruptReceived.countDown();
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Interrupted on reinterrupt", e);
+            }
+            return null;
         }
     }
 

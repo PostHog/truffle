@@ -21,10 +21,10 @@ import io.trino.plugin.hive.BaseHiveConnectorTest;
 import io.trino.plugin.hive.HiveQueryRunner;
 import io.trino.testing.FaultTolerantExecutionConnectorTestHelper;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Isolated;
 
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT;
@@ -33,7 +33,7 @@ import static io.trino.plugin.exchange.filesystem.s3.ExchangeS3Config.S3SseType.
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
-@Isolated
+@SequentialMethods // Concurrent adaptive partitioning queries run the test JVM out of heap
 @TestInstance(PER_CLASS)
 public class TestHiveRuntimeAdaptivePartitioningFaultTolerantExecutionConnectorTest
         extends BaseHiveConnectorTest

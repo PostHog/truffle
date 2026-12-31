@@ -32,6 +32,7 @@ import io.trino.spi.TrinoException;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -44,6 +45,7 @@ import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.units.Duration.nanosSince;
 import static io.trino.server.InternalHeaders.TRINO_CURRENT_VERSION_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_MAX_WAIT_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_MISMATCH;
 import static io.trino.util.Failures.REMOTE_TASK_MISMATCH_ERROR;
 import static java.lang.String.format;
@@ -54,9 +56,11 @@ class ContinuousTaskStatusFetcher
     private static final Logger log = Logger.get(ContinuousTaskStatusFetcher.class);
 
     private final TaskId taskId;
+    private final RemoteTaskNodeInstance nodeInstance;
     private final Consumer<Throwable> onFail;
     private final StateMachine<TaskStatus> taskStatus;
     private final AtomicLong expectedTaskInstanceId = new AtomicLong();
+    private final AtomicBoolean remoteTaskDone = new AtomicBoolean();
     private final JsonCodec<TaskStatus> taskStatusCodec;
     private final DynamicFiltersFetcher dynamicFiltersFetcher;
 
@@ -71,11 +75,15 @@ class ContinuousTaskStatusFetcher
     private boolean running;
 
     @GuardedBy("this")
+    private long generation;
+
+    @GuardedBy("this")
     private ListenableFuture<FullJsonResponseHandler.JsonResponse<TaskStatus>> future;
 
     public ContinuousTaskStatusFetcher(
             Consumer<Throwable> onFail,
             TaskStatus initialTaskStatus,
+            RemoteTaskNodeInstance nodeInstance,
             Duration refreshMaxWait,
             JsonCodec<TaskStatus> taskStatusCodec,
             DynamicFiltersFetcher dynamicFiltersFetcher,
@@ -89,6 +97,7 @@ class ContinuousTaskStatusFetcher
         requireNonNull(initialTaskStatus, "initialTaskStatus is null");
 
         this.taskId = initialTaskStatus.taskId();
+        this.nodeInstance = requireNonNull(nodeInstance, "nodeInstance is null");
         this.onFail = requireNonNull(onFail, "onFail is null");
         this.taskStatus = new StateMachine<>("task-" + taskId, executor, initialTaskStatus);
         this.expectedTaskInstanceId.set(initialTaskStatus.taskInstanceId());
@@ -112,12 +121,14 @@ class ContinuousTaskStatusFetcher
             return;
         }
         running = true;
+        errorTracker.reset();
         scheduleNextRequest();
     }
 
     public synchronized void stop()
     {
         running = false;
+        generation++;
         if (future != null) {
             future.cancel(true);
             future = null;
@@ -142,21 +153,62 @@ class ContinuousTaskStatusFetcher
         // if throttled due to error, asynchronously wait for timeout and try again
         ListenableFuture<Void> errorRateLimit = errorTracker.acquireRequestPermit();
         if (!errorRateLimit.isDone()) {
-            errorRateLimit.addListener(this::scheduleNextRequest, executor);
+            long requestGeneration = generation;
+            errorRateLimit.addListener(() -> scheduleNextRequest(requestGeneration), executor);
             return;
         }
 
+        String nodeInstanceId = nodeInstance.nodeInstanceId();
         Request request = prepareGet()
                 .setUri(uriBuilderFrom(taskStatus.self()).appendPath("status").build())
                 .setHeader(CONTENT_TYPE, JSON_UTF_8.toString())
                 .setHeader(TRINO_CURRENT_VERSION_HEADER, Long.toString(taskStatus.version()))
                 .setHeader(TRINO_MAX_WAIT_HEADER, refreshMaxWait.toString())
+                .setHeader(TRINO_NODE_INSTANCE_ID_HEADER, nodeInstanceId)
                 .setSpanBuilder(spanBuilderFactory.get())
                 .build();
 
         errorTracker.startRequest();
+        long requestGeneration = generation;
         future = httpClient.executeAsync(request, createFullJsonResponseHandler(taskStatusCodec));
-        Futures.addCallback(future, new SimpleHttpResponseHandler<>(new TaskStatusResponseCallback(), request.getUri(), stats), executor);
+        Futures.addCallback(future, new SimpleHttpResponseHandler<>(new TaskStatusResponseCallback(requestGeneration), request.getUri(), _ -> nodeInstance.canRetryRejectedRequest(nodeInstanceId), stats), executor);
+    }
+
+    private synchronized void scheduleNextRequest(long expectedGeneration)
+    {
+        if (generation != expectedGeneration) {
+            return;
+        }
+        scheduleNextRequest();
+    }
+
+    /**
+     * Records a status reported by the remote worker, marking the remote task done once
+     * the expected task instance reports a terminal state. Statuses synthesized locally by
+     * the coordinator must not be passed here so background cleanup continues retrying.
+     *
+     * @return true if the status came from a different task instance
+     */
+    boolean recordRemoteTaskStatus(TaskStatus remoteStatus)
+    {
+        boolean mismatch = isTaskInstanceMismatch(remoteStatus.taskInstanceId());
+        if (!mismatch && remoteStatus.state().isDone()) {
+            remoteTaskDone.set(true);
+        }
+        return mismatch;
+    }
+
+    /**
+     * Marks the remote task as gone when the worker restarted and there is nothing left to clean up.
+     */
+    void markRemoteTaskGone()
+    {
+        remoteTaskDone.set(true);
+    }
+
+    boolean isRemoteTaskDone()
+    {
+        return remoteTaskDone.get();
     }
 
     TaskStatus getTaskStatus()
@@ -171,13 +223,14 @@ class ContinuousTaskStatusFetcher
 
     /**
      * Checks whether a response was produced by a different task instance than the one this
-     * task is tracking. This happens when a worker restarts at the same address: the replacement
-     * JVM creates a new task on demand ({@code SqlTaskManager#getTask}) with a different
-     * {@code taskInstanceId}.
+     * task is tracking. A restarted worker rejects the requests based on the node instance id,
+     * so this happens only when the worker no longer remembers the task, for example because
+     * it was removed after it had completed, and creates a new task on demand
+     * ({@code SqlTaskManager#getTask}) with a different {@code taskInstanceId}.
      *
      * <p>Both the task status and the task info responses are checked here. The first non-zero
-     * instance id seen in either is latched as the expected value, so the restart is detected
-     * even when only one of them reached the coordinator before the worker went away.
+     * instance id seen in either is latched as the expected value, so the mismatch is detected
+     * even when only one of them reached the coordinator before the task was replaced.
      */
     boolean isTaskInstanceMismatch(long remoteInstanceId)
     {
@@ -192,18 +245,24 @@ class ContinuousTaskStatusFetcher
             implements SimpleHttpResponseCallback<TaskStatus>
     {
         private final long requestStartNanos = System.nanoTime();
+        private final long requestGeneration;
+
+        private TaskStatusResponseCallback(long requestGeneration)
+        {
+            this.requestGeneration = requestGeneration;
+        }
 
         @Override
         public void success(TaskStatus value)
         {
             try (SetThreadName _ = new SetThreadName("ContinuousTaskStatusFetcher-" + taskId)) {
                 updateStats(requestStartNanos);
-                updateTaskStatus(value);
+                boolean taskMismatch = recordRemoteTaskStatus(value);
+                updateTaskStatus(value, taskMismatch);
                 errorTracker.requestSucceeded();
             }
             finally {
-                cleanupRequest();
-                scheduleNextRequest();
+                completeRequest(requestGeneration, true);
             }
         }
 
@@ -226,8 +285,7 @@ class ContinuousTaskStatusFetcher
                 onFail.accept(e);
             }
             finally {
-                cleanupRequest();
-                scheduleNextRequest();
+                completeRequest(requestGeneration, true);
             }
         }
 
@@ -239,22 +297,32 @@ class ContinuousTaskStatusFetcher
                 onFail.accept(cause);
             }
             finally {
-                cleanupRequest();
+                completeRequest(requestGeneration, false);
             }
         }
     }
 
-    private synchronized void cleanupRequest()
+    private synchronized void completeRequest(long requestGeneration, boolean reschedule)
     {
+        if (generation != requestGeneration) {
+            return;
+        }
         if (future != null && future.isDone()) {
             // remove outstanding reference to JSON response
             future = null;
+        }
+        if (reschedule) {
+            scheduleNextRequest();
         }
     }
 
     void updateTaskStatus(TaskStatus newValue)
     {
-        boolean taskMismatch = isTaskInstanceMismatch(newValue.taskInstanceId());
+        updateTaskStatus(newValue, isTaskInstanceMismatch(newValue.taskInstanceId()));
+    }
+
+    private void updateTaskStatus(TaskStatus newValue, boolean taskMismatch)
+    {
         if (!taskMismatch) {
             // change to new value if old value is not changed and new value has a newer version
             taskStatus.setIf(newValue, oldValue -> {

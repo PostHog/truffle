@@ -14,24 +14,19 @@
 package io.trino.tests;
 
 import io.trino.execution.QueryManager;
-import io.trino.execution.StageInfo;
-import io.trino.execution.StageState;
-import io.trino.execution.TaskInfo;
 import io.trino.server.BasicQueryInfo;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.tests.tpch.TpchQueryRunner;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.Execution;
 
-import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.execution.QueryState.RUNNING;
@@ -40,12 +35,11 @@ import static java.util.UUID.randomUUID;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 /**
  * Test that tasks are cleanly rejected when a node restarts (same node ID, different node instance ID).
  */
-@Execution(SAME_THREAD) // run single threaded to avoid creating multiple query runners at once
+@SequentialMethods // run methods sequentially to avoid creating multiple query runners at once
 public class TestWorkerRestart
 {
     // When working with the test locally it's practical to run multiple iterations at once.
@@ -100,8 +94,6 @@ public class TestWorkerRestart
                 String sql = "SELECT count(*) FROM tpch.sf1000000000.lineitem -- " + randomUUID();
                 Future<MaterializedResult> future = executor.submit(() -> queryRunner.execute(sql));
                 waitForQueryStart(queryRunner, sql);
-                // TODO (https://github.com/trinodb/trino/issues/32058): cover also the case when the worker restarts before the coordinator hears from its tasks
-                waitForAllTasksStarted(queryRunner, sql);
                 restartWorker(queryRunner);
                 assertThatThrownBy(future::get)
                         .isInstanceOf(ExecutionException.class)
@@ -163,23 +155,6 @@ public class TestWorkerRestart
                     .filter(query -> query.getQuery().equals(sql))
                     .collect(onlyElement());
             assertThat(queryInfo.getState()).isEqualTo(RUNNING);
-        });
-    }
-
-    private static void waitForAllTasksStarted(DistributedQueryRunner queryRunner, String sql)
-    {
-        QueryManager queryManager = queryRunner.getCoordinator().getQueryManager();
-        assertEventually(() -> {
-            BasicQueryInfo basicQueryInfo = queryManager.getQueries().stream()
-                    .filter(query -> query.getQuery().equals(sql))
-                    .collect(onlyElement());
-            List<StageInfo> stages = queryManager.getFullQueryInfo(basicQueryInfo.getQueryId()).getStages().orElseThrow().getStages();
-            assertThat(stages).allSatisfy(stage -> assertThat(stage.state()).isEqualTo(StageState.RUNNING));
-            List<TaskInfo> tasks = stages.stream()
-                    .flatMap(stage -> stage.tasks().stream())
-                    .collect(toImmutableList());
-            assertThat(tasks).isNotEmpty();
-            assertThat(tasks).allSatisfy(task -> assertThat(task.taskStatus().taskInstanceId()).isNotZero());
         });
     }
 

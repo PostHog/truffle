@@ -297,6 +297,7 @@ class ImageBuildContractTest(unittest.TestCase):
         self.script = self.directory / "core/docker/build.sh"
         self.script.parent.mkdir(parents=True)
         self.script.write_text((ROOT / "core/docker/build.sh").read_text())
+        (self.directory / "pom.xml").write_text("<corretto.release>25.0.0.1.1</corretto.release>\n")
         self.calls = self.directory / "docker-arguments.json"
         self.bin = self.directory / "bin"
         self.bin.mkdir()
@@ -304,7 +305,7 @@ class ImageBuildContractTest(unittest.TestCase):
             self.directory / "mvnw": '#!/bin/sh\nprintf "test-version\\n"\n',
             self.bin / "docker": '#!/usr/bin/env python3\nimport json, os, sys\nfrom pathlib import Path\nPath(os.environ["BUILD_ARGUMENTS"]).write_text(json.dumps(sys.argv[1:]))\n',
         }
-        for name in ["cp", "tar", "mv", "rm"]:
+        for name in ["chmod", "cp", "tar", "mv", "rm"]:
             commands[self.bin / name] = '#!/bin/sh\nexit 0\n'
         for command, content in commands.items():
             command.write_text(content)
@@ -319,13 +320,16 @@ class ImageBuildContractTest(unittest.TestCase):
 
     def test_oci_publication_uses_registry_exporter(self):
         reference = f"{REPOSITORY}:build-12345-1"
-        result = self.build("-a", "arm64", "-x", "-o", reference)
+        result = self.build("-a", "arm64", "-p", "trino-server-posthog", "-x", "-o", reference)
         self.assertEqual(result.returncode, 0, result.stderr)
         arguments = json.loads(self.calls.read_text())
         self.assertEqual(arguments[:2], ["buildx", "build"])
         self.assertEqual(arguments[arguments.index("--output") + 1], "type=registry,oci-mediatypes=true")
         self.assertIn("--provenance=false", arguments)
         self.assertEqual(arguments[arguments.index("--tag") + 1], reference)
+        self.assertNotIn("-t", arguments)
+        self.assertIn("JDK_DOWNLOAD_LINK=https://corretto.aws/downloads/resources/25.0.0.1.1/"
+                      "amazon-corretto-25.0.0.1.1-linux-aarch64.tar.gz", arguments)
         self.assertEqual(arguments[arguments.index("--platform") + 1], "linux/arm64")
         self.assertIn("manifest:org.opencontainers.image.source=https://github.com/PostHog/truffle", arguments)
         self.assertIn("manifest:org.opencontainers.image.revision=" + "a" * 40, arguments)
@@ -342,6 +346,14 @@ class ImageBuildContractTest(unittest.TestCase):
         for arguments in [("-x", "-o", "test"), ("-a", "arm64", "-o", "test")]:
             with self.subTest(arguments=arguments):
                 self.assertNotEqual(self.build(*arguments).returncode, 0)
+        self.assertFalse(self.calls.exists())
+
+    def test_oci_publication_rejects_other_image_names_and_base_stage(self):
+        for arguments in [("--exact-tag", "test:exact"), ("--base-only",)]:
+            with self.subTest(arguments=arguments):
+                result = self.build("-a", "arm64", "-x", "-o", "test", *arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("-o cannot be combined", result.stderr)
         self.assertFalse(self.calls.exists())
 
 

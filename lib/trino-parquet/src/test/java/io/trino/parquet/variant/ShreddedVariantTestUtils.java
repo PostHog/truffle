@@ -96,8 +96,8 @@ final class ShreddedVariantTestUtils
             throws IOException
     {
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
-        VariantShreddingSchema whole = parseSchema(metadata, column, dataSource);
-        VariantShreddingSchema schema = paths.map(whole::prune).orElse(whole);
+        VariantGroupLayout whole = parseSchema(metadata, column, dataSource);
+        VariantGroupLayout schema = paths.map(whole::prune).orElse(whole);
         ShreddedVariantAssembler assembler = new ShreddedVariantAssembler(schema, paths, topLevelVariantNullIsSqlNull, dataSource.getId());
 
         ImmutableList.Builder<Block> blocks = ImmutableList.builder();
@@ -129,13 +129,13 @@ final class ShreddedVariantTestUtils
     /// The blocks of a shredded VARIANT column as the Parquet reader returns them, and their variants.
     record PhysicalColumn(ShreddedVariantAssembler assembler, List<Block> blocks, List<Optional<Variant>> variants) {}
 
-    static VariantShreddingSchema parseSchema(ParquetMetadata metadata, String column, ParquetDataSource dataSource)
+    static VariantGroupLayout parseSchema(ParquetMetadata metadata, String column, ParquetDataSource dataSource)
             throws ParquetCorruptionException
     {
         MessageType fileSchema = metadata.getFileMetaData().getSchema();
         int index = fileSchema.getFieldIndex(column);
         ParquetOriginalFieldNames names = ParquetOriginalFieldNames.fromSchema(metadata.getParquetMetadata().getSchema()).children().get(index);
-        return VariantShreddingSchema.fromParquet(fileSchema.getType(index).asGroupType(), names, dataSource.getId());
+        return VariantGroupLayout.fromParquet(fileSchema.getType(index).asGroupType(), names, dataSource.getId());
     }
 
     /// Reads a `.variant.bin` file, which has the variant metadata followed by the variant value.

@@ -167,7 +167,7 @@
         Server runtime plugins, as in trino-server-core, minus two that nothing in
         the managed warehouse configures:
           - functions-python: no Python UDFs, and it carries a bundled runtime.
-          - geospatial: no geospatial queries, and it carries the EPSG database.
+          - blob-cache-local: filesystem caching uses blob-cache-alluxio.
         blob-cache-alluxio stays: a cell with filesystem caching sets
         cache-manager.name=alluxio, and the coordinator refuses to start without the
         factory ("Blob cache manager factory 'alluxio' is not registered").

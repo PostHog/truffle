@@ -21,7 +21,9 @@ import io.trino.filesystem.s3.S3FileSystemConfig.S3ChecksumAlgorithm;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.containers.Minio;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -46,10 +48,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.params.provider.EnumSource.Mode.EXCLUDE;
 import static software.amazon.awssdk.services.s3.model.ChecksumMode.ENABLED;
 
+@ResourceLock("s3-minio") // shares container when TESTCONTAINERS_REUSE_ENABLE is set
 public class TestS3FileSystemMinIo
         extends AbstractTestS3FileSystem
 {
-    private final String bucket = "test-bucket-test-s3-file-system-minio";
+    private final String bucket = "test-bucket-" + randomUUID();
 
     private Minio minio;
 
@@ -94,7 +97,7 @@ public class TestS3FileSystemMinIo
         return new S3FileSystemFactory(OpenTelemetry.noop(), createS3FileSystemConfig(), new S3FileSystemStats());
     }
 
-    private S3FileSystemConfig createS3FileSystemConfig()
+    protected S3FileSystemConfig createS3FileSystemConfig()
     {
         return new S3FileSystemConfig()
                 .setEndpoint(minio.getMinioAddress())
@@ -114,6 +117,11 @@ public class TestS3FileSystemMinIo
                 // MinIO does not support object keys with directory navigation ("/./" or "/../") or with double slashes ("//")
                 .hasMessage("S3 HEAD request failed for file: s3://" + bucket + "/test/.././/file");
     }
+
+    @Test
+    @Override
+    @Disabled("MinIO does not support object keys with a leading slash")
+    void testListKeysWithLeadingSlash() {}
 
     @Test
     @Override

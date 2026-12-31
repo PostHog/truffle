@@ -120,7 +120,6 @@ class ScheduleConfigItem:
     module_sets: list[list[str]]
     profiles: list[str] = field(default_factory=list)
     runners: list[str] = field(default_factory=list)
-    timeout_minutes: int | None = None
     shards: int = 1
     notify_channels: list[str] = field(default_factory=list)
     when: ScheduleFilter | None = None
@@ -160,8 +159,6 @@ class ScheduleConfigItem:
                     include["profile"] = profile
                 if self.runners:
                     include["runners"] = self.runners
-                if self.timeout_minutes is not None:
-                    include["timeout-minutes"] = self.timeout_minutes
                 if self.notify_channels:
                     include["notify-channels"] = self.notify_channels
                 if self.matrix_properties:
@@ -221,6 +218,11 @@ def load_schedule_configs(stream) -> list[ScheduleConfigItem]:
     configs = []
     for item in config:
         item = _require_type(item, dict, "config item")
+        if "timeout-minutes" in item:
+            raise ValueError(
+                "timeout-minutes is not configurable; "
+                "test jobs have a hard cap in ci.yml"
+            )
         module_sets = _expect_str_lists(item, "modules")
         if not module_sets:
             raise ValueError("modules should have at least one element")
@@ -229,15 +231,6 @@ def load_schedule_configs(stream) -> list[ScheduleConfigItem]:
             _require_type(profile, str, "profile")
         profiles = [profile] if profile is not None else []
         runners = _expect_str_list(item, "runners")
-        timeout_minutes = item.get("timeout-minutes")
-        if "timeout-minutes" in item and (
-            isinstance(timeout_minutes, bool)
-            or not isinstance(timeout_minutes, int)
-            or timeout_minutes <= 0
-        ):
-            raise ValueError(
-                f"timeout-minutes should be a positive integer, was {timeout_minutes}"
-            )
         shards = item.get("shards", 1)
         if "shards" in item and (
             isinstance(shards, bool) or not isinstance(shards, int) or shards <= 0
@@ -259,7 +252,6 @@ def load_schedule_configs(stream) -> list[ScheduleConfigItem]:
                 module_sets,
                 profiles=profiles,
                 runners=runners,
-                timeout_minutes=timeout_minutes,
                 shards=shards,
                 notify_channels=notify_channels,
                 when=when,
@@ -489,6 +481,7 @@ class TestBuild(unittest.TestCase):
             "plugin/trino-posthog-functions",
             "core/trino-main", "core/trino-spi", "testing/trino-tests",
             "plugin/trino-hive", "lib/trino-parquet", "lib/trino-filesystem-s3",
+            "plugin/trino-blob-cache-local",
         } <= modules)
         self.assertFalse({
             "plugin/trino-iceberg", "plugin/trino-delta-lake", "plugin/trino-postgresql",
@@ -523,8 +516,6 @@ class TestBuild(unittest.TestCase):
                                      bar: baz
                                  - modules: [q, r, s]
                                  - modules: t
-                                 - modules: [u]
-                                   timeout-minutes: 45
                                  - modules: [v]
                                    shards: 4
                                 """)
@@ -554,20 +545,13 @@ class TestBuild(unittest.TestCase):
                 ),
                 ScheduleConfigItem([["q", "r", "s"]]),
                 ScheduleConfigItem([["t"]]),
-                ScheduleConfigItem([["u"]], timeout_minutes=45),
                 ScheduleConfigItem([["v"]], shards=4),
             ],
         )
 
-    def test_load_schedule_configs_invalid_timeout(self):
-        for timeout in ["null", "0", "-1", "true", "'45'", "4.5"]:
-            with self.subTest(timeout=timeout):
-                with self.assertRaisesRegex(
-                    ValueError, "timeout-minutes should be a positive integer"
-                ):
-                    load_schedule_configs(
-                        f"- {{ modules: a, timeout-minutes: {timeout} }}"
-                    )
+    def test_load_schedule_configs_rejects_timeout(self):
+        with self.assertRaisesRegex(ValueError, "timeout-minutes is not configurable"):
+            load_schedule_configs("- { modules: a, timeout-minutes: 45 }")
 
     def test_load_schedule_configs_invalid_shards(self):
         for shards in ["null", "0", "-1", "true", "'4'", "2.5"]:
@@ -587,9 +571,7 @@ class TestBuild(unittest.TestCase):
 
     def test_build_matrix_shards(self):
         configs = [
-            ScheduleConfigItem(
-                [["testing/trino-tests"]], timeout_minutes=60, shards=4
-            ),
+            ScheduleConfigItem([["testing/trino-tests"]], shards=4),
             ScheduleConfigItem([["plugin/trino-hoglake"]], shards=1),
         ]
         matrix = build_matrix_json(configs, set(), {"event_name": "push"})
@@ -599,28 +581,24 @@ class TestBuild(unittest.TestCase):
                 "include": [
                     {
                         "modules": "testing/trino-tests",
-                        "timeout-minutes": 60,
                         "shard_index": 1,
                         "shard_total": 4,
                         "name": "test (testing/trino-tests (1/4))",
                     },
                     {
                         "modules": "testing/trino-tests",
-                        "timeout-minutes": 60,
                         "shard_index": 2,
                         "shard_total": 4,
                         "name": "test (testing/trino-tests (2/4))",
                     },
                     {
                         "modules": "testing/trino-tests",
-                        "timeout-minutes": 60,
                         "shard_index": 3,
                         "shard_total": 4,
                         "name": "test (testing/trino-tests (3/4))",
                     },
                     {
                         "modules": "testing/trino-tests",
-                        "timeout-minutes": 60,
                         "shard_index": 4,
                         "shard_total": 4,
                         "name": "test (testing/trino-tests (4/4))",
@@ -669,6 +647,10 @@ class TestBuild(unittest.TestCase):
                 [s["name"] for s in shards],
                 [f"test ({mod} ({i}/{total}))" for i in range(1, total + 1)],
             )
+
+        # The module's default run excludes the TPC and V2 engine suites, so only these profiles cover them.
+        self.assertIn("test (testing/trino-tests, test-tpc)", pr_names)
+        self.assertIn("test (testing/trino-tests, test-v2)", pr_names)
 
         # Unshipped connectors and extended hive profiles stay off PRs.
         pr_modules = {item["modules"] for item in pr_matrix["include"]}
@@ -804,7 +786,6 @@ class TestBuild(unittest.TestCase):
             ScheduleConfigItem(
                 [["a"]],
                 profiles=["foo-profile"],
-                timeout_minutes=45,
                 notify_channels=["foo", "bar"],
                 matrix_properties={"buildAll": True},
             )
@@ -816,7 +797,6 @@ class TestBuild(unittest.TestCase):
                     {
                         "modules": "a",
                         "profile": "foo-profile",
-                        "timeout-minutes": 45,
                         "notify-channels": ["foo", "bar"],
                         "buildAll": True,
                         "name": "test (a, foo-profile, buildAll=True)",

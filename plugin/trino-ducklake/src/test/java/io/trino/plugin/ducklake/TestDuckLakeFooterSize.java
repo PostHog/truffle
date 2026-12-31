@@ -15,10 +15,15 @@ package io.trino.plugin.ducklake;
 
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.filesystem.Location;
 import io.trino.filesystem.cache.NoopSplitAffinityProvider;
 import io.trino.filesystem.local.LocalFileSystem;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.metadata.BlockMetadata;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.reader.MetadataReader;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
+import io.trino.plugin.hive.parquet.TrinoParquetDataSource;
 import io.trino.spi.SplitWeight;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
@@ -252,6 +257,54 @@ final class TestDuckLakeFooterSize
         return Session.builder(getSession())
                 .setCatalogSessionProperty("ducklake", "file_statistics_pruning_enabled", "false")
                 .build();
+    }
+
+    @Test
+    void testWriterProperties()
+            throws Exception
+    {
+        getQueryRunner().createCatalog("customized", "ducklake", ImmutableMap.<String, String>builder()
+                .put("ducklake.metadata.connection-url", catalog.jdbcUrl())
+                .put("ducklake.metadata.connection-user", USER)
+                .put("ducklake.metadata.connection-password", PASSWORD)
+                .put("ducklake.data-path", "local:///")
+                .put("fs.local.enabled", "true")
+                .put("local.location", catalog.dataPath().toString())
+                .put("parquet.writer.page-index-enabled", "true")
+                .put("parquet.writer.dictionary-page-size", "8kB")
+                .buildOrThrow());
+        String query = "AS SELECT 'value ' || CAST(n * 10 + m % 10 AS varchar) AS value FROM UNNEST(sequence(1, 5000)) t(n) CROSS JOIN UNNEST(sequence(1, 40)) u(m)";
+
+        // Page indexes are not written by default
+        assertUpdate("CREATE TABLE default_writer " + query, 200_000);
+        assertThat(columnChunks("default_writer"))
+                .allMatch(column -> column.getColumnIndexReference() == null && column.getOffsetIndexReference() == null)
+                .anyMatch(column -> column.getTotalSize() > 10_000)
+                .noneMatch(column -> column.getTotalSize() > 10_000 && column.getEncodingStats().hasNonDictionaryEncodedPages());
+
+        assertUpdate("CREATE TABLE customized.main.customized_writer " + query, 200_000);
+        assertThat(columnChunks("customized_writer"))
+                .allMatch(column -> column.getColumnIndexReference() != null && column.getOffsetIndexReference() != null)
+                // The dictionary of a larger file exceeds the page size
+                .anyMatch(column -> column.getTotalSize() > 10_000 && column.getEncodingStats().hasNonDictionaryEncodedPages());
+    }
+
+    private List<ColumnChunkMetadata> columnChunks(String tableName)
+            throws Exception
+    {
+        List<ColumnChunkMetadata> columnChunks = new ArrayList<>();
+        for (DataFile dataFile : dataFiles(tableName)) {
+            try (TrinoParquetDataSource source = new TrinoParquetDataSource(
+                    new LocalFileSystem(catalog.dataPath()).newInputFile(Location.of("local:///" + catalog.dataPath().relativize(dataFile.path()))),
+                    ParquetReaderOptions.defaultOptions(),
+                    new FileFormatDataSourceStats())) {
+                for (BlockMetadata block : MetadataReader.readFooter(source, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.empty()).getBlocks()) {
+                    columnChunks.addAll(block.columns());
+                }
+            }
+        }
+        assertThat(columnChunks).isNotEmpty();
+        return columnChunks;
     }
 
     private DataFile onlyDataFile(String tableName)

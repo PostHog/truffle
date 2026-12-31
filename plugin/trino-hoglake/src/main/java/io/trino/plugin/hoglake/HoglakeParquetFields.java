@@ -17,6 +17,7 @@ import io.trino.parquet.Field;
 import io.trino.parquet.GroupField;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.VariantField;
+import io.trino.parquet.VariantValueField.UntypedField;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
@@ -29,7 +30,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getArrayElementColumn;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
@@ -94,8 +94,8 @@ final class HoglakeParquetFields
                     physical.getRepetitionLevel(),
                     physical.getDefinitionLevel(),
                     physical.getType().getRepetition() != OPTIONAL,
-                    constructField(VARBINARY, value).orElseThrow(),
-                    constructField(VARBINARY, metadata).orElseThrow()));
+                    binaryField(metadata),
+                    new UntypedField(binaryField(value))));
         }
         List<Optional<Field>> children = new ArrayList<>();
         if (column.type() instanceof RowType) {
@@ -146,6 +146,11 @@ final class HoglakeParquetFields
             throw unsupportedVariant(column);
         }
         return leaf;
+    }
+
+    private static PrimitiveField binaryField(PrimitiveColumnIO leaf)
+    {
+        return new PrimitiveField(VARBINARY, true, leaf.getColumnDescriptor(), leaf.getId());
     }
 
     private static TrinoException unsupportedVariant(HoglakeColumnHandle column)

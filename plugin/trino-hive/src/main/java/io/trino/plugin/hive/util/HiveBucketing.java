@@ -38,6 +38,8 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 
 import java.util.HashMap;
@@ -50,7 +52,9 @@ import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Lists.cartesianProduct;
+import static com.google.common.primitives.Ints.saturatedCast;
 import static io.trino.hive.thrift.metastore.hive_metastoreConstants.TABLE_BUCKETING_VERSION;
 import static io.trino.plugin.hive.HiveColumnHandle.BUCKET_COLUMN_NAME;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_INVALID_METADATA;
@@ -60,6 +64,11 @@ import static io.trino.plugin.hive.util.HiveBucketing.BucketingVersion.BUCKETING
 import static io.trino.plugin.hive.util.HiveBucketing.BucketingVersion.BUCKETING_V2;
 import static io.trino.plugin.hive.util.HiveUtil.SPARK_TABLE_PROVIDER_KEY;
 import static io.trino.plugin.hive.util.HiveUtil.getRegularColumnHandles;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.RealType.REAL;
+import static java.lang.Float.floatToRawIntBits;
+import static java.lang.Float.intBitsToFloat;
+import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.function.Function.identity;
 
@@ -142,7 +151,7 @@ public final class HiveBucketing
         // The threshold is set to bucketCount * BUCKETS_EXPLORATION_LIMIT_FACTOR.
         // The threshold doesn't apply if the number of combinations is low, that is
         // within BUCKETS_EXPLORATION_GUARANTEED_LIMIT.
-        long explorationLimit = Math.max(bucketCount * BUCKETS_EXPLORATION_LIMIT_FACTOR, BUCKETS_EXPLORATION_GUARANTEED_LIMIT);
+        long explorationLimit = getBucketsExplorationLimit(bucketCount);
         if (explorationCount > explorationLimit) {
             return Optional.empty();
         }
@@ -224,7 +233,7 @@ public final class HiveBucketing
         List<HiveColumnHandle> dataColumns = hiveTable.getDataColumns().stream()
                 .collect(toImmutableList());
 
-        Optional<Map<ColumnHandle, List<NullableValue>>> bindings = TupleDomain.extractDiscreteValues(effectivePredicate);
+        Optional<Map<ColumnHandle, List<NullableValue>>> bindings = TupleDomain.extractDiscreteValues(expandBucketColumnRanges(effectivePredicate, hiveBucketProperty));
         if (bindings.isEmpty()) {
             return Optional.empty();
         }
@@ -253,6 +262,35 @@ public final class HiveBucketing
         return Optional.of(new HiveBucketFilter(builder.build()));
     }
 
+    // Replaces ranges on bucket columns with their values when there are few enough to explore
+    private static TupleDomain<ColumnHandle> expandBucketColumnRanges(TupleDomain<ColumnHandle> predicate, HiveBucketProperty hiveBucketProperty)
+    {
+        Optional<Map<ColumnHandle, Domain>> domains = predicate.getDomains();
+        if (domains.isEmpty()) {
+            return predicate;
+        }
+        Set<String> constrainedColumns = domains.get().keySet().stream()
+                .map(column -> ((HiveColumnHandle) column).getName())
+                .collect(toImmutableSet());
+        if (!constrainedColumns.containsAll(hiveBucketProperty.bucketedBy())) {
+            return predicate;
+        }
+        int valuesLimit = saturatedCast(getBucketsExplorationLimit(hiveBucketProperty.bucketCount()));
+        return predicate.transformDomains((column, domain) -> {
+            if (domain.isNullableDiscreteSet() || !hiveBucketProperty.bucketedBy().contains(((HiveColumnHandle) column).getName())) {
+                return domain;
+            }
+            return domain.getValues().tryExpandRanges(valuesLimit)
+                    .map(values -> Domain.create(ValueSet.copyOf(domain.getType(), values), domain.isNullAllowed()))
+                    .orElse(domain);
+        });
+    }
+
+    private static long getBucketsExplorationLimit(int bucketCount)
+    {
+        return Math.max(bucketCount * BUCKETS_EXPLORATION_LIMIT_FACTOR, BUCKETS_EXPLORATION_GUARANTEED_LIMIT);
+    }
+
     private static Optional<Set<Integer>> getHiveBuckets(BucketingVersion bucketingVersion, HiveBucketProperty hiveBucketProperty, List<HiveColumnHandle> dataColumns, Map<ColumnHandle, List<NullableValue>> bindings)
     {
         if (bindings.isEmpty()) {
@@ -272,6 +310,13 @@ public final class HiveBucketing
                 return Optional.empty();
             }
         }
+        if (bucketingVersion == BUCKETING_V2 && dataColumns.stream()
+                .filter(column -> bucketColumns.contains(column.getName()))
+                .map(HiveColumnHandle::getType)
+                .anyMatch(type -> type != DOUBLE && type != REAL && hasSignedZeroSensitiveV2Hash(type))) {
+            // Hive v2 can store equal values with opposite zero signs in different buckets.
+            return Optional.empty();
+        }
 
         // Get bindings for bucket columns
         Map<String, List<NullableValue>> bucketBindings = new HashMap<>();
@@ -290,6 +335,7 @@ public final class HiveBucketing
         // Order bucket column bindings accordingly to bucket columns order
         List<List<NullableValue>> orderedBindings = bucketColumns.stream()
                 .map(bucketBindings::get)
+                .map(values -> bucketingVersion == BUCKETING_V2 ? withOppositeSignedZeros(values) : values)
                 .collect(toImmutableList());
 
         // Get TypeInfos for bucket columns
@@ -302,6 +348,40 @@ public final class HiveBucketing
                 hiveBucketProperty.bucketCount(),
                 typeInfos,
                 orderedBindings);
+    }
+
+    // Hive v2 can store equal values with opposite zero signs in different buckets.
+    private static List<NullableValue> withOppositeSignedZeros(List<NullableValue> values)
+    {
+        ImmutableList.Builder<NullableValue> result = ImmutableList.builder();
+        for (NullableValue value : values) {
+            result.add(value);
+            if (value.isNull()) {
+                continue;
+            }
+            if (value.getType() == DOUBLE) {
+                double doubleValue = (double) value.getValue();
+                if (doubleValue == 0) {
+                    result.add(new NullableValue(DOUBLE, -doubleValue));
+                }
+            }
+            else if (value.getType() == REAL) {
+                float floatValue = intBitsToFloat(toIntExact((long) value.getValue()));
+                if (floatValue == 0) {
+                    result.add(new NullableValue(REAL, (long) floatToRawIntBits(-floatValue)));
+                }
+            }
+        }
+        return result.build();
+    }
+
+    public static boolean hasSignedZeroSensitiveV2Hash(Type type)
+    {
+        if (type instanceof MapType mapType) {
+            // Hive v2 hashes map values using v1.
+            return hasSignedZeroSensitiveV2Hash(mapType.getKeyType());
+        }
+        return type == DOUBLE || type == REAL || type.getTypeParameters().stream().anyMatch(HiveBucketing::hasSignedZeroSensitiveV2Hash);
     }
 
     public static BucketingVersion getBucketingVersion(Map<String, String> tableProperties)

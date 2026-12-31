@@ -36,7 +36,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -63,6 +65,8 @@ public class LazyOutputBuffer
 
     @GuardedBy("this")
     private final Set<OutputBufferId> destroyedBuffers = new HashSet<>();
+    // abandoned buffers already destroyed in the delegate
+    private final Set<OutputBufferId> abandonedBuffers = ConcurrentHashMap.newKeySet();
 
     @GuardedBy("this")
     private final List<PendingRead> pendingReads = new ArrayList<>();
@@ -129,26 +133,42 @@ public class LazyOutputBuffer
         OutputBuffer outputBuffer = getDelegateOutputBuffer();
 
         if (outputBuffer == null) {
-            //
-            // NOTE: this code must be lock free to not hanging state machine updates
-            //
-            BufferState state = stateMachine.getState();
-
-            return new OutputBufferInfo(
-                    "UNINITIALIZED",
-                    state,
-                    state.canAddBuffers(),
-                    state.canAddPages(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty());
+            return getUninitializedInfo();
         }
         return outputBuffer.getInfo();
+    }
+
+    @Override
+    public OutputBufferInfo getSummarizedInfo()
+    {
+        OutputBuffer outputBuffer = getDelegateOutputBuffer();
+
+        if (outputBuffer == null) {
+            return getUninitializedInfo();
+        }
+        return outputBuffer.getSummarizedInfo();
+    }
+
+    private OutputBufferInfo getUninitializedInfo()
+    {
+        //
+        // NOTE: this code must be lock free to avoid hanging state machine updates
+        //
+        BufferState state = stateMachine.getState();
+
+        return new OutputBufferInfo(
+                "UNINITIALIZED",
+                state,
+                state.canAddBuffers(),
+                state.canAddPages(),
+                0,
+                0,
+                0,
+                0,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
     }
 
     @Override
@@ -200,6 +220,14 @@ public class LazyOutputBuffer
         }
 
         outputBuffer.setOutputBuffers(newOutputBuffers);
+        if (newOutputBuffers instanceof PipelinedOutputBuffers pipelinedOutputBuffers) {
+            // no consumer will read these buffers, so release their pages
+            for (OutputBufferId bufferId : pipelinedOutputBuffers.getAbandonedBufferIds()) {
+                if (abandonedBuffers.add(bufferId)) {
+                    outputBuffer.destroy(bufferId);
+                }
+            }
+        }
 
         // process pending aborts and reads outside of synchronized lock
         destroyedBuffers.forEach(outputBuffer::destroy);
@@ -211,6 +239,21 @@ public class LazyOutputBuffer
     @Override
     public ListenableFuture<BufferResult> get(OutputBufferId bufferId, long token, DataSize maxSize)
     {
+        requireNonNull(bufferId, "bufferId is null");
+        requireNonNull(maxSize, "maxSize is null");
+        return read(outputBuffer -> outputBuffer.get(bufferId, token, maxSize));
+    }
+
+    @Override
+    public ListenableFuture<BufferResult> readAhead(OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        requireNonNull(bufferId, "bufferId is null");
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+        return read(outputBuffer -> outputBuffer.readAhead(bufferId, readerId, sequenceId, maxBytes));
+    }
+
+    private ListenableFuture<BufferResult> read(Function<OutputBuffer, ListenableFuture<BufferResult>> read)
+    {
         OutputBuffer outputBuffer = delegate;
         if (outputBuffer == null) {
             synchronized (this) {
@@ -221,14 +264,14 @@ public class LazyOutputBuffer
                         return immediateFuture(emptyResults(taskInstanceId, 0, complete));
                     }
 
-                    PendingRead pendingRead = new PendingRead(bufferId, token, maxSize);
+                    PendingRead pendingRead = new PendingRead(read);
                     pendingReads.add(pendingRead);
                     return pendingRead.getFutureResult();
                 }
                 outputBuffer = delegate;
             }
         }
-        return outputBuffer.get(bufferId, token, maxSize);
+        return read.apply(outputBuffer);
     }
 
     @Override
@@ -384,17 +427,13 @@ public class LazyOutputBuffer
 
     private static class PendingRead
     {
-        private final OutputBufferId bufferId;
-        private final long startingSequenceId;
-        private final DataSize maxSize;
+        private final Function<OutputBuffer, ListenableFuture<BufferResult>> read;
 
         private final SettableFuture<BufferResult> futureResult = SettableFuture.create();
 
-        public PendingRead(OutputBufferId bufferId, long startingSequenceId, DataSize maxSize)
+        public PendingRead(Function<OutputBuffer, ListenableFuture<BufferResult>> read)
         {
-            this.bufferId = requireNonNull(bufferId, "bufferId is null");
-            this.startingSequenceId = startingSequenceId;
-            this.maxSize = requireNonNull(maxSize, "maxSize is null");
+            this.read = requireNonNull(read, "read is null");
         }
 
         public SettableFuture<BufferResult> getFutureResult()
@@ -409,7 +448,7 @@ public class LazyOutputBuffer
             }
 
             try {
-                ListenableFuture<BufferResult> result = delegate.get(bufferId, startingSequenceId, maxSize);
+                ListenableFuture<BufferResult> result = read.apply(delegate);
                 futureResult.setFuture(result);
             }
             catch (Exception e) {

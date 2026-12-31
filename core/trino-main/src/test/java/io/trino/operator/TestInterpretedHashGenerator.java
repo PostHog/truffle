@@ -25,10 +25,14 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandle;
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.block.BlockAssertions.createRandomDictionaryBlock;
+import static io.trino.operator.HashGenerator.INITIAL_HASH_VALUE;
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -62,27 +66,30 @@ class TestInterpretedHashGenerator
     void testHashPosition()
     {
         List<Type> bigTypeSet = createTestingTypes(typeOperators);
+        MethodHandle[] bigHashOperators = createHashOperators(bigTypeSet);
         for (int typeCount : List.of(1, 500, 501, 999, 1000, 1001, 2000, 2001)) {
             List<Type> types = bigTypeSet.subList(0, typeCount);
+            MethodHandle[] hashOperators = Arrays.copyOf(bigHashOperators, typeCount);
             InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(types, compiler);
 
             Block[] blocks = createRandomData(types, 10, 0.0f);
             for (int position : List.of(0, 5, 9)) {
-                assertThat(hashGenerator.hashPosition(position, new Page(blocks))).isEqualTo(manualHash(types, blocks, position));
+                long expectedHash = manualHash(types, hashOperators, blocks, position);
+                assertThat(hashGenerator.hashPosition(position, new Page(blocks))).isEqualTo(expectedHash);
 
                 // Convert all blocks to RunLengthEncoded and re-check result matches
                 Block[] rleBlocks = new Block[blocks.length];
                 for (int i = 0; i < blocks.length; i++) {
                     rleBlocks[i] = RunLengthEncodedBlock.create(blocks[i].getSingleValueBlock(position), 10);
                 }
-                assertThat(hashGenerator.hashPosition(position, new Page(rleBlocks))).isEqualTo(manualHash(types, blocks, position));
+                assertThat(hashGenerator.hashPosition(position, new Page(rleBlocks))).isEqualTo(expectedHash);
 
                 // Convert all blocks to Dictionary and check result matches
                 Block[] dictionaryBlocks = new Block[blocks.length];
                 for (int i = 0; i < blocks.length; i++) {
                     dictionaryBlocks[i] = createRandomDictionaryBlock(blocks[i], 10);
                 }
-                assertThat(hashGenerator.hashPosition(position, new Page(dictionaryBlocks))).isEqualTo(manualHash(types, dictionaryBlocks, position));
+                assertThat(hashGenerator.hashPosition(position, new Page(dictionaryBlocks))).isEqualTo(manualHash(types, hashOperators, dictionaryBlocks, position));
             }
         }
     }
@@ -90,39 +97,22 @@ class TestInterpretedHashGenerator
     @Test
     void testBatchedRawHashesMatchSinglePositionHashes()
     {
-        testBatchedRawHashesMatchSinglePositionHashes(true);
-        testBatchedRawHashesMatchSinglePositionHashes(false);
-    }
-
-    private void testBatchedRawHashesMatchSinglePositionHashes(boolean hashBlocksBatched)
-    {
         List<Type> types = createTestingTypes(typeOperators);
+        MethodHandle[] hashOperators = createHashOperators(types);
         InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(types, compiler);
 
         int positionCount = 1024;
         Block[] blocks = createRandomData(types, positionCount, 0.25f);
 
-        long[] hashes = new long[positionCount];
-        if (hashBlocksBatched) {
-            hashGenerator.hashBlocksBatched(blocks, hashes, 0, positionCount);
-        }
-        else {
-            hashGenerator.hash(new Page(blocks), 0, positionCount, hashes);
-        }
-        assertHashesEqual(types, blocks, hashes, hashGenerator);
+        int[] allPositions = IntStream.range(0, positionCount).toArray();
+        assertBatchedAndPageHashesEqual(types, hashOperators, blocks, allPositions, positionCount, hashGenerator);
 
         // Convert all blocks to RunLengthEncoded and re-check result matches
         Block[] rleBlocks = new Block[blocks.length];
         for (int i = 0; i < blocks.length; i++) {
             rleBlocks[i] = RunLengthEncodedBlock.create(blocks[i].getSingleValueBlock(0), positionCount);
         }
-        if (hashBlocksBatched) {
-            hashGenerator.hashBlocksBatched(rleBlocks, hashes, 0, positionCount);
-        }
-        else {
-            hashGenerator.hash(new Page(rleBlocks), 0, positionCount, hashes);
-        }
-        assertHashesEqual(types, rleBlocks, hashes, hashGenerator);
+        assertBatchedAndPageHashesEqual(types, hashOperators, rleBlocks, allPositions, positionCount, hashGenerator);
 
         // Convert all blocks to Dictionary and check result matches
         Block[] dictionaryBlocks = new Block[blocks.length];
@@ -132,13 +122,7 @@ class TestInterpretedHashGenerator
             // Add an ids offset to the dictionary blocks for better test coverage
             dictionaryBlocks[i] = dictionaryBlocks[i].getRegion(1, positionCount);
         }
-        if (hashBlocksBatched) {
-            hashGenerator.hashBlocksBatched(dictionaryBlocks, hashes, 0, positionCount);
-        }
-        else {
-            hashGenerator.hash(new Page(dictionaryBlocks), 0, positionCount, hashes);
-        }
-        assertHashesEqual(types, dictionaryBlocks, hashes, hashGenerator);
+        assertBatchedAndPageHashesEqual(types, hashOperators, dictionaryBlocks, allPositions, positionCount, hashGenerator);
 
         for (int i = 0; i < blocks.length; i++) {
             // In-effective dictionaries
@@ -146,13 +130,102 @@ class TestInterpretedHashGenerator
             // Add an ids offset to the dictionary blocks for better test coverage
             dictionaryBlocks[i] = dictionaryBlocks[i].getRegion(1, positionCount);
         }
-        if (hashBlocksBatched) {
-            hashGenerator.hashBlocksBatched(dictionaryBlocks, hashes, 0, positionCount);
+        assertBatchedAndPageHashesEqual(types, hashOperators, dictionaryBlocks, allPositions, positionCount, hashGenerator);
+    }
+
+    private void assertBatchedAndPageHashesEqual(
+            List<Type> types,
+            MethodHandle[] hashOperators,
+            Block[] blocks,
+            int[] positions,
+            int positionCount,
+            InterpretedHashGenerator hashGenerator)
+    {
+        long[] batchedHashes = new long[positionCount];
+        long[] pageHashes = new long[positionCount];
+        hashGenerator.hashBlocksBatched(blocks, batchedHashes, 0, positionCount);
+        hashGenerator.hash(new Page(blocks), 0, positionCount, pageHashes);
+        assertHashesEqual(types, hashOperators, blocks, batchedHashes, positions, hashGenerator);
+        assertThat(pageHashes).containsExactly(batchedHashes);
+    }
+
+    @Test
+    void testBatchedNonNullPositionsHashesMatchSinglePositionHashes()
+    {
+        List<Type> types = createTestingTypes(typeOperators);
+        MethodHandle[] hashOperators = createHashOperators(types);
+        InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(types, compiler);
+
+        int positionCount = 1024;
+        Block[] blocks = createRandomData(types, positionCount, 0.25f);
+
+        long[] hashes = new long[positionCount];
+        int[] nonNullPositions = getNonNullPositions(blocks, positionCount);
+        hashGenerator.hashNonNulls(new Page(blocks), nonNullPositions, hashes);
+        assertHashesEqual(types, hashOperators, blocks, hashes, nonNullPositions, hashGenerator);
+
+        // Convert all blocks to RunLengthEncoded and re-check result matches
+        Block[] rleBlocks = new Block[blocks.length];
+        for (int i = 0; i < blocks.length; i++) {
+            rleBlocks[i] = RunLengthEncodedBlock.create(blocks[i].getSingleValueBlock(nonNullPositions[0]), positionCount);
         }
-        else {
-            hashGenerator.hash(new Page(dictionaryBlocks), 0, positionCount, hashes);
+        int[] allPositions = IntStream.range(0, positionCount).toArray();
+        hashGenerator.hashNonNulls(new Page(rleBlocks), allPositions, hashes);
+        assertHashesEqual(types, hashOperators, rleBlocks, hashes, allPositions, hashGenerator);
+
+        // Convert all blocks to Dictionary and check result matches
+        Block[] dictionaryBlocks = new Block[blocks.length];
+        for (int i = 0; i < blocks.length; i++) {
+            // Effective dictionaries
+            dictionaryBlocks[i] = createRandomDictionaryBlock(blocks[i].getRegion(0, 5), positionCount);
         }
-        assertHashesEqual(types, dictionaryBlocks, hashes, hashGenerator);
+        nonNullPositions = getNonNullPositions(dictionaryBlocks, positionCount);
+        hashes = new long[positionCount];
+        hashGenerator.hashNonNulls(new Page(dictionaryBlocks), nonNullPositions, hashes);
+        assertHashesEqual(types, hashOperators, dictionaryBlocks, hashes, nonNullPositions, hashGenerator);
+
+        for (int i = 0; i < blocks.length; i++) {
+            // In-effective dictionaries
+            dictionaryBlocks[i] = createRandomDictionaryBlock(blocks[i], positionCount);
+        }
+        nonNullPositions = getNonNullPositions(dictionaryBlocks, positionCount);
+        hashes = new long[positionCount];
+        hashGenerator.hashNonNulls(new Page(dictionaryBlocks), nonNullPositions, hashes);
+        assertHashesEqual(types, hashOperators, dictionaryBlocks, hashes, nonNullPositions, hashGenerator);
+    }
+
+    @Test
+    void testHashNonNullsBlockArrayMatchesPageOverload()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        InterpretedHashGenerator hashGenerator = InterpretedHashGenerator.createChannelsHashGenerator(
+                types, new int[] {0, 1}, compiler);
+
+        int positionCount = 20;
+        Block[] blocks = createRandomData(types, positionCount, 0.25f);
+
+        int[] positions = getNonNullPositions(blocks, positionCount);
+        long[] pageHashes = new long[positionCount];
+        long[] blockArrayHashes = new long[positionCount];
+
+        hashGenerator.hashNonNulls(new Page(blocks), positions, pageHashes);
+        hashGenerator.hashNonNulls(blocks, positions, blockArrayHashes);
+
+        for (int position : positions) {
+            assertThat(blockArrayHashes[position]).isEqualTo(pageHashes[position]);
+        }
+    }
+
+    @Test
+    void testHashWithoutChannels()
+    {
+        // without channels every row hashes to the initial value, whatever the reused buffer held
+        InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(ImmutableList.of(), compiler);
+        Page page = new Page(4);
+        long[] hashes = {1, 2, 3, 4, 5};
+        hashGenerator.hash(page, 0, 4, hashes);
+        assertThat(hashes).containsExactly(INITIAL_HASH_VALUE, INITIAL_HASH_VALUE, INITIAL_HASH_VALUE, INITIAL_HASH_VALUE, 5);
+        assertThat(hashGenerator.hashPosition(0, page)).isEqualTo(INITIAL_HASH_VALUE);
     }
 
     @Test
@@ -167,14 +240,33 @@ class TestInterpretedHashGenerator
                 .doesNotThrowAnyException();
     }
 
-    private void assertHashesEqual(List<Type> types, Block[] blocks, long[] batchedHashes, InterpretedHashGenerator hashGenerator)
+    private void assertHashesEqual(List<Type> types, MethodHandle[] hashOperators, Block[] blocks, long[] batchedHashes, int[] positions, InterpretedHashGenerator hashGenerator)
     {
-        for (int position = 0; position < batchedHashes.length; position++) {
-            long manualRowHash = manualHash(types, blocks, position);
+        for (int position : positions) {
+            long manualRowHash = manualHash(types, hashOperators, blocks, position);
             long singleRowHash = hashGenerator.hashPosition(position, new Page(blocks));
             assertThat(singleRowHash).isEqualTo(manualRowHash);
             assertThat(singleRowHash).isEqualTo(batchedHashes[position]);
         }
+    }
+
+    private static int[] getNonNullPositions(Block[] blocks, int positionCount)
+    {
+        int[] nonNullPositions = new int[positionCount];
+        int nonNullCount = 0;
+        for (int position = 0; position < positionCount; position++) {
+            boolean isNull = false;
+            for (Block block : blocks) {
+                if (block.isNull(position)) {
+                    isNull = true;
+                    break;
+                }
+            }
+            if (!isNull) {
+                nonNullPositions[nonNullCount++] = position;
+            }
+        }
+        return Arrays.copyOf(nonNullPositions, nonNullCount);
     }
 
     private static Block[] createRandomData(List<Type> types, int positionCount, float nullRate)
@@ -186,21 +278,29 @@ class TestInterpretedHashGenerator
         return blocks;
     }
 
-    private long manualHash(List<Type> types, Block[] blocks, int position)
+    private MethodHandle[] createHashOperators(List<Type> types)
+    {
+        MethodHandle[] hashOperators = new MethodHandle[types.size()];
+        for (int i = 0; i < types.size(); i++) {
+            hashOperators[i] = typeOperators.getHashCodeOperator(types.get(i), simpleConvention(FAIL_ON_NULL, BLOCK_POSITION));
+        }
+        return hashOperators;
+    }
+
+    private static long manualHash(List<Type> types, MethodHandle[] hashOperators, Block[] blocks, int position)
     {
         long manualRowHash = 0;
         for (int i = 0; i < types.size(); i++) {
-            Type type = types.get(i);
             Block block = blocks[i];
             try {
                 long fieldHash = 0;
                 if (!block.isNull(position)) {
-                    fieldHash = (long) typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION)).invoke(block, position);
+                    fieldHash = (long) hashOperators[i].invoke(block, position);
                 }
                 manualRowHash = CombineHashFunction.getHash(manualRowHash, fieldHash);
             }
             catch (Throwable e) {
-                throw new RuntimeException("Error hashing field " + type, e);
+                throw new RuntimeException("Error hashing field " + types.get(i), e);
             }
         }
         return manualRowHash;

@@ -13,9 +13,10 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Streams;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
@@ -23,7 +24,9 @@ import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.geospatial.serde.JtsGeometrySerde;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.hive.RollbackAction;
+import io.trino.plugin.hive.SortedWriteStagingDirectory;
 import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
 import io.trino.spi.Page;
 import io.trino.spi.PageIndexer;
@@ -33,12 +36,15 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.ColumnarMap;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ConnectorPageSink;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.LongTimestamp;
@@ -61,27 +67,36 @@ import org.apache.iceberg.types.Type.PrimitiveType;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.geospatial.serde.JtsGeometrySerde.OGC_CRS84_SRID;
 import static io.trino.geospatial.serde.JtsGeometrySerde.ewkbToWkb;
 import static io.trino.geospatial.serde.JtsGeometrySerde.extractSrid;
+import static io.trino.plugin.hive.FileWriter.allBlocked;
 import static io.trino.plugin.iceberg.GeoSpatialUtils.isGeospatialType;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_TOO_MANY_OPEN_PARTITIONS;
+import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
+import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterValidatePercentage;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isSortedWritingEnabled;
 import static io.trino.plugin.iceberg.IcebergUtil.getTopLevelColumns;
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
@@ -92,6 +107,9 @@ import static io.trino.plugin.iceberg.util.Timestamps.timestampTzToMicros;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzToNanos;
 import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.block.ColumnarArray.toColumnarArray;
+import static io.trino.spi.block.ColumnarMap.toColumnarMap;
+import static io.trino.spi.block.RowBlock.getNullSuppressedRowFieldsFromBlock;
 import static io.trino.spi.block.RowBlock.getRowFieldsFromBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -113,8 +131,8 @@ import static io.trino.spi.type.UuidType.trinoUuidToJavaUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
-import static java.util.UUID.randomUUID;
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static java.util.concurrent.CompletableFuture.failedFuture;
 import static org.apache.iceberg.FileContent.DATA;
 import static org.apache.iceberg.TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
@@ -128,6 +146,7 @@ public class IcebergPageSink
     private final Schema outputSchema;
     private final PartitionSpec partitionSpec;
     private final LocationProvider locationProvider;
+    private final IcebergFileNameProvider fileNameProvider;
     private final IcebergFileWriterFactory fileWriterFactory;
     private final TrinoFileSystem fileSystem;
     private final JsonCodec<CommitTaskData> jsonCodec;
@@ -143,29 +162,41 @@ public class IcebergPageSink
     private final boolean sortedWritingEnabled;
     private final DataSize sortingFileWriterBufferSize;
     private final Integer sortingFileWriterMaxOpenFiles;
+    private final TrinoFileSystem tempFileSystem;
     private final Location tempDirectory;
+    private final Optional<Path> localTempDirectory;
     private final TypeManager typeManager;
     private final PageSorter pageSorter;
+    private final IcebergWriterCloser writerCloser;
+    private final Executor writerCommitExecutor;
+    @GuardedBy("this")
+    private boolean aborted;
+    @GuardedBy("this")
+    private boolean finishing;
+    @GuardedBy("this")
+    private int nextWriterToFinish;
+    private final DiskSpaceManager diskSpaceManager;
     private final List<Type> columnTypes;
     // Per sort field: index path from root struct to the leaf field (e.g. [1, 0] for top.nested)
     private final List<List<Integer>> sortIndexPaths;
     // Maps column index to top-level types that contain geometry
     private final Map<Integer, org.apache.iceberg.types.Type> columnsWithGeometry;
+    private final Map<Integer, Consumer<Block>> fixedLengthChecks;
 
     private final List<WriteContext> writers = new ArrayList<>();
-    private final List<RollbackAction> closedWriterRollbackActions = new ArrayList<>();
     private final Collection<Slice> commitTasks = new ArrayList<>();
     private final List<Boolean> activeWriters = new ArrayList<>();
 
-    private long writtenBytes;
-    private long memoryUsage;
-    private long validationCpuNanos;
+    private final AtomicLong writtenBytes = new AtomicLong();
+    private volatile long memoryUsage;
+    private final AtomicLong validationCpuNanos = new AtomicLong();
     private long currentOpenWriters;
 
     public IcebergPageSink(
             Schema outputSchema,
             PartitionSpec partitionSpec,
             LocationProvider locationProvider,
+            IcebergFileNameProvider fileNameProvider,
             IcebergFileWriterFactory fileWriterFactory,
             PageIndexerFactory pageIndexerFactory,
             TrinoFileSystem fileSystem,
@@ -182,12 +213,16 @@ public class IcebergPageSink
             int sortingFileWriterMaxOpenFiles,
             Optional<String> sortedWritingLocalStagingPath,
             TypeManager typeManager,
-            PageSorter pageSorter)
+            PageSorter pageSorter,
+            DiskSpaceManager diskSpaceManager,
+            Executor writerCloseExecutor,
+            Executor writerCommitExecutor)
     {
         requireNonNull(partitionColumns, "partitionColumns is null");
         this.outputSchema = requireNonNull(outputSchema, "outputSchema is null");
         this.partitionSpec = requireNonNull(partitionSpec, "partitionSpec is null");
         this.locationProvider = requireNonNull(locationProvider, "locationProvider is null");
+        this.fileNameProvider = requireNonNull(fileNameProvider, "fileNameProvider is null");
         this.fileWriterFactory = requireNonNull(fileWriterFactory, "fileWriterFactory is null");
         this.fileSystem = requireNonNull(fileSystem, "fileSystem is null");
         this.jsonCodec = requireNonNull(jsonCodec, "jsonCodec is null");
@@ -205,25 +240,48 @@ public class IcebergPageSink
         this.sortingFileWriterMaxOpenFiles = sortingFileWriterMaxOpenFiles;
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.pageSorter = requireNonNull(pageSorter, "pageSorter is null");
+        // Keep sorted writers and validated ORC writers on the driver thread so sort/merge/encode
+        // and write-validation CPU stay counted against the query (ThreadMXBean returns -1 on virtual threads).
+        // The same holds for Parquet writers that choose how variants are shredded: a small file is shredded and encoded
+        // when it is closed. This takes much more memory than the buffered pages, so only one file does it at a time.
+        // A sorted writer that waited for disk space at finish resumes on writerCommitExecutor, and its CPU time there is not charged to the query.
+        requireNonNull(writerCloseExecutor, "writerCloseExecutor is null");
+        Executor closeExecutor = useSortedWriters() || (fileFormat == ORC && getOrcWriterValidatePercentage(session) > 0.0) || choosesVariantShredding()
+                ? directExecutor()
+                : writerCloseExecutor;
+        this.writerCloser = new IcebergWriterCloser(closeExecutor, this::commitWriter);
+        this.writerCommitExecutor = requireNonNull(writerCommitExecutor, "writerCommitExecutor is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.columnTypes = getTopLevelColumns(outputSchema, typeManager).stream()
                 .map(IcebergColumnHandle::getType)
                 .collect(toImmutableList());
 
         // Build mapping of top-level columns that contain geospatial values
         ImmutableMap.Builder<Integer, org.apache.iceberg.types.Type> columnsWithGeometry = ImmutableMap.builder();
+        ImmutableMap.Builder<Integer, Consumer<Block>> fixedLengthChecks = ImmutableMap.builder();
         List<Types.NestedField> columns = outputSchema.columns();
         for (int i = 0; i < columns.size(); i++) {
             Types.NestedField field = columns.get(i);
             if (containsGeospatial(field.type())) {
                 columnsWithGeometry.put(i, field.type());
             }
+            int channel = i;
+            fixedLengthCheck(outputSchema, field).ifPresent(check -> fixedLengthChecks.put(channel, check));
         }
         this.columnsWithGeometry = columnsWithGeometry.buildOrThrow();
+        this.fixedLengthChecks = fixedLengthChecks.buildOrThrow();
 
-        this.tempDirectory = sortedWritingLocalStagingPath
-                .map(path -> path.replace("${USER}", session.getIdentity().getUser()))
-                .map(IcebergPageSink::createLocalSchemeIfAbsent)
-                .orElseGet(() -> Location.of(locationProvider.newDataLocation("trino-tmp-files")));
+        if (useSortedWriters() && sortedWritingLocalStagingPath.isPresent()) {
+            SortedWriteStagingDirectory stagingDirectory = SortedWriteStagingDirectory.create(sortedWritingLocalStagingPath.get(), session.getIdentity().getUser(), fileSystem);
+            this.tempFileSystem = stagingDirectory.fileSystem();
+            this.tempDirectory = stagingDirectory.location();
+            this.localTempDirectory = stagingDirectory.localPath();
+        }
+        else {
+            this.tempFileSystem = fileSystem;
+            this.tempDirectory = Location.of(locationProvider.newDataLocation("trino-tmp-files"));
+            this.localTempDirectory = Optional.empty();
+        }
 
         if (sortedWritingEnabled) {
             ImmutableList.Builder<List<Integer>> sortIndexPaths = ImmutableList.builder();
@@ -246,7 +304,7 @@ public class IcebergPageSink
     @Override
     public long getCompletedBytes()
     {
-        return writtenBytes;
+        return writtenBytes.get();
     }
 
     @Override
@@ -258,55 +316,185 @@ public class IcebergPageSink
     @Override
     public long getValidationCpuNanos()
     {
-        return validationCpuNanos;
+        return validationCpuNanos.get();
     }
 
     @Override
     public CompletableFuture<?> appendPage(Page page)
     {
-        writePage(page);
-        return NOT_BLOCKED;
+        return writePage(page);
     }
 
     @Override
     public CompletableFuture<Collection<Slice>> finish()
     {
+        return finishWriters();
+    }
+
+    // Closes the writers from the calling thread, or from writerCommitExecutor after a sorted writer waited for disk space.
+    // CPU time spent on writerCommitExecutor is not charged to the query.
+    private CompletableFuture<Collection<Slice>> finishWriters()
+    {
+        synchronized (this) {
+            if (aborted) {
+                return failedFuture(new CancellationException("Page sink aborted"));
+            }
+            finishing = true;
+        }
+        CompletableFuture<?> blocked;
+        CompletableFuture<Collection<Slice>> result = completedFuture(ImmutableList.of());
+        try {
+            blocked = closeSortedWriters();
+            if (blocked == NOT_BLOCKED) {
+                result = writerCloser.finish(commitTasks, takeOpenWriters());
+            }
+        }
+        catch (Throwable failure) {
+            endFinishStep().ifPresent(openWriters -> abortAfterSinkAbort(openWriters, failure));
+            if (failure instanceof CancellationException) {
+                return failedFuture(failure);
+            }
+            throw failure;
+        }
+        Optional<List<WriteContext>> openWriters = endFinishStep();
+        if (openWriters.isPresent()) {
+            CancellationException cancellation = new CancellationException("Page sink aborted");
+            abortAfterSinkAbort(openWriters.get(), cancellation);
+            return failedFuture(cancellation);
+        }
+        if (blocked == NOT_BLOCKED) {
+            return result;
+        }
+        // The step has ended, so an abort that arrives before the resumed step aborts every writer.
+        // The resumed step prepares the writer again and closes it once it has nothing to wait for.
+        return blocked.thenComposeAsync(_ -> finishWriters(), writerCommitExecutor);
+    }
+
+    // Returns NOT_BLOCKED once every sorted writer is closed, or the future of a writer that waits for disk space.
+    // Each writer closes before the next is prepared, so one writer at a time holds space for its merge.
+    private CompletableFuture<?> closeSortedWriters()
+    {
+        if (!useSortedWriters()) {
+            return NOT_BLOCKED;
+        }
+        while (true) {
+            int writerIndex;
+            WriteContext writeContext;
+            synchronized (this) {
+                if (aborted) {
+                    throw new CancellationException("Page sink aborted");
+                }
+                writerIndex = nextWriterToFinish;
+                if (writerIndex >= writers.size()) {
+                    return NOT_BLOCKED;
+                }
+                // An abort leaves this writer to the running finish step
+                writeContext = writers.get(writerIndex);
+            }
+            if (writeContext != null) {
+                IcebergFileWriter writer = writeContext.getWriter();
+                long currentWritten = writer.getWrittenBytes();
+                CompletableFuture<?> blocked = writer.prepareCommit();
+                writtenBytes.addAndGet(writer.getWrittenBytes() - currentWritten);
+                memoryUsage += writeContext.updateMemoryUsage(writer.getMemoryUsage());
+                if (blocked != NOT_BLOCKED) {
+                    return blocked;
+                }
+                if (isAborted()) {
+                    throw new CancellationException("Page sink aborted");
+                }
+                closeWriter(writerIndex);
+            }
+            writerFinished();
+        }
+    }
+
+    private synchronized List<WriteContext> takeOpenWriters()
+    {
+        if (aborted) {
+            throw new CancellationException("Page sink aborted");
+        }
+        List<WriteContext> openWriters = new ArrayList<>();
         for (int writerIndex = 0; writerIndex < writers.size(); writerIndex++) {
-            closeWriter(writerIndex);
+            WriteContext writeContext = writers.get(writerIndex);
+            if (writeContext != null) {
+                writers.set(writerIndex, null);
+                memoryUsage += writeContext.updateMemoryUsage(0);
+                openWriters.add(writeContext);
+            }
         }
         writers.clear();
+        activeWriters.clear();
+        currentOpenWriters = 0;
+        return openWriters;
+    }
 
-        return completedFuture(commitTasks);
+    private synchronized void writerFinished()
+    {
+        nextWriterToFinish++;
+    }
+
+    private synchronized boolean isAborted()
+    {
+        return aborted;
+    }
+
+    // Ends a finish step. When the sink was aborted while the step ran, returns the open writers that the step still holds.
+    private synchronized Optional<List<WriteContext>> endFinishStep()
+    {
+        finishing = false;
+        if (!aborted) {
+            return Optional.empty();
+        }
+        return Optional.of(detachOpenWriters());
     }
 
     @Override
     public void abort()
     {
-        List<RollbackAction> rollbackActions = Streams.concat(
-                        writers.stream()
-                                .filter(Objects::nonNull)
-                                .map(writer -> writer::rollback),
-                        closedWriterRollbackActions.stream())
-                .collect(toImmutableList());
-        RuntimeException error = null;
-        for (RollbackAction rollbackAction : rollbackActions) {
-            try {
-                rollbackAction.run();
-            }
-            catch (Throwable t) {
-                if (error == null) {
-                    error = new RuntimeException("Exception during rollback");
-                }
-                error.addSuppressed(t);
+        List<WriteContext> openWriters;
+        synchronized (this) {
+            aborted = true;
+            // A running finish step aborts the writer that it holds once it sees the abort
+            openWriters = detachOpenWriters();
+        }
+        writerCloser.abort(openWriters);
+    }
+
+    // Detaches the open writers, other than the sorted writer that a running finish step holds
+    @GuardedBy("this")
+    private List<WriteContext> detachOpenWriters()
+    {
+        List<WriteContext> openWriters = new ArrayList<>();
+        for (int writerIndex = 0; writerIndex < writers.size(); writerIndex++) {
+            WriteContext writeContext = writers.get(writerIndex);
+            boolean heldByFinishStep = finishing && useSortedWriters() && writerIndex == nextWriterToFinish;
+            if (writeContext != null && !heldByFinishStep) {
+                writers.set(writerIndex, null);
+                openWriters.add(writeContext);
             }
         }
-        if (error != null) {
-            throw error;
+        return openWriters;
+    }
+
+    // Aborts for a sink abort that has already returned, so the failure is logged as well as attached
+    private void abortAfterSinkAbort(List<WriteContext> openWriters, Throwable failure)
+    {
+        try {
+            writerCloser.abort(openWriters);
+        }
+        catch (RuntimeException abortFailure) {
+            LOG.warn(abortFailure, "Failed to roll back the writers of an aborted page sink");
+            failure.addSuppressed(abortFailure);
         }
     }
 
-    private void writePage(Page page)
+    // Returns a future that completes when the writers of the page can take more rows
+    private CompletableFuture<?> writePage(Page page)
     {
+        CompletableFuture<?> blocked = NOT_BLOCKED;
+        fixedLengthChecks.forEach((channel, check) -> check.accept(page.getBlock(channel)));
+
         int[] writerIndexes = getWriterIndexes(page);
 
         // position count for each writer
@@ -349,18 +537,20 @@ public class IcebergPageSink
             IcebergFileWriter writer = writeContext.getWriter();
 
             long currentWritten = writer.getWrittenBytes();
-            long currentMemory = writer.getMemoryUsage();
 
             // Transform geospatial columns: validate SRID and convert EWKB to WKB
             pageForWriter = transformGeometryColumnsForWrite(pageForWriter);
 
             writer.appendRows(pageForWriter);
+            blocked = allBlocked(blocked, writer.isBlocked());
 
-            writtenBytes += (writer.getWrittenBytes() - currentWritten);
-            memoryUsage += (writer.getMemoryUsage() - currentMemory);
+            writtenBytes.addAndGet(writer.getWrittenBytes() - currentWritten);
+            memoryUsage += writeContext.updateMemoryUsage(writer.getMemoryUsage());
             // Mark this writer as active (i.e. not idle)
             activeWriters.set(index, true);
         }
+
+        return blocked;
     }
 
     /**
@@ -383,6 +573,50 @@ public class IcebergPageSink
             blocks[channel] = block;
         }
         return new Page(page.getPositionCount(), blocks);
+    }
+
+    // Trino writes a fixed column as varbinary, so a value can have a different length than the column
+    private static Optional<Consumer<Block>> fixedLengthCheck(Schema schema, Types.NestedField field)
+    {
+        if (field.type() instanceof Types.FixedType fixedType) {
+            String columnName = schema.findColumnName(field.fieldId());
+            return Optional.of(block -> {
+                VariableWidthBlock valueBlock = (VariableWidthBlock) block.getUnderlyingValueBlock();
+                for (int position = 0; position < block.getPositionCount(); position++) {
+                    if (block.isNull(position)) {
+                        continue;
+                    }
+                    int length = valueBlock.getSliceLength(block.getUnderlyingValuePosition(position));
+                    if (length != fixedType.length()) {
+                        throw new TrinoException(CONSTRAINT_VIOLATION, format("Value of length %s not allowed for %s column: %s", length, fixedType, columnName));
+                    }
+                }
+            });
+        }
+        if (!field.type().isNestedType()) {
+            return Optional.empty();
+        }
+        List<Optional<Consumer<Block>>> checks = field.type().asNestedType().fields().stream()
+                .map(nestedField -> fixedLengthCheck(schema, nestedField))
+                .collect(toImmutableList());
+        if (checks.stream().allMatch(Optional::isEmpty)) {
+            return Optional.empty();
+        }
+        return Optional.of(block -> {
+            List<Block> nestedBlocks = switch (field.type().typeId()) {
+                case STRUCT -> getNullSuppressedRowFieldsFromBlock(block);
+                case LIST -> ImmutableList.of(toColumnarArray(block).getElementsBlock());
+                case MAP -> {
+                    ColumnarMap map = toColumnarMap(block);
+                    yield ImmutableList.of(map.getKeysBlock(), map.getValuesBlock());
+                }
+                default -> throw new VerifyException("Unexpected nested type: " + field.type());
+            };
+            for (int i = 0; i < checks.size(); i++) {
+                Block nestedBlock = nestedBlocks.get(i);
+                checks.get(i).ifPresent(check -> check.accept(nestedBlock));
+            }
+        });
     }
 
     private static boolean containsGeospatial(org.apache.iceberg.types.Type type)
@@ -517,19 +751,16 @@ public class IcebergPageSink
             }
 
             Optional<PartitionData> partitionData = getPartitionData(pagePartitioner.getColumns(), page, position);
-            // prepend query id to a file name so we can determine which files were written by which query. This is needed for opportunistic cleanup of extra files
-            // which may be present for successfully completing query in presence of failure recovery mechanisms.
-            String fileName = fileFormat.toIceberg().addExtension(session.getQueryId() + "-" + randomUUID());
+            String fileName = fileNameProvider.newFileName(session, DATA, fileFormat.toIceberg());
             String outputPath = partitionData
                     .map(partition -> locationProvider.newDataLocation(partitionSpec, partition, fileName))
                     .orElseGet(() -> locationProvider.newDataLocation(fileName));
 
-            if (!sortFields.isEmpty() && sortedWritingEnabled) {
-                String tempName = "sorting-file-writer-%s-%s".formatted(session.getQueryId(), randomUUID());
-                Location tempFilePrefix = tempDirectory.appendPath(tempName);
+            if (useSortedWriters()) {
+                Location tempFilePrefix = tempDirectory.appendPath(fileNameProvider.newSortTempFilePrefix(session));
                 WriteContext writerContext = createWriter(outputPath, partitionData);
                 IcebergFileWriter sortedFileWriter = new IcebergSortingFileWriter(
-                        fileSystem,
+                        tempFileSystem,
                         tempFilePrefix,
                         writerContext.getWriter(),
                         sortingFileWriterBufferSize,
@@ -538,7 +769,9 @@ public class IcebergPageSink
                         sortIndexPaths,
                         sortFields,
                         pageSorter,
-                        typeManager.getTypeOperators());
+                        typeManager.getTypeOperators(),
+                        localTempDirectory,
+                        diskSpaceManager);
                 writer = new WriteContext(sortedFileWriter, outputPath, partitionData);
             }
             else {
@@ -547,7 +780,7 @@ public class IcebergPageSink
 
             writers.set(writerIndex, writer);
             currentOpenWriters++;
-            memoryUsage += writer.getWriter().getMemoryUsage();
+            memoryUsage += writer.updateMemoryUsage(writer.getWriter().getMemoryUsage());
         }
         verify(writers.size() == pagePartitioner.getMaxIndex() + 1);
 
@@ -572,32 +805,53 @@ public class IcebergPageSink
         }
     }
 
+    private boolean useSortedWriters()
+    {
+        return !sortFields.isEmpty() && sortedWritingEnabled;
+    }
+
+    private boolean choosesVariantShredding()
+    {
+        return fileFormat == PARQUET &&
+                fileWriterFactory.getParquetVariantShreddingMode(session, storageProperties) == VariantShreddingMode.AUTO &&
+                TypeUtil.find(outputSchema, org.apache.iceberg.types.Type::isVariantType) != null;
+    }
+
     private void closeWriter(int writerIndex)
     {
-        WriteContext writeContext = writers.get(writerIndex);
-        if (writeContext == null) {
-            return;
+        WriteContext writeContext = requireNonNull(writers.get(writerIndex), "writer is null");
+        synchronized (this) {
+            writers.set(writerIndex, null);
         }
-        IcebergFileWriter writer = writeContext.getWriter();
-
-        long currentWritten = writer.getWrittenBytes();
-        long currentMemory = writer.getMemoryUsage();
-
-        closedWriterRollbackActions.add(writer.commit());
-        IcebergFileWriter.FileMetrics fileMetrics = writer.getFileMetrics();
-        verifyNotNullConstraint(fileMetrics.metrics(), outputSchema);
-
-        validationCpuNanos += writer.getValidationCpuNanos();
-        writtenBytes += (writer.getWrittenBytes() - currentWritten);
-        memoryUsage -= currentMemory;
-
-        writers.set(writerIndex, null);
         currentOpenWriters--;
+        memoryUsage += writeContext.updateMemoryUsage(0);
+        commitTasks.add(writerCloser.closeSynchronously(writeContext));
+    }
 
+    private CommittedWriter commitWriter(WriteContext writeContext)
+    {
+        IcebergFileWriter writer = writeContext.getWriter();
+        long currentWritten = writer.getWrittenBytes();
+
+        RollbackAction committedRollback = writer.commit();
+        try {
+            IcebergFileWriter.FileMetrics fileMetrics = writer.getFileMetrics();
+            verifyNotNullConstraint(fileMetrics.metrics(), outputSchema);
+            Slice commitTask = createCommitTask(writeContext, writer.getWrittenBytes(), fileMetrics);
+            return new CommittedWriter(commitTask, committedRollback);
+        }
+        finally {
+            validationCpuNanos.addAndGet(writer.getValidationCpuNanos());
+            writtenBytes.addAndGet(writer.getWrittenBytes() - currentWritten);
+        }
+    }
+
+    private Slice createCommitTask(WriteContext writeContext, long fileSizeInBytes, IcebergFileWriter.FileMetrics fileMetrics)
+    {
         CommitTaskData task = new CommitTaskData(
                 writeContext.getPath(),
                 fileFormat,
-                writer.getWrittenBytes(),
+                fileSizeInBytes,
                 new MetricsWrapper(fileMetrics.metrics()),
                 partitionSpec.specId(),
                 writeContext.getPartitionData().map(PartitionData::toJson),
@@ -607,7 +861,7 @@ public class IcebergPageSink
                 sortOrderId,
                 Optional.empty());
 
-        commitTasks.add(wrappedBuffer(jsonCodec.toJsonBytes(task)));
+        return wrappedBuffer(jsonCodec.toJsonBytes(task));
     }
 
     private static void verifyNotNullConstraint(Metrics metrics, Schema schema)
@@ -811,15 +1065,6 @@ public class IcebergPageSink
         throw new IllegalArgumentException("Could not find field " + fieldId + " in schema");
     }
 
-    private static Location createLocalSchemeIfAbsent(String path)
-    {
-        Location location = Location.of(path);
-        if (location.scheme().isPresent()) {
-            return location;
-        }
-        return Location.of("local:///" + location.path());
-    }
-
     static long getTargetMaxFileSizeBytes(Map<String, String> storageProperties, DataSize targetMaxFileSize)
     {
         String tableProperty = storageProperties.get(WRITE_TARGET_FILE_SIZE_BYTES);
@@ -834,40 +1079,50 @@ public class IcebergPageSink
         }
     }
 
-    private static class WriteContext
+    record CommittedWriter(Slice commitTask, RollbackAction rollbackAction) {}
+
+    static class WriteContext
     {
         private final IcebergFileWriter writer;
         private final String path;
         private final Optional<PartitionData> partitionData;
+        private long trackedMemoryUsage;
 
-        public WriteContext(IcebergFileWriter writer, String path, Optional<PartitionData> partitionData)
+        WriteContext(IcebergFileWriter writer, String path, Optional<PartitionData> partitionData)
         {
             this.writer = requireNonNull(writer, "writer is null");
             this.path = requireNonNull(path, "path is null");
             this.partitionData = requireNonNull(partitionData, "partitionData is null");
         }
 
-        public IcebergFileWriter getWriter()
+        IcebergFileWriter getWriter()
         {
             return writer;
         }
 
-        public String getPath()
+        String getPath()
         {
             return path;
         }
 
-        public Optional<PartitionData> getPartitionData()
+        Optional<PartitionData> getPartitionData()
         {
             return partitionData;
         }
 
-        public long getWrittenBytes()
+        long getWrittenBytes()
         {
             return writer.getWrittenBytes();
         }
 
-        public void rollback()
+        long updateMemoryUsage(long newMemoryUsage)
+        {
+            long delta = newMemoryUsage - trackedMemoryUsage;
+            trackedMemoryUsage = newMemoryUsage;
+            return delta;
+        }
+
+        void rollback()
         {
             writer.rollback();
         }

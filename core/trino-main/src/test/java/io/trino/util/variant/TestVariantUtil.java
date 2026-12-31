@@ -13,10 +13,6 @@
  */
 package io.trino.util.variant;
 
-import com.fasterxml.jackson.core.JsonGenerator;
-import com.fasterxml.jackson.core.StreamWriteConstraints;
-import com.fasterxml.jackson.core.exc.StreamConstraintsException;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.DynamicSliceOutput;
@@ -30,6 +26,9 @@ import io.trino.spi.variant.ObjectFieldIdValue;
 import io.trino.spi.variant.Variant;
 import io.trino.type.DateOperators;
 import org.junit.jupiter.api.Test;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.core.exc.StreamConstraintsException;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -50,9 +49,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
-import static com.fasterxml.jackson.core.JsonFactory.Feature.CANONICALIZE_FIELD_NAMES;
-import static com.fasterxml.jackson.core.json.JsonWriteFeature.COMBINE_UNICODE_SURROGATES_IN_UTF8;
-import static com.fasterxml.jackson.core.json.JsonWriteFeature.ESCAPE_NON_ASCII;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.plugin.base.util.JsonUtils.jsonFactoryBuilder;
@@ -78,11 +74,14 @@ import static java.lang.Math.floorMod;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static tools.jackson.core.TokenStreamFactory.Feature.CANONICALIZE_PROPERTY_NAMES;
+import static tools.jackson.core.json.JsonWriteFeature.COMBINE_UNICODE_SURROGATES_IN_UTF8;
+import static tools.jackson.core.json.JsonWriteFeature.ESCAPE_NON_ASCII;
 
 class TestVariantUtil
 {
     private static final JsonMapper REFERENCE_JSON_MAPPER = new JsonMapper(jsonFactoryBuilder()
-            .disable(CANONICALIZE_FIELD_NAMES)
+            .disable(CANONICALIZE_PROPERTY_NAMES)
             .enable(COMBINE_UNICODE_SURROGATES_IN_UTF8)
             .disable(ESCAPE_NON_ASCII)
             .build());
@@ -239,7 +238,7 @@ class TestVariantUtil
     @Test
     void testAsJsonEnforcesNestingDepthLimit()
     {
-        int maxDepth = StreamWriteConstraints.DEFAULT_MAX_DEPTH;
+        int maxDepth = 1000;
 
         Variant nestedArraysAtLimit = buildNestedArrays(maxDepth, Variant.ofInt(7));
         assertMatchesJackson(nestedArraysAtLimit);
@@ -249,19 +248,15 @@ class TestVariantUtil
 
         Variant nestedArraysOverLimit = buildNestedArrays(maxDepth + 1, Variant.ofInt(7));
         assertThatThrownBy(() -> referenceAsJson(nestedArraysOverLimit))
-                .isInstanceOf(UncheckedIOException.class)
-                .hasCauseInstanceOf(StreamConstraintsException.class);
+                .isInstanceOf(StreamConstraintsException.class);
         assertThatThrownBy(() -> VariantUtil.asJson(nestedArraysOverLimit))
-                .isInstanceOf(UncheckedIOException.class)
-                .hasCauseInstanceOf(StreamConstraintsException.class);
+                .isInstanceOf(StreamConstraintsException.class);
 
         Variant nestedObjectsOverLimit = buildNestedObjects(maxDepth + 1, Variant.ofBoolean(true));
         assertThatThrownBy(() -> referenceAsJson(nestedObjectsOverLimit))
-                .isInstanceOf(UncheckedIOException.class)
-                .hasCauseInstanceOf(StreamConstraintsException.class);
+                .isInstanceOf(StreamConstraintsException.class);
         assertThatThrownBy(() -> VariantUtil.asJson(nestedObjectsOverLimit))
-                .isInstanceOf(UncheckedIOException.class)
-                .hasCauseInstanceOf(StreamConstraintsException.class);
+                .isInstanceOf(StreamConstraintsException.class);
     }
 
     @Test
@@ -396,7 +391,15 @@ class TestVariantUtil
 
     private static void assertMatchesJackson(Variant variant)
     {
-        assertThat(VariantUtil.asJson(variant)).isEqualTo(referenceAsJson(variant));
+        Slice expected = referenceAsJson(variant);
+        assertThat(VariantUtil.asJson(variant)).isEqualTo(expected);
+
+        // The value between other data
+        int length = variant.data().length();
+        Slice data = Slices.allocate(length + 6);
+        data.fill((byte) 0xFF);
+        data.setBytes(3, variant.data());
+        assertThat(VariantUtil.asJson(variant.metadata(), data, 3)).isEqualTo(expected);
     }
 
     private static Slice referenceAsJson(Variant variant)
@@ -412,7 +415,6 @@ class TestVariantUtil
     }
 
     private static void referenceToJsonValue(JsonGenerator generator, Variant variant)
-            throws IOException
     {
         switch (variant.basicType()) {
             case PRIMITIVE -> referenceWritePrimitive(generator, variant);
@@ -431,7 +433,7 @@ class TestVariantUtil
                 Iterator<ObjectFieldIdValue> fields = variant.objectFields().iterator();
                 while (fields.hasNext()) {
                     ObjectFieldIdValue field = fields.next();
-                    generator.writeFieldName(metadata.get(field.fieldId()).toStringUtf8());
+                    generator.writeName(metadata.get(field.fieldId()).toStringUtf8());
                     referenceToJsonValue(generator, field.value());
                 }
                 generator.writeEndObject();
@@ -440,7 +442,6 @@ class TestVariantUtil
     }
 
     private static void referenceWritePrimitive(JsonGenerator generator, Variant variant)
-            throws IOException
     {
         switch (variant.primitiveType()) {
             case NULL -> generator.writeNull();

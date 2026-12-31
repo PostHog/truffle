@@ -17,7 +17,6 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
-import io.trino.plugin.hive.containers.Hive3FlociDataLake;
 import io.trino.plugin.iceberg.IcebergQueryRunner;
 import io.trino.plugin.iceberg.SchemaInitializer;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
@@ -25,6 +24,7 @@ import io.trino.plugin.iceberg.catalog.hms.TrinoHiveCatalog;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.containers.Floci;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -64,7 +64,7 @@ abstract class BaseIcebergEncryptionFlociTest
 
     protected final String bucketName = "test-iceberg-encryption-floci-" + randomNameSuffix();
 
-    protected Hive3FlociDataLake hiveFlociDataLake;
+    protected Floci floci;
     private KeyManagementClient kmsClient;
     private String kmsKeyId;
     private DefaultEncryptionManagerFactory encryptionManagerFactory;
@@ -74,20 +74,18 @@ abstract class BaseIcebergEncryptionFlociTest
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        hiveFlociDataLake = closeAfterClass(new Hive3FlociDataLake(bucketName));
-        hiveFlociDataLake.start();
+        floci = closeAfterClass(new Floci());
+        floci.start();
+        floci.createBucket(bucketName);
         onFlociStarted();
 
         return IcebergQueryRunner.builder()
                 .setIcebergProperties(
                         ImmutableMap.<String, String>builder()
-                                .put("iceberg.catalog.type", "HIVE_METASTORE")
-                                .put("hive.metastore.uri", hiveFlociDataLake.getHiveMetastoreEndpoint().toString())
-                                .put("hive.metastore.thrift.client.read-timeout", "1m")
                                 .put("fs.s3.enabled", "true")
                                 .put("s3.aws-access-key", FLOCI_ACCESS_KEY)
                                 .put("s3.aws-secret-key", FLOCI_SECRET_KEY)
-                                .put("s3.endpoint", hiveFlociDataLake.floci().endpoint().toString())
+                                .put("s3.endpoint", floci.endpoint().toString())
                                 .put("s3.region", FLOCI_REGION)
                                 .put("s3.path-style-access", "true")
                                 .put("s3.streaming.part-size", "5MB")
@@ -106,7 +104,7 @@ abstract class BaseIcebergEncryptionFlociTest
                 .setSchemaInitializer(
                         SchemaInitializer.builder()
                                 .withSchemaName("tpch")
-                                .withSchemaProperties(Map.of("location", "'s3://" + bucketName + "/tpch'"))
+                                .withSchemaProperties(ImmutableMap.of("location", "'s3://" + bucketName + "/tpch'"))
                                 .build())
                 .build();
     }
@@ -114,7 +112,7 @@ abstract class BaseIcebergEncryptionFlociTest
     @BeforeAll
     void setUp()
     {
-        // Use the same encryption manager factory (backed by the Floci KMS client) as the query engine.
+        // Use the same encryption manager factory (backed by the KMS client) as the query engine.
         // Otherwise the catalog would wrap keys with a different KMS client than the one used to unwrap them during reads.
         catalog = getTrinoCatalog(getHiveMetastore(getQueryRunner()), getFileSystemFactory(getQueryRunner()), "iceberg", encryptionManagerFactory);
     }
@@ -149,9 +147,10 @@ abstract class BaseIcebergEncryptionFlociTest
 
             assertThat(computeActual("SELECT bool_and(key_metadata IS NOT NULL) FROM \"" + tableName + "$files\"").getOnlyValue())
                     .isEqualTo(true);
-            assertThat(computeActual("SELECT count(*), min(id), max(id), min(age), max(age) FROM " + tableName)
+            // sum is not answered from the manifests, so the data file must be decrypted
+            assertThat(computeActual("SELECT count(*), min(id), max(id), min(age), max(age), sum(id) FROM " + tableName)
                     .getMaterializedRows().getFirst().getFields())
-                    .containsExactly(100L, 0, 99, 0, 99);
+                    .containsExactly(100L, 0, 99, 0, 99, 4950L);
         }
         finally {
             getQueryRunner().execute("DROP TABLE IF EXISTS tpch." + tableName);
@@ -184,7 +183,8 @@ abstract class BaseIcebergEncryptionFlociTest
             assertQuerySucceeds(session, "ALTER TABLE " + tableName + " EXECUTE REMOVE_ORPHAN_FILES (retention_threshold => '0s')");
 
             assertThat(fileSystem.newInputFile(orphanFile).exists()).isFalse();
-            assertThat(computeScalar("SELECT count(*) FROM " + tableName)).isEqualTo(100L);
+            assertThat(computeActual("SELECT count(*), sum(id) FROM " + tableName).getMaterializedRows().getFirst().getFields())
+                    .containsExactly(100L, 4950L);
         }
         finally {
             assertUpdate("DROP TABLE tpch." + tableName);

@@ -30,6 +30,7 @@ import io.trino.plugin.base.aggregation.AggregateFunctionRewriter;
 import io.trino.plugin.base.aggregation.AggregateFunctionRule;
 import io.trino.plugin.base.expression.ConnectorExpressionRewriter;
 import io.trino.plugin.base.mapping.IdentifierMapping;
+import io.trino.plugin.base.mapping.RemoteIdentifiers;
 import io.trino.plugin.jdbc.BaseJdbcClient;
 import io.trino.plugin.jdbc.BaseJdbcConfig;
 import io.trino.plugin.jdbc.CaseSensitivity;
@@ -127,6 +128,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
@@ -134,6 +136,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.MoreCollectors.toOptional;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -338,8 +341,8 @@ public class SqlServerClient
                 .addStandardRules(this::quoted)
                 .add(new RewriteSqlServerIn())
                 .add(new RewriteSqlServerNullIf())
-                .add(new RewriteLikeWithCaseSensitivity())
-                .add(new RewriteLikeEscapeWithCaseSensitivity())
+                .add(new RewriteLikeWithCaseSensitivity(SqlServerClient::translateLikePattern, Optional.empty()))
+                .add(new RewriteLikeEscapeWithCaseSensitivity(SqlServerClient::translateLikePattern))
                 .withTypeClass("integer_type", ImmutableSet.of("tinyint", "smallint", "integer", "bigint"))
                 .withTypeClass("numeric_type", ImmutableSet.of("tinyint", "smallint", "integer", "bigint", "decimal", "real", "double"))
                 .map("$equal(left: numeric_type, right: numeric_type)").to("left = right")
@@ -464,6 +467,12 @@ public class SqlServerClient
     }
 
     @Override
+    public List<JdbcTableHandle> getAllTableHandles(ConnectorSession session, Optional<String> schema)
+    {
+        return retryOnDeadlock(() -> super.getAllTableHandles(session, schema), "error when getting all table handles for '%s'".formatted(schema));
+    }
+
+    @Override
     public Iterator<RelationColumnsMetadata> getAllTableColumns(ConnectorSession session, Optional<String> schema)
     {
         return retryOnDeadlock(() -> super.getAllTableColumns(session, schema), "error when getting all table columns for '%s'".formatted(schema));
@@ -479,6 +488,39 @@ public class SqlServerClient
     public List<JdbcColumnHandle> getColumns(ConnectorSession session, SchemaTableName schemaTableName, RemoteTableName remoteTableName)
     {
         return retryOnDeadlock(() -> super.getColumns(session, schemaTableName, remoteTableName), "error when getting columns for table '%s'".formatted(remoteTableName));
+    }
+
+    @Override
+    public RemoteIdentifiers getRemoteIdentifiers(Connection connection)
+    {
+        RemoteIdentifiers delegate = super.getRemoteIdentifiers(connection);
+        return new RemoteIdentifiers()
+        {
+            @Override
+            public Set<String> getRemoteSchemas()
+            {
+                return delegate.getRemoteSchemas();
+            }
+
+            @Override
+            public Set<String> getRemoteTables(String remoteSchema)
+            {
+                // This can run inside the retry of getTableHandle. CREATE TABLE, INSERT and ALTER TABLE RENAME have no retry of their own.
+                return retryOnDeadlock(
+                        () -> {
+                            // A deadlock rolls back the whole transaction so a retry must not follow uncommitted writes
+                            verify(connection.getAutoCommit());
+                            return delegate.getRemoteTables(remoteSchema);
+                        },
+                        "error when getting remote tables for '%s'".formatted(remoteSchema));
+            }
+
+            @Override
+            public boolean storesUpperCaseIdentifiers()
+            {
+                return delegate.storesUpperCaseIdentifiers();
+            }
+        };
     }
 
     @Override
@@ -560,6 +602,22 @@ public class SqlServerClient
     public Optional<ParameterizedExpression> convertPredicate(ConnectorSession session, ConnectorExpression expression, Map<String, ColumnHandle> assignments)
     {
         return connectorExpressionRewriter.rewrite(session, expression, assignments);
+    }
+
+    private static String translateLikePattern(String pattern)
+    {
+        // SQL Server reads [ as the start of a character class
+        return pattern.replace("[", "[[]");
+    }
+
+    private static String translateLikePattern(String pattern, String escape)
+    {
+        if (escape.equals("[")) {
+            // every [ in the pattern already belongs to an escape sequence
+            return pattern;
+        }
+        // the escape character works for any escape, while [[] breaks when ] is the escape character
+        return pattern.replace("[", escape + "[");
     }
 
     @Override

@@ -79,8 +79,6 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>units</artifactId>
-            <!-- JDK11 support dropped by version 1.9+ -->
-            <version>1.8</version>
         </dependency>
 
         <dependency>
@@ -114,25 +112,7 @@
 
         <dependency>
             <groupId>io.airlift</groupId>
-            <artifactId>bootstrap</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
             <artifactId>concurrent</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
-            <artifactId>guice</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
-            <artifactId>http-server</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -149,20 +129,14 @@
         </dependency>
 
         <dependency>
-            <groupId>io.airlift</groupId>
-            <artifactId>node</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
             <groupId>io.trino</groupId>
             <artifactId>trino-spi</artifactId>
             <scope>test</scope>
         </dependency>
 
         <dependency>
-            <groupId>jakarta.servlet</groupId>
-            <artifactId>jakarta.servlet-api</artifactId>
+            <groupId>io.trino</groupId>
+            <artifactId>trino-testing-services</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -210,12 +184,6 @@
                 <artifactId>maven-enforcer-plugin</artifactId>
                 <configuration>
                     <rules>
-                        <requireUpperBoundDeps>
-                            <excludes combine.children="append">
-                                <!-- JDK11 support dropped by units 1.9+ -->
-                                <exclude>io.airlift:units</exclude>
-                            </excludes>
-                        </requireUpperBoundDeps>
                         <enforceBytecodeVersion>
                             <excludes combine.children="append">
                                 <!-- Used reflectively on JDK22+ for native decompression -->

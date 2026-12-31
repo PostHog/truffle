@@ -166,6 +166,7 @@ import jakarta.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -173,6 +174,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -227,7 +229,9 @@ import static io.trino.sql.tree.PatternRecognitionRelation.RowsPerMatch.ONE;
 import static io.trino.sql.tree.PatternSearchMode.Mode.INITIAL;
 import static io.trino.sql.tree.SkipTo.Position.PAST_LAST;
 import static io.trino.type.JsonType.JSON;
+import static java.util.Collections.newSetFromMap;
 import static java.util.Objects.requireNonNull;
+import static java.util.stream.Collectors.toCollection;
 
 class RelationPlanner
 {
@@ -1083,7 +1087,9 @@ class RelationPlanner
                 //  t JOIN u ON t.x = (...) get's planned on the t side
                 //  t JOIN u ON t.x = (...) get's planned on the u side
                 //  t JOIN u ON t.x + u.x = (...) get's planned on an arbitrary side
-                if (dependencies.stream().allMatch(left::canResolve)) {
+                RelationType side = dependencies.stream().allMatch(left::canResolve) ? left : right;
+                verifySubqueryPredicateOperandsResolvable(type, complexExpression, side, subqueries);
+                if (side == left) {
                     leftPlanBuilder = subqueryPlanner.handleSubqueries(leftPlanBuilder, complexExpression, subqueries);
                 }
                 else {
@@ -1136,6 +1142,19 @@ class RelationPlanner
         return new RelationPlan(root, scope, outputSymbols, outerContext);
     }
 
+    private void verifySubqueryPredicateOperandsResolvable(Join.Type type, io.trino.sql.tree.Expression expression, RelationType side, Analysis.SubqueryAnalysis subqueries)
+    {
+        Set<Node> nodes = AstUtils.preOrder(expression).collect(toCollection(() -> newSetFromMap(new IdentityHashMap<>())));
+        Stream.of(subqueries.getInPredicates(), subqueries.getQuantifiedComparisons(), subqueries.getMatchPredicates())
+                .flatMap(List::stream)
+                .filter(predicate -> nodes.contains(predicate.predicate()))
+                .filter(predicate -> !NamesExtractor.extractNamesNoSubqueries(predicate.operand(), analysis.getColumnReferences()).stream().allMatch(side::canResolve))
+                .findFirst()
+                .ifPresent(predicate -> {
+                    throw semanticException(NOT_SUPPORTED, predicate.operand(), "Subquery predicate in %s JOIN criteria involving both sides of the join is not supported", type.name());
+                });
+    }
+
     private Expression translateComparison(ComparisonPredicate.Operator operator, Symbol left, Symbol right)
     {
         return switch (operator) {
@@ -1155,9 +1174,9 @@ class RelationPlanner
            produces:
 
             - project
-                    coalesce(l.k1, r.k1)
+                    coalesce(l.k1, r.k1), or l.k1 for an inner or left join
                     ...,
-                    coalesce(l.kn, r.kn)
+                    coalesce(l.kn, r.kn), or l.kn for an inner or left join
                     l.v1,
                     ...,
                     l.vn,
@@ -1227,16 +1246,22 @@ class RelationPlanner
                 Optional.empty());
 
         // Add a projection to produce the outputs of the columns in the USING clause,
-        // which are defined as coalesce(l.k, r.k)
+        // which are defined as coalesce(l.k, r.k), or l.k for an inner or left join
         Assignments.Builder assignments = Assignments.builder();
 
         ImmutableList.Builder<Symbol> outputs = ImmutableList.builder();
         for (Identifier column : joinColumns) {
             Symbol output = symbolAllocator.newSymbol(column.getValue(), analysis.getType(column));
             outputs.add(output);
-            assignments.put(output, new Coalesce(
-                    leftJoinColumns.get(column).toSymbolReference(),
-                    rightJoinColumns.get(column).toSymbolReference()));
+            if (join.getType() == JoinType.INNER || join.getType() == JoinType.LEFT) {
+                // a null left key matches nothing, so the coalesce is the left key
+                assignments.put(output, leftJoinColumns.get(column).toSymbolReference());
+            }
+            else {
+                assignments.put(output, new Coalesce(
+                        leftJoinColumns.get(column).toSymbolReference(),
+                        rightJoinColumns.get(column).toSymbolReference()));
+            }
         }
 
         for (int field : joinAnalysis.getOtherLeftFields()) {
@@ -2076,7 +2101,7 @@ class RelationPlanner
                 // apply required coercion and prune invisible fields from child outputs
                 planAndMappings = coerce(plannerContext.getTypeManager(), getCharVarcharCoercion(session), plan, types, symbolAllocator, idAllocator);
             }
-            for (int i = 0; i < outputFields.getAllFields().size(); i++) {
+            for (int i = 0; i < outputs.size(); i++) {
                 symbolMapping.put(outputs.get(i), planAndMappings.getFields().get(i));
             }
 

@@ -31,7 +31,7 @@ import io.trino.server.security.ResourceSecurity;
 import io.trino.server.security.SecurityConfig;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.security.Identity;
-import jakarta.servlet.http.HttpServletRequest;
+import io.trino.testing.services.junit.SequentialMethods;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
@@ -39,6 +39,7 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.UriInfo;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -47,7 +48,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.io.File;
 import java.io.IOException;
@@ -64,6 +65,7 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntSupplier;
 
@@ -87,10 +89,10 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
+@ResourceLock("TrinoUri.redirectHandler")
 public class TestJdbcExternalAuthentication
 {
     private static final String TEST_CATALOG = "test_catalog";
@@ -159,12 +161,14 @@ public class TestJdbcExternalAuthentication
             throws Exception
     {
         invalidateAllTokens();
+        int initialTokenPolls = countTokenPolls();
 
         try (RedirectHandlerFixture ignore = withHandler(new NoOpRedirectHandler());
                 Connection connection = createConnection();
                 Statement statement = connection.createStatement()) {
             assertThatThrownBy(() -> statement.execute("SELECT 123"))
                     .isInstanceOf(SQLException.class);
+            assertThat(countTokenPolls() - initialTokenPolls).isGreaterThan(1);
         }
     }
 
@@ -289,6 +293,7 @@ public class TestJdbcExternalAuthentication
     {
         private final Map<String, String> logginSessions = new ConcurrentHashMap<>();
         private final Set<String> validTokens = ConcurrentHashMap.newKeySet();
+        private final AtomicInteger tokenPolls = new AtomicInteger();
 
         public String startAuthentication()
         {
@@ -307,6 +312,7 @@ public class TestJdbcExternalAuthentication
         public Optional<String> getToken(String sessionId)
                 throws IllegalArgumentException
         {
+            tokenPolls.incrementAndGet();
             return Optional.ofNullable(logginSessions.get(sessionId))
                     .filter(s -> !s.isEmpty());
         }
@@ -325,6 +331,11 @@ public class TestJdbcExternalAuthentication
         {
             return validTokens.size();
         }
+
+        public int countTokenPolls()
+        {
+            return tokenPolls.get();
+        }
     }
 
     private void invalidateAllTokens()
@@ -337,6 +348,12 @@ public class TestJdbcExternalAuthentication
     {
         Authentications authentications = server.getInstance(Key.get(Authentications.class));
         return authentications.countValidTokens();
+    }
+
+    private int countTokenPolls()
+    {
+        Authentications authentications = server.getInstance(Key.get(Authentications.class));
+        return authentications.countTokenPolls();
     }
 
     public static class DummyAuthenticator
@@ -402,14 +419,14 @@ public class TestJdbcExternalAuthentication
         @GET
         @ResourceSecurity(PUBLIC)
         @Path("{sessionId}")
-        public Response getToken(@PathParam("sessionId") String sessionId, @Context HttpServletRequest request)
+        public Response getToken(@PathParam("sessionId") String sessionId, @Context UriInfo uriInfo)
         {
             try {
                 return Optional.ofNullable(TokenPollingErrorFixture.ERROR.get())
                         .map(error -> Response.ok(format("{ \"error\" : \"%s\"}", error), APPLICATION_JSON_TYPE).build())
                         .orElseGet(() -> authentications.getToken(sessionId)
                                 .map(token -> Response.ok(format("{ \"token\" : \"%s\"}", token), APPLICATION_JSON_TYPE).build())
-                                .orElseGet(() -> Response.ok(format("{ \"nextUri\" : \"%s\" }", request.getRequestURI()), APPLICATION_JSON_TYPE).build()));
+                                .orElseGet(() -> Response.ok(format("{ \"nextUri\" : \"%s\" }", uriInfo.getAbsolutePath()), APPLICATION_JSON_TYPE).build()));
             }
             catch (IllegalArgumentException ex) {
                 return Response.status(NOT_FOUND).build();

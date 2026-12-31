@@ -27,15 +27,16 @@ import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.TestingParquetDataSource;
 import io.trino.parquet.variant.ShreddedVariantTestFiles.ShreddedVariantCase;
-import io.trino.parquet.variant.VariantShreddingSchema.ArrayValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectField;
-import io.trino.parquet.variant.VariantShreddingSchema.ObjectValue;
-import io.trino.parquet.variant.VariantShreddingSchema.PrimitiveValue;
-import io.trino.parquet.variant.VariantShreddingSchema.ShreddedType;
-import io.trino.parquet.variant.VariantShreddingSchema.ShreddedValue;
-import io.trino.parquet.variant.VariantShreddingSchema.TypedValue;
+import io.trino.parquet.variant.VariantGroupLayout.ArrayValue;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectField;
+import io.trino.parquet.variant.VariantGroupLayout.ObjectValue;
+import io.trino.parquet.variant.VariantGroupLayout.PrimitiveValue;
+import io.trino.parquet.variant.VariantGroupLayout.ShreddedType;
+import io.trino.parquet.variant.VariantGroupLayout.ShreddedValue;
+import io.trino.parquet.variant.VariantGroupLayout.TypedValue;
 import io.trino.parquet.writer.ParquetWriter;
 import io.trino.parquet.writer.ParquetWriterOptions;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.spi.Page;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
@@ -82,6 +83,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -145,7 +147,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class TestShreddedVariantWriter
 {
     private static final ParquetReaderOptions READER_OPTIONS = ParquetReaderOptions.defaultOptions();
-    private static final ParquetWriterOptions WRITER_OPTIONS = ParquetWriterOptions.builder().build();
+    private static final ParquetWriterOptions WRITER_OPTIONS = ParquetWriterOptions.builder().setNormalizeShreddedVariants(true).build();
     private static final List<String> RANDOM_KEYS = ImmutableList.of("a", "b", "c", "d", "e", "f", "g", "A", "B", "x");
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
 
@@ -153,7 +155,7 @@ public class TestShreddedVariantWriter
     public void testParquetLayout()
             throws IOException
     {
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(
+        VariantGroupLayout schema = VariantGroupLayout.of(object(
                 field("a", primitive(ShreddedType.STRING)),
                 field("b", object(field("c", primitive(ShreddedType.INT64)))),
                 field("d", array(primitive(ShreddedType.DOUBLE))),
@@ -195,11 +197,11 @@ public class TestShreddedVariantWriter
                     }
                   }
                 }""");
-        assertThat(VariantShreddingSchema.fromWriterSchema(group).value()).isEqualTo(schema.value());
-        assertThat(VariantShreddingSchema.fromWriterSchema(group.withId(7)).value()).isEqualTo(schema.value());
+        assertThat(VariantGroupLayout.fromWriterSchema(group).value()).isEqualTo(schema.value());
+        assertThat(VariantGroupLayout.fromWriterSchema(group.withId(7)).value()).isEqualTo(schema.value());
 
         // Without a top-level typed_value, the group has the unshredded layout
-        assertThat(VariantShreddingSchema.of(untyped()).toParquetType("v", REQUIRED).toString()).isEqualTo(
+        assertThat(VariantGroupLayout.of(untyped()).toParquetType("v", REQUIRED).toString()).isEqualTo(
                 """
                 required group v (VARIANT(1)) {
                   required binary metadata;
@@ -244,9 +246,9 @@ public class TestShreddedVariantWriter
 
     private static String primitiveTypeString(PrimitiveValue primitive)
     {
-        GroupType group = VariantShreddingSchema.of(new ShreddedValue(Optional.of(primitive))).toParquetType("v", OPTIONAL);
+        GroupType group = VariantGroupLayout.of(new ShreddedValue(Optional.of(primitive))).toParquetType("v", OPTIONAL);
         // The schema that the reader parses has the same Variant type and Trino type
-        assertThat(VariantShreddingSchema.fromWriterSchema(group).value().typedValue()).contains(primitive);
+        assertThat(VariantGroupLayout.fromWriterSchema(group).value().typedValue()).contains(primitive);
         return group.getType("typed_value").toString();
     }
 
@@ -453,7 +455,7 @@ public class TestShreddedVariantWriter
     private static void assertPrimitives(PrimitiveValue primitive, List<PrimitiveCase> cases)
             throws IOException
     {
-        VariantShreddingSchema schema = VariantShreddingSchema.of(new ShreddedValue(Optional.of(primitive)));
+        VariantGroupLayout schema = VariantGroupLayout.of(new ShreddedValue(Optional.of(primitive)));
         Slice file = write(schema, cases.stream().map(testCase -> Optional.of(testCase.input())).collect(toImmutableList()));
         Block physical = physical(file);
         List<Optional<Variant>> actual = read(file);
@@ -495,7 +497,7 @@ public class TestShreddedVariantWriter
     public void testNulls()
             throws IOException
     {
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("a", primitive(ShreddedType.INT64)), field("b", primitive(ShreddedType.STRING))));
+        VariantGroupLayout schema = VariantGroupLayout.of(object(field("a", primitive(ShreddedType.INT64)), field("b", primitive(ShreddedType.STRING))));
         List<Optional<Variant>> rows = ImmutableList.of(
                 Optional.empty(),
                 Optional.of(Variant.NULL_VALUE),
@@ -553,7 +555,7 @@ public class TestShreddedVariantWriter
     public void testRequiredColumn()
             throws IOException
     {
-        VariantShreddingSchema schema = VariantShreddingSchema.of(primitive(ShreddedType.INT64));
+        VariantGroupLayout schema = VariantGroupLayout.of(primitive(ShreddedType.INT64));
         List<Optional<Variant>> rows = ImmutableList.of(Optional.of(Variant.ofLong(1)), Optional.of(Variant.NULL_VALUE), Optional.of(Variant.ofString("x")));
         Slice file = write(schema, REQUIRED, rows, WRITER_OPTIONS);
         assertSameVariants(read(file), rows, "required");
@@ -567,7 +569,7 @@ public class TestShreddedVariantWriter
     public void testObjects()
             throws IOException
     {
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(
+        VariantGroupLayout schema = VariantGroupLayout.of(object(
                 field("name", primitive(ShreddedType.STRING)),
                 field("address", object(field("city", primitive(ShreddedType.STRING)), field("zip", primitive(ShreddedType.INT32)))),
                 field("payload", untyped()),
@@ -610,7 +612,7 @@ public class TestShreddedVariantWriter
             throws IOException
     {
         // DuckDB 1.5.5 drops the values of every spelling but the first that it shreds
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(
+        VariantGroupLayout schema = VariantGroupLayout.of(object(
                 field("$browser", primitive(ShreddedType.STRING)),
                 field("props", object(field("plan", primitive(ShreddedType.STRING))))));
         List<Optional<Variant>> rows = ImmutableList.of(
@@ -632,19 +634,43 @@ public class TestShreddedVariantWriter
         assertThat(VARBINARY.getSlice(field(physical, 2, 0, 1), 3)).isEqualTo(utf8Slice("Edge"));
 
         // The reader finds Parquet columns by lowercase name, so two spellings cannot both be shredded
-        assertThatThrownBy(() -> VariantShreddingSchema.of(object(field("plan", untyped()), field("Plan", untyped()))))
+        assertThatThrownBy(() -> VariantGroupLayout.of(object(field("plan", untyped()), field("Plan", untyped()))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Shredded VARIANT object $ has fields that differ only by case: plan and Plan");
-        assertThatThrownBy(() -> VariantShreddingSchema.of(object(field("props", object(field("É", untyped()), field("é", untyped()))))))
+        assertThatThrownBy(() -> VariantGroupLayout.of(object(field("props", object(field("É", untyped()), field("é", untyped()))))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Shredded VARIANT object $.props has fields that differ only by case: É and é");
+    }
+
+    @Test
+    public void testKeysThatLowercaseDoesNotRoundTrip()
+            throws IOException
+    {
+        // The lowercase form of the dotted capital I has two characters, and String.equalsIgnoreCase
+        // matches the dotless small i to the capital I, although their lowercase forms differ
+        for (List<String> keys : ImmutableList.of(
+                ImmutableList.of("\u0130stanbul", "city"),
+                ImmutableList.of("\u0130stanbul"),
+                ImmutableList.of("\u0131s\u0131", "ISI"),
+                ImmutableList.of("ISI", "\u0131s\u0131"))) {
+            VariantGroupLayout schema = VariantGroupLayout.of(object(keys.stream()
+                    .map(key -> field(key, primitive(ShreddedType.STRING)))
+                    .toArray(ObjectField[]::new)));
+            Object[] entries = keys.stream().flatMap(key -> Stream.of(key, "value of " + key)).toArray();
+            List<Optional<Variant>> rows = ImmutableList.of(Optional.of(variantObject(entries)));
+            Slice file = write(schema, rows);
+            assertSameVariants(read(file), rows, keys.toString());
+            for (String key : keys) {
+                assertPrunedPaths(file, ImmutableList.of(ImmutableList.of(key(key))));
+            }
+        }
     }
 
     @Test
     public void testArrays()
             throws IOException
     {
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(
+        VariantGroupLayout schema = VariantGroupLayout.of(object(
                 field("ids", array(primitive(ShreddedType.INT64))),
                 field("events", array(object(field("type", primitive(ShreddedType.STRING))))),
                 field("matrix", array(array(primitive(ShreddedType.DOUBLE)))),
@@ -681,7 +707,7 @@ public class TestShreddedVariantWriter
             throws IOException
     {
         // Trino's JSON to VARIANT conversion writes integers as INT32 or INT64, so a field of an INT64 column has both
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("n", primitive(ShreddedType.INT64)), field("small", primitive(ShreddedType.INT8))));
+        VariantGroupLayout schema = VariantGroupLayout.of(object(field("n", primitive(ShreddedType.INT64)), field("small", primitive(ShreddedType.INT8))));
         Slice file = write(schema, ImmutableList.of(
                 Optional.of(variantObject("n", 1, "small", 1L)),
                 Optional.of(variantObject("n", 5_000_000_000L, "small", 300)),
@@ -711,7 +737,7 @@ public class TestShreddedVariantWriter
         // A lookup in an object of more than 64 fields assumes field name order
         assertThat(wideObject.getObjectField(utf8Slice("k00"))).isEmpty();
 
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("k05", primitive(ShreddedType.INT32))));
+        VariantGroupLayout schema = VariantGroupLayout.of(object(field("k05", primitive(ShreddedType.INT32))));
         Slice file = write(schema, ImmutableList.of(Optional.of(wideObject)));
         Block physical = physical(file);
         Metadata writtenMetadata = metadata(physical, 0);
@@ -733,7 +759,7 @@ public class TestShreddedVariantWriter
         // Fields "a" (id 1) and "b" (id 0), in field name order
         Slice object = Slices.allocate(encodedObjectSize(1, 2, 2 * Variant.ofInt(1).data().length()));
         encodeObject(2, index -> 1 - index, index -> Variant.ofInt(index + 1).data(), object, 0);
-        file = write(VariantShreddingSchema.of(object(field("c", untyped()))), ImmutableList.of(Optional.of(Variant.from(unsortedMetadata, object))));
+        file = write(VariantGroupLayout.of(object(field("c", untyped()))), ImmutableList.of(Optional.of(Variant.from(unsortedMetadata, object))));
         writtenMetadata = metadata(physical(file), 0);
         assertThat(writtenMetadata.isSorted()).isFalse();
         assertThat(writtenMetadata.get(0)).isEqualTo(utf8Slice("b"));
@@ -769,7 +795,7 @@ public class TestShreddedVariantWriter
     public void testStatistics()
             throws IOException
     {
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("n", primitive(ShreddedType.INT64)), field("s", primitive(ShreddedType.STRING))));
+        VariantGroupLayout schema = VariantGroupLayout.of(object(field("n", primitive(ShreddedType.INT64)), field("s", primitive(ShreddedType.STRING))));
         Slice file = write(schema, ImmutableList.of(
                 Optional.of(variantObject("n", 5L)),
                 Optional.of(variantObject("n", 10)),
@@ -821,9 +847,9 @@ public class TestShreddedVariantWriter
                 continue;
             }
             Path parquetFile = PARQUET_TESTING.resolve(testCase.parquetFile().orElseThrow());
-            VariantShreddingSchema schema;
+            VariantGroupLayout schema;
             try (ParquetDataSource dataSource = new FileParquetDataSource(parquetFile.toFile(), READER_OPTIONS)) {
-                schema = VariantShreddingSchema.of(parseSchema(MetadataReader.readFooter(dataSource, Optional.empty()), "var", dataSource).value());
+                schema = VariantGroupLayout.of(parseSchema(MetadataReader.readFooter(dataSource, Optional.empty()), "var", dataSource).value());
             }
             ImmutableList.Builder<Optional<Variant>> expected = ImmutableList.builder();
             for (Optional<String> variantFile : testCase.variantFiles()) {
@@ -845,9 +871,9 @@ public class TestShreddedVariantWriter
     {
         for (String fixture : DUCKDB_FIXTURES) {
             Path parquetFile = DUCKDB.resolve(fixture + ".parquet");
-            VariantShreddingSchema schema;
+            VariantGroupLayout schema;
             try (ParquetDataSource dataSource = new FileParquetDataSource(parquetFile.toFile(), READER_OPTIONS)) {
-                schema = VariantShreddingSchema.of(parseSchema(MetadataReader.readFooter(dataSource, Optional.empty()), "v", dataSource).value());
+                schema = VariantGroupLayout.of(parseSchema(MetadataReader.readFooter(dataSource, Optional.empty()), "v", dataSource).value());
             }
             List<Optional<Variant>> rows = readVariants(parquetFile, "v");
             Slice file = write(schema, rows);
@@ -860,12 +886,13 @@ public class TestShreddedVariantWriter
     public void testManyRows()
             throws IOException
     {
-        VariantShreddingSchema schema = randomSchema();
+        VariantGroupLayout schema = randomSchema();
         List<Optional<Variant>> rows = randomRows(new Random(42), 5_000);
         ParquetWriterOptions options = ParquetWriterOptions.builder()
                 .setMaxPageValueCount(100)
                 .setBatchSize(37)
                 .setMaxRowGroupRowCount(1_000)
+                .setNormalizeShreddedVariants(true)
                 .build();
         Slice file = write(schema, OPTIONAL, rows, options);
         try (ParquetDataSource dataSource = new TestingParquetDataSource(file, READER_OPTIONS)) {
@@ -908,9 +935,9 @@ public class TestShreddedVariantWriter
         }
     }
 
-    private static VariantShreddingSchema randomSchema()
+    private static VariantGroupLayout randomSchema()
     {
-        return VariantShreddingSchema.of(object(
+        return VariantGroupLayout.of(object(
                 field("a", primitive(ShreddedType.INT64)),
                 field("b", primitive(ShreddedType.STRING)),
                 field("c", object(field("d", primitive(ShreddedType.DOUBLE)), field("e", array(primitive(ShreddedType.INT32))))),
@@ -962,7 +989,7 @@ public class TestShreddedVariantWriter
     public void testDictionaryAndRunLengthEncodedInput()
             throws IOException
     {
-        VariantShreddingSchema schema = randomSchema();
+        VariantGroupLayout schema = randomSchema();
         List<Optional<Variant>> rows = randomRows(new Random(3), 50);
         Block variants = variantBlock(rows);
         // Each id twice, and some entries of the dictionary unused
@@ -977,7 +1004,7 @@ public class TestShreddedVariantWriter
         assertSameVariants(read(file), nCopies(3, Optional.empty()), "null run length encoded");
 
         // The shredded block keeps the encoding, so a large value that many positions share is shredded and copied once
-        VariantShredder shredder = new VariantShredder(VariantShreddingSchema.of(primitive(ShreddedType.INT64)));
+        VariantGroupShredder shredder = new VariantGroupShredder(VariantGroupLayout.of(primitive(ShreddedType.INT64)));
         Block large = variantBlock(ImmutableList.of(Optional.of(Variant.ofString("x".repeat(1 << 16))), Optional.of(Variant.ofLong(1)), Optional.empty()));
         int[] sharedIds = new int[1_000];
         sharedIds[1] = 2;
@@ -1001,7 +1028,7 @@ public class TestShreddedVariantWriter
             throws IOException
     {
         // The writer handles a shredded VARIANT at any position, although Trino readers read only top-level ones
-        VariantShreddingSchema schema = randomSchema();
+        VariantGroupLayout schema = randomSchema();
         MessageType messageType = Types.buildMessage()
                 .addField(Types.optionalGroup().addField(schema.toParquetType("v", OPTIONAL)).named("s"))
                 .addField(Types.optionalGroup().as(listType())
@@ -1152,7 +1179,7 @@ public class TestShreddedVariantWriter
     {
         // The other fields of a partially shredded object are re-encoded: here more than 255 of
         // them, with field ids of two bytes, and a nested object longer than 65,535 bytes
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(
+        VariantGroupLayout schema = VariantGroupLayout.of(object(
                 field("k000", primitive(ShreddedType.INT64)),
                 field("nested", object(field("x", primitive(ShreddedType.STRING))))));
         Map<String, Object> fields = new LinkedHashMap<>();
@@ -1192,7 +1219,7 @@ public class TestShreddedVariantWriter
         data.setByte(depth * levelSize, primitiveHeader(PrimitiveType.NULL));
         Variant nested = Variant.from(EMPTY_METADATA, data);
 
-        VariantShreddingSchema schema = VariantShreddingSchema.of(object(field("a", primitive(ShreddedType.INT64))));
+        VariantGroupLayout schema = VariantGroupLayout.of(object(field("a", primitive(ShreddedType.INT64))));
         Slice file = write(schema, ImmutableList.of(Optional.of(nested)));
         assertThat(read(file).getFirst().orElseThrow().data()).isEqualTo(data);
     }
@@ -1200,9 +1227,9 @@ public class TestShreddedVariantWriter
     @Test
     public void testWriteValidation()
     {
-        // The validation reads the file back with a reader that does not read shredded VARIANT groups
+        // The validation compares the exact variants, which this writer changes
         MessageType messageType = Types.buildMessage()
-                .addField(Types.optionalGroup().addField(VariantShreddingSchema.of(primitive(ShreddedType.INT64)).toParquetType("v", OPTIONAL)).named("s"))
+                .addField(Types.optionalGroup().addField(VariantGroupLayout.of(primitive(ShreddedType.INT64)).toParquetType("v", OPTIONAL)).named("s"))
                 .named("test");
         assertThatThrownBy(() -> new ParquetWriter(
                 new ByteArrayOutputStream(),
@@ -1214,7 +1241,19 @@ public class TestShreddedVariantWriter
                 Optional.empty(),
                 Optional.of(new ParquetWriteValidationBuilder(ImmutableList.of(RowType.from(ImmutableList.of(RowType.field("v", VARIANT)))), ImmutableList.of("s")))))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("Write validation does not support shredded VARIANT columns");
+                .hasMessage("Write validation does not support normalized shredded VARIANT columns");
+    }
+
+    @Test
+    public void testNormalizeRequiresShreddedSchema()
+    {
+        // With the other modes, the writer selects the schema
+        assertThatThrownBy(() -> ParquetWriterOptions.builder()
+                .setNormalizeShreddedVariants(true)
+                .setVariantShreddingMode(VariantShreddingMode.AUTO)
+                .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("normalizeShreddedVariants requires a schema that is already shredded, but variantShreddingMode is AUTO");
     }
 
     private static void writeVariant(BlockBuilder builder, Optional<Variant> variant)
@@ -1225,13 +1264,13 @@ public class TestShreddedVariantWriter
     @Test
     public void testInvalidSchemas()
     {
-        assertThatThrownBy(() -> VariantShreddingSchema.of(object()))
+        assertThatThrownBy(() -> VariantGroupLayout.of(object()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Shredded VARIANT object $ has no fields");
-        assertThatThrownBy(() -> VariantShreddingSchema.of(object(field("a", array(object(field("", untyped())))))))
+        assertThatThrownBy(() -> VariantGroupLayout.of(object(field("a", array(object(field("", untyped())))))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Shredded VARIANT object $.a[*] has a field with an empty name");
-        assertThatThrownBy(() -> VariantShreddingSchema.of(object(field("a", untyped()), field("a", primitive(ShreddedType.INT32)))))
+        assertThatThrownBy(() -> VariantGroupLayout.of(object(field("a", untyped()), field("a", primitive(ShreddedType.INT32)))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Shredded VARIANT object $ has duplicate field a");
         assertThatThrownBy(() -> new PrimitiveValue(ShreddedType.INT8, BIGINT))
@@ -1246,7 +1285,7 @@ public class TestShreddedVariantWriter
         assertThatThrownBy(() -> PrimitiveValue.of(ShreddedType.DECIMAL16))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("A decimal column needs a precision and a scale: DECIMAL16");
-        assertThatThrownBy(() -> VariantShreddingSchema.of(untyped()).toParquetType("v", Repetition.REPEATED))
+        assertThatThrownBy(() -> VariantGroupLayout.of(untyped()).toParquetType("v", Repetition.REPEATED))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("VARIANT group is repeated: v");
     }
@@ -1276,10 +1315,10 @@ public class TestShreddedVariantWriter
                 .required(BINARY).named("metadata")
                 .named("v"));
 
-        assertThatThrownBy(() -> VariantShreddingSchema.fromWriterSchema(variantGroup(Types.optional(INT32).as(intType(32, false)).named("typed_value"))))
+        assertThatThrownBy(() -> VariantGroupLayout.fromWriterSchema(variantGroup(Types.optional(INT32).as(intType(32, false)).named("typed_value"))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Unsupported shredded VARIANT value type: optional int32 typed_value (INTEGER(32,false))");
-        assertThatThrownBy(() -> VariantShreddingSchema.fromWriterSchema(variantGroup(Types.optionalGroup()
+        assertThatThrownBy(() -> VariantGroupLayout.fromWriterSchema(variantGroup(Types.optionalGroup()
                 .addField(Types.requiredGroup().optional(BINARY).named("value").named("Plan"))
                 .addField(Types.requiredGroup().optional(BINARY).named("value").named("plan"))
                 .named("typed_value"))))
@@ -1298,7 +1337,7 @@ public class TestShreddedVariantWriter
 
     private static void assertNotWritten(GroupType group)
     {
-        assertThatThrownBy(() -> VariantShreddingSchema.fromWriterSchema(group))
+        assertThatThrownBy(() -> VariantGroupLayout.fromWriterSchema(group))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageStartingWith("Shredded VARIANT group does not have the layout of the specification: " + group);
         MessageType messageType = Types.buildMessage().addField(group).named("test");
@@ -1307,20 +1346,20 @@ public class TestShreddedVariantWriter
                 .hasMessageStartingWith("Shredded VARIANT group does not have the layout of the specification");
     }
 
-    private static Slice write(VariantShreddingSchema schema, List<Optional<Variant>> rows)
+    private static Slice write(VariantGroupLayout schema, List<Optional<Variant>> rows)
             throws IOException
     {
         return write(schema, OPTIONAL, rows, WRITER_OPTIONS);
     }
 
-    private static Slice write(VariantShreddingSchema schema, Repetition repetition, List<Optional<Variant>> rows, ParquetWriterOptions options)
+    private static Slice write(VariantGroupLayout schema, Repetition repetition, List<Optional<Variant>> rows, ParquetWriterOptions options)
             throws IOException
     {
         MessageType messageType = Types.buildMessage().addField(schema.toParquetType("v", repetition)).named("test");
         return writeParquetFile(options, messageType, ImmutableMap.of(), ImmutableList.of(new Page(variantBlock(rows))));
     }
 
-    private static Slice writeBlock(VariantShreddingSchema schema, Block variants)
+    private static Slice writeBlock(VariantGroupLayout schema, Block variants)
             throws IOException
     {
         MessageType messageType = Types.buildMessage().addField(schema.toParquetType("v", OPTIONAL)).named("test");
@@ -1375,7 +1414,7 @@ public class TestShreddedVariantWriter
 
     /// The rows that a column with the schema reads back: an integer or a decimal in
     /// `typed_value` has the width of its column
-    private static List<Optional<Variant>> readBack(VariantShreddingSchema schema, List<Optional<Variant>> rows)
+    private static List<Optional<Variant>> readBack(VariantGroupLayout schema, List<Optional<Variant>> rows)
     {
         return rows.stream()
                 .map(row -> row.map(value -> readBack(schema.value(), value)))
@@ -1456,7 +1495,7 @@ public class TestShreddedVariantWriter
     /// `typed_value`, and a partially shredded object has none of the shredded fields in
     /// `value`. With the rows of another writer's file with the same schema, it also checks
     /// that each value that the file has in `typed_value` is in `typed_value`.
-    private static void assertLayout(VariantShreddingSchema schema, Block physical, Optional<Block> reference, String description)
+    private static void assertLayout(VariantGroupLayout schema, Block physical, Optional<Block> reference, String description)
     {
         int[] rows = IntStream.range(0, physical.getPositionCount()).toArray();
         assertLayout(schema.value(), physical, 1, rows, field(physical, 0), reference.map(block -> new LayoutReference(block, rows)), description + " $");

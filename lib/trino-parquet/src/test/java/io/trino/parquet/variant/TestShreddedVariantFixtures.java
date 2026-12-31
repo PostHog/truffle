@@ -154,13 +154,13 @@ public class TestShreddedVariantFixtures
     }
 
     @Test
-    public void testParquetMetadataLowercasesShreddedFieldNames()
+    public void testParquetMetadataKeepsCaseOfShreddedFieldNames()
             throws IOException
     {
         ParquetMetadata metadata = assertParquetFooter(DUCKDB.resolve("case-variant-keys.parquet"));
 
-        // Shredded object field names are case-sensitive variant keys, and only the
-        // Thrift schema keeps their original spelling
+        // Shredded object field names are case-sensitive variant keys, so both the
+        // Thrift schema and the Parquet schema keep their original spelling
         List<SchemaElement> schema = metadata.getParquetMetadata().getSchema();
         int typedValue = childIndex(schema, childIndex(schema, 0, "v"), "typed_value");
         assertThat(childNames(schema, typedValue)).containsExactly("props", "$os", "$browser");
@@ -171,7 +171,7 @@ public class TestShreddedVariantFixtures
         GroupType propsTypedValue = variant.getType("typed_value").asGroupType()
                 .getType("props").asGroupType()
                 .getType("typed_value").asGroupType();
-        assertThat(propsTypedValue.getFields()).extracting(Type::getName).containsExactly("plan");
+        assertThat(propsTypedValue.getFields()).extracting(Type::getName).containsExactly("Plan");
     }
 
     private static List<Integer> caseNumbers(List<ShreddedVariantCase> cases, CaseKind kind)

@@ -41,12 +41,6 @@ items:
       type: array
       items:
         type: string
-    timeout-minutes:
-      description: >-
-        Timeout of the jobs created by this set of tests, in minutes. Defaults to the timeout of
-        the test job in ci.yml.
-      type: integer
-      minimum: 1
     shards:
       description: >-
         Number of parallel shards to split test execution into. Defaults to 1 (unsharded).

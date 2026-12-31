@@ -71,26 +71,8 @@
         </dependency>
 
         <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-core</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-databind</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
             <groupId>com.google.guava</groupId>
             <artifactId>guava</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
-            <artifactId>guice</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -119,6 +101,12 @@
         </dependency>
 
         <dependency>
+            <groupId>io.airlift</groupId>
+            <artifactId>zest</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
             <groupId>io.trino</groupId>
             <artifactId>trino-testing-services</artifactId>
             <scope>test</scope>
@@ -127,6 +115,12 @@
         <dependency>
             <groupId>it.unimi.dsi</groupId>
             <artifactId>fastutil</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>joda-time</groupId>
+            <artifactId>joda-time</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -169,6 +163,18 @@
         <dependency>
             <groupId>org.openjdk.jmh</groupId>
             <artifactId>jmh-generator-annprocess</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-core</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>tools.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
@@ -322,6 +328,29 @@
                                     <ignore>true</ignore>
                                     <code>java.method.removed</code>
                                     <old>method java.util.concurrent.CompletableFuture&lt;?&gt; io.trino.spi.connector.ConnectorMetadata::refreshMaterializedView(io.trino.spi.connector.ConnectorSession, io.trino.spi.connector.SchemaTableName)</old>
+                                </item>
+                                <item>
+                                    <ignore>true</ignore>
+                                    <code>java.class.externalClassExposedInAPI</code>
+                                    <new>class io.airlift.slice.ByteSet</new>
+                                    <justification>New Slice API</justification>
+                                </item>
+                                <item>
+                                    <code>java.method.addedToInterface</code>
+                                    <new>method io.trino.spi.PageSortBuffer io.trino.spi.PageSorter::createSortBuffer(java.util.List&lt;io.trino.spi.type.Type&gt;, java.util.List&lt;java.lang.Integer&gt;, java.util.List&lt;io.trino.spi.connector.SortOrder&gt;)</new>
+                                    <justification>PageSorter is implemented by the engine, not by plugins</justification>
+                                </item>
+                                <item>
+                                    <code>java.method.visibilityIncreased</code>
+                                    <old>method java.lang.String io.trino.spi.type.Timestamps::formatTimestamp(int, long, int)</old>
+                                    <new>method java.lang.String io.trino.spi.type.Timestamps::formatTimestamp(int, long, int)</new>
+                                    <justification>Expose the shared timestamp formatter so engine callers reuse it</justification>
+                                </item>
+                                <item>
+                                    <code>java.method.visibilityIncreased</code>
+                                    <old>method java.lang.String io.trino.spi.type.Timestamps::formatTimestampWithTimeZone(int, long, int, java.time.ZoneId)</old>
+                                    <new>method java.lang.String io.trino.spi.type.Timestamps::formatTimestampWithTimeZone(int, long, int, java.time.ZoneId)</new>
+                                    <justification>Expose the shared timestamp formatter so engine callers reuse it</justification>
                                 </item>
                             </differences>
                         </revapi.differences>

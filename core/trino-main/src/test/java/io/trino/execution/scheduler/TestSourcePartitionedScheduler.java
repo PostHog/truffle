@@ -94,6 +94,7 @@ import static io.trino.execution.scheduler.ScheduleResult.BlockedReason.SPLIT_QU
 import static io.trino.execution.scheduler.SourcePartitionedScheduler.newSourcePartitionedSchedulerAsStageScheduler;
 import static io.trino.execution.scheduler.StageExecution.State.PLANNED;
 import static io.trino.execution.scheduler.StageExecution.State.SCHEDULING;
+import static io.trino.execution.scheduler.StageExecution.State.SCHEDULING_SPLITS;
 import static io.trino.metadata.AbstractMockMetadata.dummyMetadata;
 import static io.trino.metadata.FunctionManager.createTestingFunctionManager;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
@@ -140,9 +141,9 @@ public class TestSourcePartitionedScheduler
     public TestSourcePartitionedScheduler()
     {
         nodeManager.addNodes(
-                new InternalNode("other1", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other2", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other3", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
+                new InternalNode("other1", "other1-instance", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other2", "other2-instance", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other3", "other3-instance", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
     }
 
     @BeforeAll
@@ -391,9 +392,9 @@ public class TestSourcePartitionedScheduler
     {
         // use private node manager so we can add a node later
         TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(
-                new InternalNode("other1", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other2", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other3", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
+                new InternalNode("other1", "other1-instance", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other2", "other2-instance", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other3", "other3-instance", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
         NodeTaskMap nodeTaskMap = new NodeTaskMap(finalizerService);
 
         // Schedule 15 splits - there are 3 nodes, each node should get 5 splits
@@ -412,7 +413,7 @@ public class TestSourcePartitionedScheduler
         }
 
         // Add new node
-        InternalNode additionalNode = new InternalNode("other4", URI.create("http://127.0.0.1:14"), NodeVersion.UNKNOWN, false);
+        InternalNode additionalNode = new InternalNode("other4", "other4-instance", URI.create("http://127.0.0.1:14"), NodeVersion.UNKNOWN, false);
         nodeManager.addNodes(additionalNode);
 
         // Schedule 5 splits in another query. Since the new node does not have any splits, all 5 splits are assigned to the new node
@@ -437,9 +438,9 @@ public class TestSourcePartitionedScheduler
     {
         // use private node manager so we can add a node later
         TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(
-                new InternalNode("other1", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other2", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other3", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
+                new InternalNode("other1", "other1-instance", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other2", "other2-instance", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other3", "other3-instance", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
         NodeTaskMap nodeTaskMap = new NodeTaskMap(finalizerService);
 
         // Schedule 15 splits - there are 3 nodes, each node should get 5 splits
@@ -459,7 +460,7 @@ public class TestSourcePartitionedScheduler
         }
 
         // Add new node
-        InternalNode additionalNode = new InternalNode("other4", URI.create("http://127.0.0.1:14"), NodeVersion.UNKNOWN, false);
+        InternalNode additionalNode = new InternalNode("other4", "other4-instance", URI.create("http://127.0.0.1:14"), NodeVersion.UNKNOWN, false);
         nodeManager.addNodes(additionalNode);
 
         // Schedule 5 splits in first query. Since the new node does not have any splits, all 5 splits are assigned to the new node
@@ -476,7 +477,7 @@ public class TestSourcePartitionedScheduler
         }
 
         // Add new node
-        InternalNode anotherAdditionalNode = new InternalNode("other5", URI.create("http://127.0.0.1:15"), NodeVersion.UNKNOWN, false);
+        InternalNode anotherAdditionalNode = new InternalNode("other5", "other5-instance", URI.create("http://127.0.0.1:15"), NodeVersion.UNKNOWN, false);
         nodeManager.addNodes(anotherAdditionalNode);
 
         // Schedule 5 splits in another query. New query should be balanced across all nodes
@@ -502,9 +503,9 @@ public class TestSourcePartitionedScheduler
         NodeTaskMap nodeTaskMap = new NodeTaskMap(finalizerService);
         // use private node manager so we can add a node later
         TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(
-                new InternalNode("other1", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other2", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other3", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
+                new InternalNode("other1", "other1-instance", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other2", "other2-instance", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other3", "other3-instance", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
         NodeScheduler nodeScheduler = new NodeScheduler(new UniformNodeSelectorFactory(CURRENT_NODE, nodeManager, new NodeSchedulerConfig().setIncludeCoordinator(false), nodeTaskMap, new StableHostAddressProvider(new DefaultNodeManager(CURRENT_NODE, nodeManager, false), new StableHostAddressProviderConfig()), new Duration(0, SECONDS)));
 
         PlanFragment plan = createFragment();
@@ -532,7 +533,7 @@ public class TestSourcePartitionedScheduler
         }
 
         // new node added - the pending splits should go to it since the child tasks are not blocked
-        nodeManager.addNodes(new InternalNode("other4", URI.create("http://127.0.0.4:14"), NodeVersion.UNKNOWN, false));
+        nodeManager.addNodes(new InternalNode("other4", "other4-instance", URI.create("http://127.0.0.4:14"), NodeVersion.UNKNOWN, false));
         scheduleResult = scheduler.schedule();
         assertThat(scheduleResult.getNewTasks()).hasSize(1);
         assertThat(scheduleResult.getBlockedReason().get()).isEqualTo(SPLIT_QUEUES_FULL); // split queue is full but still the source task creation isn't blocked
@@ -545,9 +546,9 @@ public class TestSourcePartitionedScheduler
         NodeTaskMap nodeTaskMap = new NodeTaskMap(finalizerService);
         // use private node manager so we can add a node later
         TestingInternalNodeManager nodeManager = TestingInternalNodeManager.createDefault(
-                new InternalNode("other1", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other2", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
-                new InternalNode("other3", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
+                new InternalNode("other1", "other1-instance", URI.create("http://127.0.0.1:11"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other2", "other2-instance", URI.create("http://127.0.0.1:12"), NodeVersion.UNKNOWN, false),
+                new InternalNode("other3", "other3-instance", URI.create("http://127.0.0.1:13"), NodeVersion.UNKNOWN, false));
         NodeScheduler nodeScheduler = new NodeScheduler(new UniformNodeSelectorFactory(CURRENT_NODE, nodeManager, new NodeSchedulerConfig().setIncludeCoordinator(false), nodeTaskMap, new StableHostAddressProvider(new DefaultNodeManager(CURRENT_NODE, nodeManager, false), new StableHostAddressProviderConfig()), new Duration(0, SECONDS)));
 
         PlanFragment plan = createFragment();
@@ -575,7 +576,7 @@ public class TestSourcePartitionedScheduler
         }
 
         // new node added but 1 child's output buffer is overutilized - so lockdown the tasks
-        nodeManager.addNodes(new InternalNode("other4", URI.create("http://127.0.0.4:14"), NodeVersion.UNKNOWN, false));
+        nodeManager.addNodes(new InternalNode("other4", "other4-instance", URI.create("http://127.0.0.4:14"), NodeVersion.UNKNOWN, false));
         scheduleResult = scheduler.schedule();
         assertThat(scheduleResult.getBlockedReason().get()).isEqualTo(SPLIT_QUEUES_FULL);
         assertThat(scheduleResult.getNewTasks()).isEmpty();
@@ -610,6 +611,7 @@ public class TestSourcePartitionedScheduler
         Symbol symbol = symbolAllocator.newSymbol("DF_SYMBOL1", BIGINT);
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 QUERY_ID,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(DYNAMIC_FILTER_ID, symbol.toSymbolReference())),
                 ImmutableMap.of(symbol, new TestingColumnHandle("probeColumnA")));
 
@@ -628,6 +630,35 @@ public class TestSourcePartitionedScheduler
 
         // no new probe splits should be scheduled
         assertThat(scheduleResult.getSplitsScheduled()).isEqualTo(0);
+    }
+
+    @Test
+    public void testFixedSourcePartitionedSchedulerStopsTaskCreationBeforeSplitsAreScheduled()
+    {
+        PlanFragment plan = createFragment();
+        NodeTaskMap nodeTaskMap = new NodeTaskMap(finalizerService);
+        StageExecution stage = createStageExecution(plan, nodeTaskMap);
+        NodeScheduler nodeScheduler = new NodeScheduler(new UniformNodeSelectorFactory(CURRENT_NODE, nodeManager, new NodeSchedulerConfig().setIncludeCoordinator(false), nodeTaskMap, new StableHostAddressProvider(new DefaultNodeManager(CURRENT_NODE, nodeManager, false), new StableHostAddressProviderConfig())));
+        List<InternalNode> nodes = ImmutableList.copyOf(nodeManager.getAllNodes().activeNodes());
+        StageScheduler scheduler = new FixedSourcePartitionedScheduler(
+                stage,
+                ImmutableMap.of(TABLE_SCAN_NODE_ID, new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, createBlockedSplitSource(), DynamicFilter.EMPTY)),
+                ImmutableList.of(TABLE_SCAN_NODE_ID),
+                nodes,
+                new BucketNodeMap(_ -> 0, nodes),
+                1,
+                nodeScheduler.createNodeSelector(session),
+                new DynamicFilterService(metadata, functionManager, PLANNER_CONTEXT.getTypeManager(), new DynamicFilterConfig()),
+                new TableExecuteContextManager());
+
+        stage.beginScheduling();
+        ScheduleResult scheduleResult = scheduler.schedule();
+
+        assertThat(scheduleResult.getNewTasks()).hasSize(nodes.size());
+        assertThat(scheduleResult.isFinished()).isFalse();
+        assertThat(stage.getState()).isEqualTo(SCHEDULING_SPLITS);
+
+        stage.abort();
     }
 
     private static void assertPartitionedSplitCount(StageExecution stage, int expectedPartitionedSplitCount)
@@ -768,6 +799,7 @@ public class TestSourcePartitionedScheduler
                 TEST_SESSION,
                 true,
                 nodeTaskMap,
+                TestingInternalNodeManager.createDefault(),
                 queryExecutor,
                 noopTracer(),
                 Span.getInvalid(),
@@ -784,7 +816,8 @@ public class TestSourcePartitionedScheduler
                 TaskLifecycleListener.NO_OP,
                 TestingInternalNodeManager.createDefault(),
                 queryExecutor,
-                Optional.of(new int[] {0}),
+                OptionalInt.empty(),
+                new int[] {0},
                 OptionalInt.empty(),
                 0);
     }

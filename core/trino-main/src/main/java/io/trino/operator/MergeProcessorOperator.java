@@ -13,6 +13,7 @@
  */
 package io.trino.operator;
 
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.spi.Page;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.TableWriterNode.MergeParadigmAndTypes;
@@ -48,7 +49,7 @@ public class MergeProcessorOperator
         return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, rowChangeProcessor, pagePreprocessor));
     }
 
-    private static MergeRowChangeProcessor createRowChangeProcessor(
+    public static MergeRowChangeProcessor createRowChangeProcessor(
             MergeParadigmAndTypes merge,
             int rowIdChannel,
             int mergeRowChannel,
@@ -89,7 +90,7 @@ public class MergeProcessorOperator
         }
 
         @Override
-        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages)
+        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages, ListenableFuture<Void> sourcePagesFinished)
         {
             checkState(!closed, "Factory is already closed");
             return new MergeProcessorOperator(sourcePages, rowChangeProcessor, pagePreprocessor);

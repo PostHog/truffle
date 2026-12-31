@@ -13,13 +13,13 @@
  */
 package io.trino.operator.output;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.trino.exchange.ExchangeEncryptionKey;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
-import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.DriverContext;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static java.util.Objects.requireNonNull;
 
@@ -118,6 +119,9 @@ public class TaskOutputOperator
     public void finish()
     {
         updateMetrics();
+        // drop the serializer to release its retained page buffer
+        serializer = null;
+        operatorContext.localUserMemoryContext().setBytes(0);
         finished = true;
     }
 
@@ -150,6 +154,7 @@ public class TaskOutputOperator
     public void addInput(Page page)
     {
         requireNonNull(page, "page is null");
+        checkState(!finished, "Operator is already finished");
         if (page.getPositionCount() == 0) {
             return;
         }
@@ -159,11 +164,10 @@ public class TaskOutputOperator
         if (serializer == null) {
             Optional<Slice> effectiveKey = ExchangeEncryptionKey.keyFor(operatorContext.getSession(), outputBuffer);
             serializer = serdeFactory.createSerializer(effectiveKey.map(Ciphers::deserializeAesEncryptionKey));
-            LocalMemoryContext memoryContext = operatorContext.localUserMemoryContext();
-            memoryContext.setBytes(serializer.getRetainedSizeInBytes());
         }
 
-        outputBuffer.enqueue(splitAndSerializePage(page, serializer));
+        splitAndSerializePage(page, serializer, serializedPage -> outputBuffer.enqueue(ImmutableList.of(serializedPage)));
+        operatorContext.localUserMemoryContext().setBytes(serializer.getRetainedSizeInBytes());
         operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
         updateMetrics();
     }

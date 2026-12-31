@@ -20,13 +20,14 @@ import io.airlift.compress.v3.lz4.Lz4Compressor;
 import io.airlift.compress.v3.lz4.Lz4Decompressor;
 import io.airlift.compress.v3.zstd.ZstdCompressor;
 import io.airlift.compress.v3.zstd.ZstdDecompressor;
+import io.trino.metadata.InternalBlockEncodingSerde;
 import io.trino.spi.block.BlockEncodingSerde;
 
 import javax.crypto.SecretKey;
 
 import java.util.Optional;
-import java.util.OptionalInt;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.ZSTD;
@@ -34,33 +35,78 @@ import static java.util.Objects.requireNonNull;
 
 public class PagesSerdeFactory
 {
-    private static final int SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES = 64 * 1024;
+    // each block is compressed and encrypted on its own, so large blocks amortize the compressor calls and the per-chunk nonce, tag and cipher setup
+    public static final int SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES = 256 * 1024;
     private final BlockEncodingSerde blockEncodingSerde;
     private final CompressionCodec compressionCodec;
+    private final boolean packedBlockEncodings;
+    private final boolean adaptiveCompression;
     private final int blockSizeInBytes;
 
     // created via PagesSerdes.create*
     PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec)
     {
-        this(blockEncodingSerde, compressionCodec, SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES);
+        this(blockEncodingSerde, compressionCodec, false);
+    }
+
+    @VisibleForTesting
+    PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec, boolean packedBlockEncodings)
+    {
+        this(blockEncodingSerde, compressionCodec, packedBlockEncodings, false);
+    }
+
+    // created via PagesSerdes.create*
+    PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec, boolean packedBlockEncodings, boolean adaptiveCompression)
+    {
+        this(blockEncodingSerde, compressionCodec, packedBlockEncodings, adaptiveCompression, SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES);
     }
 
     @VisibleForTesting
     PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec, int blockSizeInBytes)
     {
+        this(blockEncodingSerde, compressionCodec, false, false, blockSizeInBytes);
+    }
+
+    @VisibleForTesting
+    PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec, boolean packedBlockEncodings, boolean adaptiveCompression, int blockSizeInBytes)
+    {
         this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
         this.compressionCodec = requireNonNull(compressionCodec, "compressionCodec is null");
+        // only the engine serde knows the packed block encodings
+        checkArgument(!packedBlockEncodings || blockEncodingSerde instanceof InternalBlockEncodingSerde, "packed block encodings need an InternalBlockEncodingSerde: %s", blockEncodingSerde);
+        this.packedBlockEncodings = packedBlockEncodings;
+        this.adaptiveCompression = adaptiveCompression;
+        checkArgument(blockSizeInBytes >= Long.BYTES, "blockSizeInBytes must be at least %s: %s", Long.BYTES, blockSizeInBytes);
         this.blockSizeInBytes = blockSizeInBytes;
     }
 
+    /// Creates a serializer. With packed block encodings, compression moves into the encodings for `NONE` and `LZ4`:
+    /// they compress only the values a sample shows to be compressible. `LZ4` also compresses the page, block by block,
+    /// but only the blocks that hold enough of what the encodings leave to it, such as the values of default encodings
+    /// and values too short to sample. Pages keep the LZ4 block frame, so nodes with packed block encodings off read
+    /// them. `ZSTD` still compresses the page, over values the encodings only pack. Adaptive compression only changes
+    /// which blocks the page compressor tries.
     public PageSerializer createSerializer(Optional<SecretKey> encryptionKey)
     {
+        if (!packedBlockEncodings) {
+            return createSerializer(blockEncodingSerde, createCompressor(compressionCodec), encryptionKey);
+        }
+        InternalBlockEncodingSerde internalBlockEncodingSerde = (InternalBlockEncodingSerde) blockEncodingSerde;
+        return switch (compressionCodec) {
+            case NONE -> createSerializer(internalBlockEncodingSerde.createPackedWriteSerde(true), Optional.empty(), encryptionKey);
+            case LZ4 -> createSerializer(internalBlockEncodingSerde.createPackedWriteSerde(true), createCompressor(LZ4), encryptionKey);
+            case ZSTD -> createSerializer(internalBlockEncodingSerde.createPackedWriteSerde(false), createCompressor(ZSTD), encryptionKey);
+        };
+    }
+
+    private PageSerializer createSerializer(BlockEncodingSerde writeBlockEncodingSerde, Optional<Compressor> compressor, Optional<SecretKey> encryptionKey)
+    {
         return new CompressingEncryptingPageSerializer(
-                blockEncodingSerde,
-                createCompressor(compressionCodec),
+                writeBlockEncodingSerde,
+                compressor,
+                adaptiveCompression && compressor.isPresent(),
                 encryptionKey,
-                blockSizeInBytes,
-                maxCompressedSize(blockSizeInBytes, compressionCodec));
+                blockSizeInBytes);
     }
 
     public PageDeserializer createDeserializer(Optional<SecretKey> encryptionKey)
@@ -70,8 +116,7 @@ public class PagesSerdeFactory
                 createDecompressor(compressionCodec),
                 decompressorRetainedSize(compressionCodec),
                 encryptionKey,
-                blockSizeInBytes,
-                maxCompressedSize(blockSizeInBytes, compressionCodec));
+                blockSizeInBytes);
     }
 
     public static Optional<Compressor> createCompressor(CompressionCodec compressionCodec)
@@ -89,15 +134,6 @@ public class PagesSerdeFactory
             case NONE -> Optional.empty();
             case LZ4 -> Optional.of(Lz4Decompressor.create());
             case ZSTD -> Optional.of(ZstdDecompressor.create());
-        };
-    }
-
-    private static OptionalInt maxCompressedSize(int uncompressedSize, CompressionCodec compressionCodec)
-    {
-        return switch (compressionCodec) {
-            case NONE -> OptionalInt.of(uncompressedSize);
-            case LZ4 -> LZ4.maxCompressedLength(uncompressedSize);
-            case ZSTD -> ZSTD.maxCompressedLength(uncompressedSize);
         };
     }
 

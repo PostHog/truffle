@@ -25,9 +25,10 @@ import static java.util.Objects.requireNonNull;
 /// The field names of a Parquet schema, as the file writes them.
 ///
 /// The schema of {@link io.trino.parquet.metadata.ParquetMetadata#getFileMetaData()}
-/// has lowercase field names. The field names of a shredded VARIANT object are
-/// variant keys, which are case-sensitive, so a reader takes them from the Thrift
-/// schema. The tree has the same structure and field order as the Parquet schema.
+/// has lowercase field names, except inside groups that it recognizes as variants. The
+/// field names of a shredded VARIANT object are variant keys, which are case-sensitive,
+/// so a reader takes them from the Thrift schema. The tree has the same structure and
+/// field order as the Parquet schema.
 public final class ParquetOriginalFieldNames
 {
     private final String name;

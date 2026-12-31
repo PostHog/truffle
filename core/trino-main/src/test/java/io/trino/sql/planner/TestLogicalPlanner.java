@@ -52,7 +52,7 @@ import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.assertions.RowNumberSymbolMatcher;
 import io.trino.sql.planner.iterative.IterativeOptimizer;
-import io.trino.sql.planner.iterative.rule.PushPredicateIntoTableScan;
+import io.trino.sql.planner.iterative.rule.PushPredicateIntoTableScan.PushPredicateIntoTableScanWithoutProject;
 import io.trino.sql.planner.optimizations.AddLocalExchanges;
 import io.trino.sql.planner.optimizations.CheckSubqueryNodesAreRewritten;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
@@ -64,9 +64,11 @@ import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.ExplainAnalyzeNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.IndexJoinNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SemiJoinNode.DistributionType;
@@ -84,6 +86,7 @@ import io.trino.sql.planner.rowpattern.ir.IrQuantified;
 import io.trino.tests.QueryTemplate;
 import io.trino.type.CharVarcharCoercion;
 import io.trino.type.Reals;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -105,6 +108,7 @@ import static io.trino.SystemSessionProperties.DISTRIBUTED_SORT;
 import static io.trino.SystemSessionProperties.FILTERING_SEMI_JOIN_TO_INNER;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.PREFER_PARTIAL_AGGREGATION;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.StandardErrorCode.SUBQUERY_MULTIPLE_ROWS;
@@ -112,6 +116,7 @@ import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
@@ -300,6 +305,69 @@ public class TestLogicalPlanner
                                                         ImmutableMap.of("partial_sum", aggregationFunction("sum", ImmutableList.of("totalprice"))),
                                                         PARTIAL,
                                                         tableScan("orders", ImmutableMap.of("totalprice", "totalprice"))))))));
+    }
+
+    @Test
+    public void testStddevReplacedWithSqrtOfVariance()
+    {
+        assertStddevReplacedWithSqrtOfVariance("totalprice", tableScan("orders", ImmutableMap.of("input", "totalprice")));
+        assertStddevReplacedWithSqrtOfVariance("custkey", tableScan("orders", ImmutableMap.of("input", "custkey")));
+        assertStddevReplacedWithSqrtOfVariance(
+                "shippriority",
+                project(
+                        ImmutableMap.of("input", expression(new Cast(new Reference(INTEGER, "shippriority"), BIGINT))),
+                        tableScan("orders", ImmutableMap.of("shippriority", "shippriority"))));
+        assertStddevReplacedWithSqrtOfVariance(
+                "CAST(totalprice AS real)",
+                project(
+                        ImmutableMap.of("input", expression(new Cast(new Cast(new Reference(DOUBLE, "totalprice"), REAL), DOUBLE))),
+                        tableScan("orders", ImmutableMap.of("totalprice", "totalprice"))));
+        assertStddevReplacedWithSqrtOfVariance(
+                "CAST(totalprice AS decimal(12, 2))",
+                project(
+                        ImmutableMap.of("input", expression(new Cast(new Cast(new Reference(DOUBLE, "totalprice"), createDecimalType(12, 2)), DOUBLE))),
+                        tableScan("orders", ImmutableMap.of("totalprice", "totalprice"))));
+    }
+
+    private void assertStddevReplacedWithSqrtOfVariance(@Language("SQL") String value, PlanMatchPattern source)
+    {
+        ResolvedFunction sqrt = FUNCTIONS.resolveFunction("sqrt", fromTypes(DOUBLE));
+        assertPlan(
+                "SELECT stddev(%1$s), variance(%1$s), stddev_pop(%1$s), var_pop(%1$s) FROM orders".formatted(value),
+                anyTree(
+                        project(
+                                ImmutableMap.of(
+                                        "stddev", expression(new Call(sqrt, ImmutableList.of(new Reference(DOUBLE, "variance")))),
+                                        "stddev_pop", expression(new Call(sqrt, ImmutableList.of(new Reference(DOUBLE, "var_pop"))))),
+                                aggregation(
+                                        ImmutableMap.of(
+                                                "variance", aggregationFunction("variance", ImmutableList.of("partial")),
+                                                "var_pop", aggregationFunction("var_pop", ImmutableList.of("partial"))),
+                                        aggregation -> aggregation.getStep() == FINAL && aggregation.getAggregations().size() == 2,
+                                        anyTree(
+                                                aggregation(
+                                                        ImmutableMap.of("partial", aggregationFunction("variance", ImmutableList.of("input"))),
+                                                        aggregation -> aggregation.getStep() == PARTIAL && aggregation.getAggregations().size() == 1,
+                                                        source))))));
+    }
+
+    @Test
+    public void testAggregationsSharingPartialAggregation()
+    {
+        assertDistributedPlan("SELECT orderstatus, var_samp(totalprice), var_pop(totalprice) FROM orders GROUP BY orderstatus",
+                anyTree(
+                        aggregation(
+                                ImmutableMap.of(),
+                                node -> node.getStep() == FINAL &&
+                                        node.getAggregations().size() == 2 &&
+                                        node.getAggregations().values().stream().map(SymbolsExtractor::extractUnique).distinct().count() == 1,
+                                anyTree(
+                                        node(ExchangeNode.class,
+                                                aggregation(
+                                                        ImmutableMap.of(),
+                                                        node -> node.getStep() == PARTIAL && node.getAggregations().size() == 1,
+                                                        tableScan("orders", ImmutableMap.of("totalprice", "totalprice"))))
+                                                .with(ExchangeNode.class, exchange -> exchange.getScope() == REMOTE && exchange.getOutputSymbols().size() == 2)))));
     }
 
     @Test
@@ -632,6 +700,34 @@ public class TestLogicalPlanner
                                 .right(
                                         anyTree(
                                                 tableScan("orders", ImmutableMap.of("ORDERS_OK", "orderkey")))))));
+    }
+
+    @Test
+    public void testJoinOnRightKeyOfEarlierJoinUsesLeftKey()
+    {
+        assertPlan(
+                """
+                SELECT orders.totalprice, supplier.suppkey
+                FROM orders
+                JOIN customer ON orders.totalprice = customer.acctbal
+                LEFT JOIN supplier ON customer.acctbal = supplier.acctbal
+                """,
+                noJoinReordering(),
+                anyTree(
+                        join(LEFT, builder -> builder
+                                .equiCriteria("ORDERS_PRICE", "SUPPLIER_BALANCE")
+                                .left(
+                                        join(INNER, inner -> inner
+                                                .equiCriteria("ORDERS_PRICE", "CUSTOMER_BALANCE")
+                                                .left(
+                                                        anyTree(
+                                                                tableScan("orders", ImmutableMap.of("ORDERS_PRICE", "totalprice"))))
+                                                .right(
+                                                        anyTree(
+                                                                tableScan("customer", ImmutableMap.of("CUSTOMER_BALANCE", "acctbal"))))))
+                                .right(
+                                        anyTree(
+                                                tableScan("supplier", ImmutableMap.of("SUPPLIER_BALANCE", "acctbal")))))));
     }
 
     @Test
@@ -1359,7 +1455,7 @@ public class TestLogicalPlanner
     {
         if (optimizer instanceof IterativeOptimizer iterativeOptimizer) {
             return iterativeOptimizer.getRules().stream().anyMatch(rule -> {
-                if (rule instanceof PushPredicateIntoTableScan pushPredicateIntoTableScan) {
+                if (rule instanceof PushPredicateIntoTableScanWithoutProject pushPredicateIntoTableScan) {
                     return pushPredicateIntoTableScan.getPruneWithPredicateExpression();
                 }
                 return false;
@@ -1898,11 +1994,25 @@ public class TestLogicalPlanner
                                                         tableScan("orders", ImmutableMap.of(
                                                                 "ORDERKEY", "orderkey"))))))));
 
-        // task-level retries may run stages independently, which distributed sort does not support
+        // task-level retries may run stages independently, which the remote distributed sort does not support,
+        // but the sort within the single task of the final stage still runs in parallel
         assertDistributedPlan(
                 "SELECT orderkey FROM orders ORDER BY orderkey DESC",
                 Session.builder(this.getPlanTester().getDefaultSession())
                         .setSystemProperty(RETRY_POLICY, "TASK")
+                        .build(),
+                output(
+                        exchange(LOCAL, GATHER, orderBy,
+                                sort(orderBy,
+                                        exchange(REMOTE, GATHER,
+                                                tableScan("orders", ImmutableMap.of(
+                                                        "ORDERKEY", "orderkey")))))));
+
+        assertDistributedPlan(
+                "SELECT orderkey FROM orders ORDER BY orderkey DESC",
+                Session.builder(this.getPlanTester().getDefaultSession())
+                        .setSystemProperty(RETRY_POLICY, "TASK")
+                        .setSystemProperty(DISTRIBUTED_SORT, Boolean.toString(false))
                         .build(),
                 output(
                         sort(orderBy,
@@ -1958,6 +2068,71 @@ public class TestLogicalPlanner
                 "SELECT 1 FROM UNNEST(sequence(1, 10)) GROUP BY GROUPING SETS (())",
                 output(
                         values(List.of("c"), List.of(List.of(new Constant(INTEGER, 1L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverConstantArray()
+    {
+        assertPlan(
+                "SELECT x FROM UNNEST(sequence(0, 1)) t(x) WHERE x > 0",
+                output(
+                        values(ImmutableList.of("x"), ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverCoercedValues()
+    {
+        assertPlan(
+                "SELECT id, x FROM (VALUES (1, ARRAY[1, 2]), (2, NULL)) t(id, a) CROSS JOIN UNNEST(a) u(x)",
+                output(
+                        values(
+                                ImmutableList.of("id", "x"),
+                                ImmutableList.of(
+                                        ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 1L)),
+                                        ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 2L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverConstantMap()
+    {
+        assertPlan(
+                "SELECT k, v FROM UNNEST(MAP(ARRAY[1, 2], ARRAY[10, 20])) t(k, v) WHERE k > 1",
+                output(
+                        values(
+                                ImmutableList.of("k", "v"),
+                                ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 2L), new Constant(INTEGER, 20L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverConstantArrayOfRows()
+    {
+        assertPlan(
+                "SELECT a, b FROM UNNEST(ARRAY[ROW(1, 10), ROW(2, 20)]) t(a, b) WHERE a > 1",
+                output(
+                        values(
+                                ImmutableList.of("a", "b"),
+                                ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 2L), new Constant(INTEGER, 20L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverConstantArrayInfersPredicateOnJoinedTable()
+    {
+        assertPlan(
+                "SELECT name FROM nation JOIN (SELECT x FROM UNNEST(ARRAY[BIGINT '1', 2, 3]) t(x)) ON nationkey = x",
+                output(
+                        join(INNER, builder -> builder
+                                .equiCriteria("nationkey", "x")
+                                .left(
+                                        filter(
+                                                between(new Reference(BIGINT, "nationkey"), new Constant(BIGINT, 1L), new Constant(BIGINT, 3L)),
+                                                tableScan("nation", ImmutableMap.of("nationkey", "nationkey"))))
+                                .right(
+                                        values(
+                                                ImmutableList.of("x"),
+                                                ImmutableList.of(
+                                                        ImmutableList.of(new Constant(BIGINT, 1L)),
+                                                        ImmutableList.of(new Constant(BIGINT, 2L)),
+                                                        ImmutableList.of(new Constant(BIGINT, 3L))))))));
     }
 
     @Test
@@ -2260,6 +2435,23 @@ public class TestLogicalPlanner
     }
 
     @Test
+    public void testReorderJoinsOverTopN()
+    {
+        assertDistributedPlan(
+                "SELECT count(*) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey " +
+                        "JOIN (SELECT custkey FROM customer ORDER BY acctbal DESC, custkey LIMIT 100) c ON o.custkey = c.custkey",
+                anyTree(
+                        join(INNER, builder -> builder
+                                .equiCriteria("L_ORDERKEY", "O_ORDERKEY")
+                                .left(anyTree(tableScan("lineitem", ImmutableMap.of("L_ORDERKEY", "orderkey"))))
+                                .right(anyTree(
+                                        join(INNER, topCustomers -> topCustomers
+                                                .equiCriteria("O_CUSTKEY", "C_CUSTKEY")
+                                                .left(anyTree(tableScan("orders", ImmutableMap.of("O_ORDERKEY", "orderkey", "O_CUSTKEY", "custkey"))))
+                                                .right(anyTree(tableScan("customer", ImmutableMap.of("C_CUSTKEY", "custkey", "C_ACCTBAL", "acctbal"))))))))));
+    }
+
+    @Test
     public void testRemoveSingleRowSort()
     {
         String query = "SELECT count(*) FROM orders ORDER BY 1";
@@ -2494,7 +2686,17 @@ public class TestLogicalPlanner
     @Test
     public void testGroupingSetsWithDefaultValue()
     {
+        assertGroupingSetsWithDefaultValue(getPlanTester().getDefaultSession());
+        // the partial aggregation produces the default intermediate for the () grouping set, so it is pushed below the remote exchange even when partial aggregation is not preferred
+        assertGroupingSetsWithDefaultValue(Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(PREFER_PARTIAL_AGGREGATION, "false")
+                .build());
+    }
+
+    private void assertGroupingSetsWithDefaultValue(Session session)
+    {
         assertDistributedPlan("SELECT orderkey, COUNT(DISTINCT k) FROM (SELECT orderkey, 1 k FROM orders) GROUP BY GROUPING SETS ((), orderkey)",
+                session,
                 output(
                         anyTree(
                                 aggregation(
@@ -2513,6 +2715,29 @@ public class TestLogicalPlanner
                                                                         project(
                                                                                 ImmutableMap.of("CONSTANT", expression(new Constant(INTEGER, 1L))),
                                                                                 tableScan("orders"))))))))));
+    }
+
+    @Test
+    public void testRollupWithDistinctAndNonDistinctAggregationsUsesMarkDistinct()
+    {
+        // custkey has many distinct values, but the () grouping set has a single group, so single-step distinct aggregation would not be parallelized
+        assertDistributedPlan("SELECT custkey, orderstatus, count(DISTINCT orderdate), sum(totalprice) FROM orders GROUP BY ROLLUP (custkey, orderstatus)",
+                anyTree(
+                        node(MarkDistinctNode.class,
+                                anyTree(
+                                        node(GroupIdNode.class,
+                                                tableScan("orders"))))));
+    }
+
+    @Test
+    public void testGroupingSetsWithMultipleDistinctAggregationsUsesPreAggregate()
+    {
+        // custkey has many distinct values, but the () grouping set has a single group, so single-step distinct aggregation would not be parallelized
+        assertDistributedPlan("SELECT custkey, count(DISTINCT orderdate), count(DISTINCT clerk) FROM orders GROUP BY GROUPING SETS ((custkey), ())",
+                anyTree(
+                        node(GroupIdNode.class,
+                                node(GroupIdNode.class,
+                                        tableScan("orders")))));
     }
 
     @Test
@@ -2947,7 +3172,7 @@ public class TestLogicalPlanner
                 """
                 WITH RECURSIVE recursive_call (level) AS (
                     SELECT 1 AS level
-                    FROM (SELECT ARRAY[] AS array) AS t1 CROSS JOIN UNNEST(array) AS t2 (x)
+                    FROM (SELECT ARRAY[nationkey] AS array FROM nation) AS t1 CROSS JOIN UNNEST(array) AS t2 (x)
                     UNION ALL
                     SELECT recursive_call.level + 1 AS level
                     FROM recursive_call INNER JOIN nation AS c ON recursive_call.level <= 1
@@ -2956,11 +3181,11 @@ public class TestLogicalPlanner
                 """,
                 output(exchange(
                         LOCAL,
-                        any(unnest(values("array"))),
+                        any(unnest(anyTree(tableScan("nation")))),
                         any(join(
                                 INNER,
                                 builder -> builder
-                                        .left(any(unnest(values("array"))))
+                                        .left(any(unnest(anyTree(tableScan("nation")))))
                                         .right(exchange(tableScan("nation"))))))));
     }
 

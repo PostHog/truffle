@@ -19,7 +19,9 @@ import io.trino.operator.join.JoinOperatorFactory;
 import io.trino.operator.join.spilling.LookupJoinOperatorFactory;
 import io.trino.spi.Page;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
@@ -76,6 +78,18 @@ public class WorkProcessorOperatorAdapter
         }
 
         @Override
+        public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+        {
+            operatorFactory.propagateRuntimeConstraint(request, input, context);
+        }
+
+        @Override
+        public List<RuntimeConstraintRequest> getInputRuntimeConstraints()
+        {
+            return operatorFactory.getInputRuntimeConstraints();
+        }
+
+        @Override
         public Optional<OperatorFactory> createOuterOperatorFactory()
         {
             if (!(operatorFactory instanceof JoinOperatorFactory lookupJoin)) {
@@ -94,7 +108,7 @@ public class WorkProcessorOperatorAdapter
     public WorkProcessorOperatorAdapter(OperatorContext operatorContext, WorkProcessorOperatorFactory workProcessorOperatorFactory)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
-        this.workProcessorOperator = workProcessorOperatorFactory.create(operatorContext, pageBuffer.pages());
+        this.workProcessorOperator = workProcessorOperatorFactory.create(operatorContext, pageBuffer.pages(), pageBuffer.whenFinished());
         this.pages = workProcessorOperator.getOutputPages();
         operatorContext.setInfoSupplier(createInfoSupplier(workProcessorOperator));
     }
@@ -119,6 +133,12 @@ public class WorkProcessorOperatorAdapter
         }
 
         return pages.getBlockedFuture();
+    }
+
+    @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return workProcessorOperator.stateChange();
     }
 
     @Override

@@ -13,8 +13,6 @@
  */
 package io.trino.spi.predicate;
 
-import com.fasterxml.jackson.databind.json.JsonMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.ImmutableList;
 import io.airlift.json.JsonMapperProvider;
 import io.airlift.slice.Slice;
@@ -31,6 +29,8 @@ import io.trino.spi.type.TestingTypeManager;
 import io.trino.spi.type.Type;
 import org.assertj.core.api.AssertProvider;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -45,18 +45,32 @@ import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.spi.predicate.SortedRangeSet.DiscreteSetMarker.DISCRETE;
 import static io.trino.spi.predicate.SortedRangeSet.DiscreteSetMarker.UNKNOWN;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
+import static io.trino.spi.type.TimeType.TIME_PICOS;
+import static io.trino.spi.type.TimeType.TIME_SECONDS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_SECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static java.lang.Float.floatToRawIntBits;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -644,6 +658,78 @@ public class TestSortedRangeSet
         assertThat(result.isDiscreteSet()).isFalse();
     }
 
+    @Test
+    public void testIntersectReturnsOperand()
+    {
+        SortedRangeSet set = SortedRangeSet.of(BIGINT, 1L, 2L, 3L);
+        SortedRangeSet all = SortedRangeSet.all(BIGINT);
+        assertThat(set.intersect(set)).isSameAs(set);
+        assertThat(set.intersect(all)).isSameAs(set);
+        assertThat(all.intersect(set)).isSameAs(set);
+    }
+
+    @Test
+    public void testIntersectionRetainedSize()
+    {
+        for (Type type : List.of(BIGINT, VARCHAR)) {
+            SortedRangeSet large = SortedRangeSet.of(type, LongStream.range(0, 10_000)
+                    .mapToObj(value -> intersectionValue(type, value * 4))
+                    .toList());
+            SortedRangeSet singleton = SortedRangeSet.of(type, intersectionValue(type, 20_000));
+            SortedRangeSet overlapping = SortedRangeSet.of(type, LongStream.range(5_000, 15_000)
+                    .mapToObj(value -> intersectionValue(type, value * 4 + (value == 5_000 ? 0 : 1)))
+                    .toList());
+
+            assertCompactResult(large.intersect(singleton), singleton);
+            assertCompactResult(singleton.intersect(large), singleton);
+            assertCompactResult(large.binarySearchIntersect(singleton), singleton);
+            assertCompactResult(large.linearDiscreteSetIntersect(overlapping), singleton);
+            assertCompactResult(large.linearSearchIntersect(overlapping), singleton);
+        }
+    }
+
+    @Test
+    public void testBinaryIntersectionGrowingResult()
+    {
+        SortedRangeSet points = SortedRangeSet.of(BIGINT, LongStream.range(0, 10_000).map(value -> value * 4).boxed().toList());
+        SortedRangeSet ranges = SortedRangeSet.of(
+                Range.lessThan(BIGINT, -1L),
+                Range.equal(BIGINT, 4L),
+                Range.range(BIGINT, 100L, false, 20_000L, true),
+                Range.greaterThan(BIGINT, 30_000L));
+        SortedRangeSet expected = SortedRangeSet.of(BIGINT, LongStream.range(0, 10_000)
+                .map(value -> value * 4)
+                .filter(value -> value == 4 || (value > 100 && value <= 20_000) || value > 30_000)
+                .boxed()
+                .toList());
+        assertIntersect(points, ranges, expected);
+    }
+
+    @Test
+    public void testUnionRetainedSize()
+    {
+        SortedRangeSet large = SortedRangeSet.of(BIGINT, LongStream.range(0, 10_000).map(value -> value * 4).boxed().toList());
+        SortedRangeSet covering = SortedRangeSet.of(Range.range(BIGINT, -1L, true, 100_000L, true));
+
+        assertCompactResult(large.union(covering), covering);
+        assertCompactResult(covering.union(large), covering);
+    }
+
+    private static Object intersectionValue(Type type, long value)
+    {
+        if (type.equals(BIGINT)) {
+            return value;
+        }
+        return utf8Slice("%08d".formatted(value));
+    }
+
+    private static void assertCompactResult(SortedRangeSet actual, SortedRangeSet expected)
+    {
+        assertThat(actual).isEqualTo(expected);
+        // Allow representation overhead, but not backing arrays sized for the input sets.
+        assertThat(actual.getRetainedSizeInBytes()).isLessThan(1024);
+    }
+
     private void assertIntersect(SortedRangeSet first, SortedRangeSet second, SortedRangeSet result)
     {
         assertThat(first.intersect(second)).isEqualTo(result);
@@ -858,11 +944,19 @@ public class TestSortedRangeSet
     }
 
     @Test
-    public void testUnionManyDictionaryBackedDiscreteSets()
+    public void testUnionManyVarcharDiscreteSets()
+            throws Exception
     {
-        SortedRangeSet first = SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("c"));
-        assertThat(first.getSortedRanges()).isInstanceOf(DictionaryBlock.class);
-        ValueSet result = first.union(List.of(SortedRangeSet.of(VARCHAR, utf8Slice("b")), SortedRangeSet.of(VARCHAR, utf8Slice("c"), utf8Slice("d"))));
+        SortedRangeSet compact = SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("c"));
+        assertThat(compact.getSortedRanges()).isInstanceOf(DictionaryBlock.class);
+
+        JsonMapper mapper = createJsonMapper();
+        ObjectNode json = mapper.valueToTree(compact);
+        json.put("discreteSetMarker", "UNKNOWN");
+        SortedRangeSet pairForm = mapper.treeToValue(json, SortedRangeSet.class);
+        assertThat(pairForm.isDiscreteSet()).isTrue();
+
+        ValueSet result = pairForm.union(List.of(SortedRangeSet.of(VARCHAR, utf8Slice("b")), SortedRangeSet.of(VARCHAR, utf8Slice("c"), utf8Slice("d"))));
         assertThat(result).isEqualTo(SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("b"), utf8Slice("c"), utf8Slice("d")));
         assertThat(result.isDiscreteSet()).isTrue();
     }
@@ -874,8 +968,10 @@ public class TestSortedRangeSet
         JsonMapper mapper = createJsonMapper();
         ObjectNode json = mapper.valueToTree(SortedRangeSet.of(BIGINT, 7L));
         json.set("sortedRanges", mapper.valueToTree(RunLengthEncodedBlock.create(BIGINT, 7L, 2)));
+        json.put("discreteSetMarker", "UNKNOWN");
         SortedRangeSet runLengthEncoded = mapper.treeToValue(json, SortedRangeSet.class);
         assertThat(runLengthEncoded.getSortedRanges()).isInstanceOf(RunLengthEncodedBlock.class);
+        assertThat(runLengthEncoded.isDiscreteSet()).isTrue();
 
         ValueSet result = runLengthEncoded.union(List.of(SortedRangeSet.of(BIGINT, 5L, 9L), runLengthEncoded));
         assertThat(result).isEqualTo(SortedRangeSet.of(BIGINT, 5L, 7L, 9L));
@@ -1008,8 +1104,330 @@ public class TestSortedRangeSet
     }
 
     @Test
-    public void testJsonSerialization()
+    public void testSubtractBoundariesAndFastPaths()
             throws Exception
+    {
+        // Reuse operand on no-op and disjoint subtractions
+        SortedRangeSet points = SortedRangeSet.of(BIGINT, 10L, 20L, 30L);
+        assertThat(points.subtract(SortedRangeSet.none(BIGINT))).isSameAs(points);
+        assertThat(points.subtract(SortedRangeSet.of(BIGINT, 1L, 5L))).isSameAs(points);
+        assertThat(points.subtract(SortedRangeSet.of(BIGINT, 40L, 50L))).isSameAs(points);
+        assertThat(points.subtract(SortedRangeSet.of(BIGINT, 15L, 25L))).isSameAs(points);
+        assertThat(points.subtract(points)).isEqualTo(SortedRangeSet.none(BIGINT));
+
+        // Open/closed boundary splits producing single values and discrete marker transitions
+        SortedRangeSet closed = SortedRangeSet.of(Range.range(BIGINT, 1L, true, 5L, true));
+        SortedRangeSet openInterior = SortedRangeSet.of(Range.range(BIGINT, 1L, false, 5L, false));
+        ValueSet boundaryPoints = closed.subtract(openInterior);
+        assertThat(boundaryPoints).isEqualTo(SortedRangeSet.of(BIGINT, 1L, 5L));
+        assertThat(boundaryPoints.isDiscreteSet()).isTrue();
+
+        // Long.MIN_VALUE and Long.MAX_VALUE extremes
+        SortedRangeSet extremes = SortedRangeSet.of(BIGINT, Long.MIN_VALUE, -1L, 0L, 1L, Long.MAX_VALUE);
+        SortedRangeSet minMaxOnly = SortedRangeSet.of(BIGINT, Long.MIN_VALUE, Long.MAX_VALUE);
+        assertSubtractMatchesOracle(extremes, minMaxOnly);
+        assertSubtractMatchesOracle(minMaxOnly, extremes);
+        assertSubtractMatchesOracle(SortedRangeSet.of(Range.range(BIGINT, Long.MIN_VALUE, true, Long.MAX_VALUE, true)), minMaxOnly);
+        assertSubtractMatchesOracle(SortedRangeSet.of(Range.lessThanOrEqual(BIGINT, Long.MIN_VALUE)), SortedRangeSet.of(BIGINT, Long.MIN_VALUE));
+        assertSubtractMatchesOracle(SortedRangeSet.of(Range.greaterThanOrEqual(BIGINT, Long.MAX_VALUE)), SortedRangeSet.of(BIGINT, Long.MAX_VALUE));
+
+        // Asymmetric discrete-minus-discrete (small - large and large - small) and equal-size linear
+        SortedRangeSet largeDiscrete = SortedRangeSet.of(BIGINT, LongStream.range(0, 2_000).map(i -> i * 2).boxed().toList());
+        SortedRangeSet smallDiscrete = SortedRangeSet.of(BIGINT, 0L, 1L, 200L, 201L, 3_998L, 4_000L);
+        SortedRangeSet overlappingDiscrete = SortedRangeSet.of(BIGINT, LongStream.range(0, 2_000).map(i -> i * 2 + (i % 2)).boxed().toList());
+        assertSubtractMatchesOracle(smallDiscrete, largeDiscrete);
+        assertSubtractMatchesOracle(largeDiscrete, smallDiscrete);
+        assertSubtractMatchesOracle(largeDiscrete, overlappingDiscrete);
+        assertSubtractMatchesOracle(SortedRangeSet.of(BIGINT, 0L, 200L, 3_998L), largeDiscrete);
+
+        // Asymmetric discrete-minus-ranges and ranges-minus-discrete
+        SortedRangeSet smallRanges = SortedRangeSet.of(
+                Range.lessThan(BIGINT, 10L),
+                Range.range(BIGINT, 100L, false, 200L, true),
+                Range.range(BIGINT, 300L, true, 300L, true),
+                Range.greaterThanOrEqual(BIGINT, 3_990L));
+        SortedRangeSet manyRanges = SortedRangeSet.copyOf(BIGINT, LongStream.range(0, 500)
+                .mapToObj(i -> Range.range(BIGINT, i * 8, i % 2 == 0, i * 8 + 4, i % 3 == 0))
+                .toList());
+        assertSubtractMatchesOracle(smallDiscrete, manyRanges);
+        assertSubtractMatchesOracle(largeDiscrete, smallRanges);
+        assertSubtractMatchesOracle(largeDiscrete, manyRanges);
+        assertSubtractMatchesOracle(manyRanges, smallDiscrete);
+        assertSubtractMatchesOracle(smallRanges, largeDiscrete);
+        assertSubtractMatchesOracle(manyRanges, smallRanges);
+        assertSubtractMatchesOracle(smallRanges, manyRanges);
+
+        // Non-compact (pair-form) discrete sets
+        JsonMapper mapper = createJsonMapper();
+        SortedRangeSet varcharCompact = SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("c"), utf8Slice("e"));
+        ObjectNode pairJson = mapper.valueToTree(varcharCompact);
+        pairJson.put("discreteSetMarker", "UNKNOWN");
+        SortedRangeSet varcharPair = mapper.treeToValue(pairJson, SortedRangeSet.class);
+        assertThat(varcharPair.isDiscreteSet()).isTrue();
+        assertSubtractMatchesOracle(varcharPair, SortedRangeSet.of(VARCHAR, utf8Slice("c"), utf8Slice("f")));
+        assertSubtractMatchesOracle(SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("b"), utf8Slice("c")), varcharPair);
+
+        // ArrayType (generic Block comparator, non-long / non-slice)
+        ArrayType arrayType = new ArrayType(BIGINT);
+        SortedRangeSet arrayLeft = SortedRangeSet.of(arrayType, bigintArray(1), bigintArray(1, 2), bigintArray(2), bigintArray(3));
+        SortedRangeSet arrayRight = SortedRangeSet.of(arrayType, bigintArray(1, 2), bigintArray(3), bigintArray(4));
+        assertSubtractMatchesOracle(arrayLeft, arrayRight);
+    }
+
+    @Test
+    public void testSubtractRetainedSize()
+    {
+        for (Type type : List.of(BIGINT, VARCHAR)) {
+            SortedRangeSet large = SortedRangeSet.of(type, LongStream.range(0, 10_000)
+                    .mapToObj(value -> intersectionValue(type, value * 4))
+                    .toList());
+            SortedRangeSet almostAll = SortedRangeSet.of(type, LongStream.range(1, 10_000)
+                    .mapToObj(value -> intersectionValue(type, value * 4))
+                    .toList());
+            SortedRangeSet expected = SortedRangeSet.of(type, intersectionValue(type, 0));
+
+            assertCompactResult(large.subtractRanges(almostAll), expected);
+            assertCompactResult(large.linearDiscreteSetSubtract(almostAll), expected);
+
+            // Small-minus-large reaches binary-search subtraction through dispatch and compacts from 150 down to 1
+            SortedRangeSet small = SortedRangeSet.of(type, LongStream.range(0, 150)
+                    .mapToObj(value -> intersectionValue(type, value * 4))
+                    .toList());
+            assertCompactResult(small.subtractRanges(almostAll), expected);
+            assertCompactResult(small.binarySearchDiscreteSetSubtract(almostAll), expected);
+
+            SortedRangeSet largeRanges = SortedRangeSet.copyOf(type, LongStream.range(0, 10_000)
+                    .mapToObj(value -> Range.range(type, intersectionValue(type, value * 4), true, intersectionValue(type, value * 4 + 2), true))
+                    .toList());
+            SortedRangeSet almostAllRanges = SortedRangeSet.copyOf(type, LongStream.range(1, 10_000)
+                    .mapToObj(value -> Range.range(type, intersectionValue(type, value * 4), true, intersectionValue(type, value * 4 + 2), true))
+                    .toList());
+            SortedRangeSet expectedRange = SortedRangeSet.of(Range.range(type, intersectionValue(type, 0), true, intersectionValue(type, 2), true));
+            assertCompactResult(largeRanges.subtractRanges(almostAllRanges), expectedRange);
+            assertCompactResult(largeRanges.rangeSetSubtract(almostAllRanges), expectedRange);
+        }
+    }
+
+    @Test
+    public void testSubtractRandomizedParity()
+    {
+        Random random = new Random(12345);
+        for (int iteration = 0; iteration < 300; iteration++) {
+            SortedRangeSet leftBigint = randomBigintRangeSet(random);
+            SortedRangeSet rightBigint = randomBigintRangeSet(random);
+            assertSubtractMatchesOracle(leftBigint, rightBigint, "bigint iteration %d: %s - %s".formatted(iteration, leftBigint, rightBigint));
+
+            SortedRangeSet leftVarchar = randomVarcharRangeSet(random);
+            SortedRangeSet rightVarchar = randomVarcharRangeSet(random);
+            assertSubtractMatchesOracle(leftVarchar, rightVarchar, "varchar iteration %d: %s - %s".formatted(iteration, leftVarchar, rightVarchar));
+
+            SortedRangeSet leftDouble = randomDoubleRangeSet(random);
+            SortedRangeSet rightDouble = randomDoubleRangeSet(random);
+            assertSubtractMatchesOracle(leftDouble, rightDouble, "double iteration %d: %s - %s".formatted(iteration, leftDouble, rightDouble));
+        }
+    }
+
+    @Test
+    public void testIntersectRanges()
+    {
+        // Unbounded single-point exclusions
+        List<SortedRangeSet> notEquals = LongStream.range(0, 200)
+                .mapToObj(i -> SortedRangeSet.of(Range.lessThan(BIGINT, i), Range.greaterThan(BIGINT, i)))
+                .toList();
+        SortedRangeSet expected = SortedRangeSet.of(BIGINT, LongStream.range(0, 200).boxed().toList()).complement();
+        assertThat(SortedRangeSet.intersectRanges(notEquals)).isEqualTo(expected);
+
+        // Mixed single-range bounds + single-point exclusions + bounded gaps + general multi-range sets
+        List<SortedRangeSet> mixed = List.of(
+                SortedRangeSet.of(Range.greaterThanOrEqual(BIGINT, 4L)),
+                SortedRangeSet.of(Range.lessThanOrEqual(BIGINT, 20L)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 5L), Range.greaterThan(BIGINT, 5L)),
+                SortedRangeSet.of(Range.range(BIGINT, 2L, true, 10L, false), Range.range(BIGINT, 10L, false, 18L, true)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 7L), Range.greaterThan(BIGINT, 9L)),
+                SortedRangeSet.of(Range.range(BIGINT, 3L, true, 15L, true), Range.range(BIGINT, 17L, true, 25L, true)));
+        SortedRangeSet expectedMixed = SortedRangeSet.of(
+                Range.range(BIGINT, 4L, true, 5L, false),
+                Range.range(BIGINT, 5L, false, 7L, false),
+                Range.range(BIGINT, 9L, false, 10L, false),
+                Range.range(BIGINT, 10L, false, 15L, true),
+                Range.range(BIGINT, 17L, true, 18L, true));
+        SortedRangeSet sequential = mixed.getFirst();
+        for (int i = 1; i < mixed.size(); i++) {
+            sequential = sequential.intersect(mixed.get(i));
+        }
+        assertThat(SortedRangeSet.intersectRanges(mixed))
+                .isEqualTo(expectedMixed)
+                .isEqualTo(sequential);
+
+        // Discrete set mixed with exclusions and multi-range sets
+        List<SortedRangeSet> withDiscrete = List.of(
+                SortedRangeSet.of(BIGINT, 1L, 2L, 3L, 5L, 8L, 10L),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 2L), Range.greaterThan(BIGINT, 2L)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 8L), Range.greaterThan(BIGINT, 8L)),
+                SortedRangeSet.of(Range.range(BIGINT, 1L, true, 4L, true), Range.range(BIGINT, 6L, true, 12L, true)));
+        assertThat(SortedRangeSet.intersectRanges(withDiscrete)).isEqualTo(SortedRangeSet.of(BIGINT, 1L, 3L, 10L));
+
+        // Large discrete set combined with multiple NOT BETWEENs: no-op preserves input identity, and removing points matches sequential
+        SortedRangeSet largeDiscrete = SortedRangeSet.of(BIGINT, LongStream.range(0, 200).map(i -> i * 10).boxed().toList());
+        SortedRangeSet nonMatchingNotBetween = SortedRangeSet.of(Range.lessThan(BIGINT, 251L), Range.greaterThan(BIGINT, 259L));
+        assertThat(largeDiscrete.intersect(nonMatchingNotBetween)).isSameAs(largeDiscrete);
+
+        List<SortedRangeSet> discreteWithNotBetweens = List.of(
+                largeDiscrete,
+                SortedRangeSet.of(Range.lessThan(BIGINT, 50L), Range.greaterThan(BIGINT, 80L)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 500L), Range.greaterThan(BIGINT, 550L)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 1_500L), Range.greaterThan(BIGINT, 1_530L)));
+        SortedRangeSet expectedDiscrete = discreteWithNotBetweens.getFirst();
+        for (int i = 1; i < discreteWithNotBetweens.size(); i++) {
+            expectedDiscrete = expectedDiscrete.intersect(discreteWithNotBetweens.get(i));
+        }
+        assertThat(SortedRangeSet.intersectRanges(discreteWithNotBetweens)).isEqualTo(expectedDiscrete);
+    }
+
+    private static void assertSubtractMatchesOracle(SortedRangeSet left, SortedRangeSet right)
+    {
+        assertSubtractMatchesOracle(left, right, "%s - %s".formatted(left, right));
+    }
+
+    private static void assertSubtractMatchesOracle(SortedRangeSet left, SortedRangeSet right, String description)
+    {
+        SortedRangeSet expected = left.intersect(right.complement());
+        SortedRangeSet actual = left.subtractRanges(right);
+        assertThat(actual).as(description).isEqualTo(expected);
+        assertThat(actual.hashCode()).as(description).isEqualTo(expected.hashCode());
+        assertThat(actual.isDiscreteSet()).as(description).isEqualTo(expected.isDiscreteSet());
+
+        // Also test after forcing discrete markers to be evaluated
+        left.isDiscreteSet();
+        right.isDiscreteSet();
+        SortedRangeSet actualEvaluated = left.subtractRanges(right);
+        assertThat(actualEvaluated).as(description).isEqualTo(expected);
+        assertThat(actualEvaluated.isDiscreteSet()).as(description).isEqualTo(expected.isDiscreteSet());
+
+        if (left.isDiscreteSet() && right.isDiscreteSet()) {
+            assertThat(left.linearDiscreteSetSubtract(right)).as(description).isEqualTo(expected);
+            assertThat(left.binarySearchDiscreteSetSubtract(right)).as(description).isEqualTo(expected);
+        }
+        if (left.getDiscreteSetMarker() != DISCRETE && !left.isNone() && !right.isNone()) {
+            assertThat(left.rangeSetSubtract(right)).as(description).isEqualTo(expected);
+        }
+    }
+
+    private static SortedRangeSet randomBigintRangeSet(Random random)
+    {
+        int kind = random.nextInt(5);
+        if (kind == 0) {
+            return SortedRangeSet.none(BIGINT);
+        }
+        if (kind == 1) {
+            return SortedRangeSet.all(BIGINT);
+        }
+        if (kind == 2) {
+            int count = 1 + random.nextInt(15);
+            List<Long> values = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                values.add((long) (random.nextInt(41) - 20));
+            }
+            return SortedRangeSet.of(BIGINT, values);
+        }
+        int rangeCount = 1 + random.nextInt(6);
+        List<Range> ranges = new ArrayList<>(rangeCount);
+        for (int i = 0; i < rangeCount; i++) {
+            int rangeKind = random.nextInt(6);
+            long first = random.nextInt(41) - 20L;
+            long second = random.nextInt(41) - 20L;
+            long low = min(first, second);
+            long high = max(first, second);
+            if (rangeKind == 0) {
+                ranges.add(random.nextBoolean() ? Range.lessThan(BIGINT, low) : Range.lessThanOrEqual(BIGINT, low));
+            }
+            else if (rangeKind == 1) {
+                ranges.add(random.nextBoolean() ? Range.greaterThan(BIGINT, low) : Range.greaterThanOrEqual(BIGINT, low));
+            }
+            else if (rangeKind == 2 || low == high) {
+                ranges.add(Range.equal(BIGINT, low));
+            }
+            else {
+                ranges.add(Range.range(BIGINT, low, random.nextBoolean(), high, random.nextBoolean()));
+            }
+        }
+        return SortedRangeSet.copyOf(BIGINT, ranges);
+    }
+
+    private static SortedRangeSet randomVarcharRangeSet(Random random)
+    {
+        int kind = random.nextInt(4);
+        if (kind == 0) {
+            return SortedRangeSet.none(VARCHAR);
+        }
+        if (kind == 1) {
+            int count = 1 + random.nextInt(12);
+            List<Slice> values = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                values.add(utf8Slice("v%02d".formatted(random.nextInt(25))));
+            }
+            return SortedRangeSet.of(VARCHAR, values);
+        }
+        int rangeCount = 1 + random.nextInt(5);
+        List<Range> ranges = new ArrayList<>(rangeCount);
+        for (int i = 0; i < rangeCount; i++) {
+            int first = random.nextInt(25);
+            int second = random.nextInt(25);
+            int low = min(first, second);
+            int high = max(first, second);
+            Slice lowValue = utf8Slice("v%02d".formatted(low));
+            Slice highValue = utf8Slice("v%02d".formatted(high));
+            if (low == high) {
+                ranges.add(Range.equal(VARCHAR, lowValue));
+            }
+            else if (random.nextInt(5) == 0) {
+                ranges.add(Range.lessThan(VARCHAR, lowValue));
+            }
+            else if (random.nextInt(5) == 0) {
+                ranges.add(Range.greaterThan(VARCHAR, highValue));
+            }
+            else {
+                ranges.add(Range.range(VARCHAR, lowValue, random.nextBoolean(), highValue, random.nextBoolean()));
+            }
+        }
+        return SortedRangeSet.copyOf(VARCHAR, ranges);
+    }
+
+    private static SortedRangeSet randomDoubleRangeSet(Random random)
+    {
+        double[] pool = {Double.NEGATIVE_INFINITY, -10.0, -1.0, -0.0, 0.0, 1.0, 2.5, 10.0, Double.POSITIVE_INFINITY};
+        int kind = random.nextInt(4);
+        if (kind == 0) {
+            return SortedRangeSet.none(DOUBLE);
+        }
+        if (kind == 1) {
+            int count = 1 + random.nextInt(8);
+            List<Double> values = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                values.add(pool[random.nextInt(pool.length)]);
+            }
+            return SortedRangeSet.of(DOUBLE, values);
+        }
+        int rangeCount = 1 + random.nextInt(4);
+        List<Range> ranges = new ArrayList<>(rangeCount);
+        for (int i = 0; i < rangeCount; i++) {
+            double first = pool[random.nextInt(pool.length)];
+            double second = pool[random.nextInt(pool.length)];
+            // Keep original order when two doubles compare equal so signed zero is preserved
+            double low = first <= second ? first : second;
+            double high = first <= second ? second : first;
+            if (low == high) {
+                ranges.add(Range.equal(DOUBLE, low));
+            }
+            else {
+                ranges.add(Range.range(DOUBLE, low, random.nextBoolean(), high, random.nextBoolean()));
+            }
+        }
+        return SortedRangeSet.copyOf(DOUBLE, ranges);
+    }
+
+    @Test
+    public void testJsonSerialization()
     {
         assertJsonRoundTrip(SortedRangeSet.all(BIGINT));
         assertJsonRoundTrip(SortedRangeSet.none(DOUBLE));
@@ -1102,7 +1520,6 @@ public class TestSortedRangeSet
     }
 
     private static void assertJsonRoundTrip(SortedRangeSet set)
-            throws Exception
     {
         JsonMapper mapper = createJsonMapper();
         assertThat(mapper.readValue(mapper.writeValueAsString(set), SortedRangeSet.class)).isEqualTo(set);
@@ -1146,7 +1563,7 @@ public class TestSortedRangeSet
     @Test
     public void testExpandRangesForDenseType()
     {
-        for (Type type : Arrays.asList(BIGINT, INTEGER, SMALLINT, TINYINT, createDecimalType(2))) {
+        for (Type type : Arrays.asList(BIGINT, INTEGER, SMALLINT, TINYINT, createDecimalType(2), DATE, TIMESTAMP_MICROS)) {
             assertThat(ValueSet.ofRanges(Range.equal(type, 1L))
                     .tryExpandRanges(0))
                     .isEqualTo(Optional.empty());
@@ -1253,6 +1670,78 @@ public class TestSortedRangeSet
                     .tryExpandRanges(3))
                     .isEqualTo(Optional.empty());
         }
+    }
+
+    @Test
+    public void testExpandRangesForTypesWithPrecisionStep()
+    {
+        assertExpandRangesWithStep(TIMESTAMP_SECONDS, MICROSECONDS_PER_SECOND, -9_223_372_036_854_000_000L, 9_223_372_036_854_000_000L);
+        assertExpandRangesWithStep(TIMESTAMP_MILLIS, MICROSECONDS_PER_MILLISECOND, -9_223_372_036_854_775_000L, 9_223_372_036_854_775_000L);
+        assertExpandRangesWithStep(TIME_SECONDS, PICOSECONDS_PER_SECOND, 0, 86_399_000_000_000_000L);
+        assertExpandRangesWithStep(TIME_MILLIS, PICOSECONDS_PER_MILLISECOND, 0, 86_399_999_000_000_000L);
+        assertExpandRangesWithStep(TIME_PICOS, 1, 0, 86_399_999_999_999_999L);
+    }
+
+    private static void assertExpandRangesWithStep(Type type, long step, long min, long max)
+    {
+        assertThat(ValueSet.ofRanges(Range.range(type, step, true, 4 * step, true))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.of(List.of(step, 2 * step, 3 * step, 4 * step)));
+        assertThat(ValueSet.ofRanges(Range.range(type, step, false, 4 * step, false))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.of(List.of(2 * step, 3 * step)));
+        assertThat(ValueSet.ofRanges(Range.range(type, step, true, 4 * step, true))
+                .tryExpandRanges(3))
+                .isEqualTo(Optional.empty());
+        assertThat(ValueSet.ofRanges(Range.lessThan(type, min + 3 * step))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.of(List.of(min, min + step, min + 2 * step)));
+        assertThat(ValueSet.ofRanges(Range.greaterThan(type, max - 3 * step))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.of(List.of(max - 2 * step, max - step, max)));
+    }
+
+    @Test
+    public void testExpandRangesAroundZero()
+    {
+        assertThat(ValueSet.ofRanges(Range.range(DATE, -4L, true, -1L, true))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.of(List.of(-4L, -3L, -2L, -1L)));
+        assertThat(ValueSet.ofRanges(Range.range(DATE, -2L, false, 2L, false))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.of(List.of(-1L, 0L, 1L)));
+        assertThat(ValueSet.ofRanges(Range.range(TIMESTAMP_MILLIS, -4_000L, true, -1_000L, true))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.of(List.of(-4_000L, -3_000L, -2_000L, -1_000L)));
+        assertThat(ValueSet.ofRanges(Range.range(TIMESTAMP_MILLIS, -2_000L, false, 2_000L, false))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.of(List.of(-1_000L, 0L, 1_000L)));
+    }
+
+    @Test
+    public void testExpandRangesWithOffGridBounds()
+    {
+        assertThat(ValueSet.ofRanges(Range.range(TIMESTAMP_MILLIS, 1_500L, true, 3_000L, true))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.empty());
+        assertThat(ValueSet.ofRanges(Range.range(TIMESTAMP_MILLIS, -3_000L, true, -1_500L, true))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.empty());
+        assertThat(ValueSet.ofRanges(Range.range(TIME_MILLIS, 1_000_000_000L, true, 2_500_000_000L, true))
+                .tryExpandRanges(10))
+                .isEqualTo(Optional.empty());
+    }
+
+    @Test
+    public void testExpandRangesBeyondLimit()
+    {
+        ValueSet twoRanges = ValueSet.ofRanges(Range.range(BIGINT, 1L, true, 3L, true), Range.range(BIGINT, 10L, false, 13L, false));
+        assertThat(twoRanges.tryExpandRanges(5)).hasValue(List.of(1L, 2L, 3L, 11L, 12L));
+        assertThat(twoRanges.tryExpandRanges(4)).isEmpty();
+
+        assertThat(ValueSet.ofRanges(Range.range(BIGINT, 0L, true, 1L << 40, true)).tryExpandRanges(Integer.MAX_VALUE)).isEmpty();
+        assertThat(ValueSet.ofRanges(Range.range(BIGINT, 0L, true, Long.MAX_VALUE, true)).tryExpandRanges(10)).isEmpty();
+        assertThat(ValueSet.all(BIGINT).tryExpandRanges(10)).isEmpty();
     }
 
     @Test

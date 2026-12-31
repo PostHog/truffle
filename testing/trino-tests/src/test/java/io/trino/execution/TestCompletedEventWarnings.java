@@ -14,24 +14,24 @@
 package io.trino.execution;
 
 import com.google.common.collect.ImmutableMap;
-import com.google.common.io.Closer;
 import io.trino.execution.EventsCollector.QueryEvents;
 import io.trino.execution.TestEventListenerPlugin.TestingEventListenerPlugin;
 import io.trino.execution.warnings.WarningCollectorConfig;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.TrinoWarning;
 import io.trino.spi.WarningCode;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingWarningCollector;
 import io.trino.testing.TestingWarningCollectorConfig;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
-import java.io.IOException;
 import java.util.List;
 import java.util.Set;
 
@@ -40,24 +40,23 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static org.assertj.core.api.Fail.fail;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD) // EventsAwaitingQueries is shared mutable state
+@SequentialMethods // EventsAwaitingQueries is shared mutable state
 public class TestCompletedEventWarnings
 {
     private static final int TEST_WARNINGS = 5;
 
     private final EventsCollector generatedEvents = new EventsCollector();
 
-    private Closer closer;
+    private UncheckedCloser closer;
     private EventsAwaitingQueries queries;
 
     @BeforeAll
     public void setUp()
             throws Exception
     {
-        closer = Closer.create();
+        closer = UncheckedCloser.create();
         QueryRunner queryRunner = DistributedQueryRunner.builder(TEST_SESSION)
                 .setExtraProperties(ImmutableMap.of("testing-warning-collector.preloaded-warnings", String.valueOf(TEST_WARNINGS)))
                 .setWorkerCount(0)
@@ -69,12 +68,18 @@ public class TestCompletedEventWarnings
 
     @AfterAll
     public void tearDown()
-            throws IOException
     {
         if (closer != null) {
             closer.close();
         }
         closer = null;
+    }
+
+    @AfterEach
+    public void assertNoDuplicateEvents()
+            throws InterruptedException
+    {
+        queries.assertNoDuplicateEvents();
     }
 
     @Test

@@ -22,10 +22,12 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.type.Type;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.Decision;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.DomainTranslator;
@@ -43,12 +45,20 @@ import java.util.function.Supplier;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
+import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createInSetDynamicFilterEvaluator;
+import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.boundsAware;
+import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.boundsAwareEvaluators;
+import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.rejectsPage;
 import static java.util.Objects.requireNonNull;
 
 public final class DynamicPageFilter
 {
+    // Past 4 ranges, the range checks cost more than letting the extra rows of the span reach the join
+    private static final int MAX_RANGE_TERMS = 4;
+
     private final Session session;
     private final IrExpressionOptimizer irExpressionOptimizer;
     private final DomainTranslator domainTranslator;
@@ -132,14 +142,23 @@ public final class DynamicPageFilter
                 .entrySet().stream()
                 .map(entry -> {
                     Symbol symbol = columnHandles.get(entry.getKey());
-                    Optional<Supplier<FilterEvaluator>> inSetEvaluator = createInSetEvaluator(compiler, charVarcharCoercion, symbol, entry.getValue());
+                    Domain collapsed = collapseConsecutiveValues(entry.getValue());
+                    Optional<Supplier<FilterEvaluator>> inSetEvaluator = createInSetEvaluator(compiler, charVarcharCoercion, symbol, collapsed);
+                    Domain domain;
+                    Optional<Supplier<FilterEvaluator>> evaluator;
                     if (inSetEvaluator.isPresent()) {
-                        return inSetEvaluator;
+                        domain = collapsed;
+                        evaluator = inSetEvaluator;
                     }
-                    Expression expression = domainTranslator.toPredicate(getCharVarcharCoercion(session), entry.getValue(), symbol.toSymbolReference());
-                    // Run the expression derived from TupleDomain through IR optimizer to simplify predicates. E.g. SimplifyContinuousInValues
-                    expression = irExpressionOptimizer.process(expression, session, symbolAllocator, ImmutableMap.of()).orElse(expression);
-                    return createColumnarFilterEvaluator(charVarcharCoercion, expression, sourceLayout, compiler, filterReorderingEnabled, true);
+                    else {
+                        domain = rangeTermCount(collapsed) > MAX_RANGE_TERMS ? collapsed.simplify(1) : collapsed;
+                        Expression expression = domainTranslator.toPredicate(getCharVarcharCoercion(session), domain, symbol.toSymbolReference());
+                        // Run the expression derived from TupleDomain through IR optimizer to simplify predicates. E.g. SimplifyContinuousInValues
+                        expression = irExpressionOptimizer.process(expression, session, symbolAllocator, ImmutableMap.of()).orElse(expression);
+                        evaluator = createColumnarFilterEvaluator(charVarcharCoercion, expression, sourceLayout, compiler, filterReorderingEnabled, true);
+                    }
+                    int channel = sourceLayout.get(symbol);
+                    return evaluator.map(delegate -> boundsAware(channel, domain, delegate));
                 })
                 .filter(Optional::isPresent)
                 .map(Optional::get)
@@ -153,6 +172,21 @@ public final class DynamicPageFilter
         };
     }
 
+    // Single values share one in-list, while every other range is its own OR term
+    private static long rangeTermCount(Domain domain)
+    {
+        ValueSet values = domain.getValues();
+        if (values instanceof FloatingPointValueSet floatingPoint) {
+            values = floatingPoint.getOrderedValues();
+        }
+        if (!(values instanceof SortedRangeSet sortedRangeSet)) {
+            return 0;
+        }
+        return sortedRangeSet.getOrderedRanges().stream()
+                .filter(range -> !range.isSingleValue())
+                .count();
+    }
+
     // Builds the filter from the values of a discrete set of non-null values, which is what an equi-join produces
     // and which the IR optimizer only changes when they are continuous.
     private Optional<Supplier<FilterEvaluator>> createInSetEvaluator(ColumnarFilterCompiler compiler, CharVarcharCoercion charVarcharCoercion, Symbol symbol, Domain domain)
@@ -162,45 +196,40 @@ public final class DynamicPageFilter
         }
         List<Object> discreteValues = values.getDiscreteSet();
         // a single value is translated to a comparison
-        if (discreteValues.size() < 2 || isContinuousRange(values.getType(), discreteValues)) {
+        if (discreteValues.size() < 2) {
             return Optional.empty();
         }
         return createInSetDynamicFilterEvaluator(charVarcharCoercion, compiler, symbol.toSymbolReference(), discreteValues, sourceLayout);
-    }
-
-    // Whether the values may be simplified by SimplifyContinuousInValues to a range, which is any set of consecutive
-    // values of a type represented as long
-    private static boolean isContinuousRange(Type type, List<Object> distinctValues)
-    {
-        if (type.getJavaType() != long.class) {
-            return false;
-        }
-        long min = Long.MAX_VALUE;
-        long max = Long.MIN_VALUE;
-        for (Object value : distinctValues) {
-            long longValue = (long) value;
-            min = Math.min(min, longValue);
-            max = Math.max(max, longValue);
-        }
-        return max - min == distinctValues.size() - 1;
     }
 
     static final class DynamicFilterEvaluator
             implements FilterEvaluator
     {
         private final FilterEvaluator[] subFilterEvaluators;
+        private final PageBoundsFilterEvaluator[] boundsAwareEvaluators;
         private final EffectiveFilterProfiler profiler;
 
         private DynamicFilterEvaluator(FilterEvaluator[] subFilterEvaluators, double selectivityThreshold)
         {
             this.subFilterEvaluators = subFilterEvaluators;
+            this.boundsAwareEvaluators = boundsAwareEvaluators(subFilterEvaluators);
             this.profiler = new EffectiveFilterProfiler(selectivityThreshold, subFilterEvaluators.length);
         }
 
         @Override
         public SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
         {
+            if (activePositions.isEmpty()) {
+                return new SelectionResult(activePositions, 0);
+            }
             long filterTimeNanos = 0;
+            if (boundsAwareEvaluators.length > 0) {
+                long start = System.nanoTime();
+                if (rejectsPage(boundsAwareEvaluators, page)) {
+                    return new SelectionResult(positionsRange(0, 0), System.nanoTime() - start);
+                }
+                filterTimeNanos = System.nanoTime() - start;
+            }
             for (int filterIndex = 0; filterIndex < subFilterEvaluators.length; filterIndex++) {
                 if (!profiler.isFilterEffective(filterIndex)) {
                     continue;
@@ -209,6 +238,16 @@ public final class DynamicPageFilter
                     break;
                 }
                 FilterEvaluator evaluator = subFilterEvaluators[filterIndex];
+                if (evaluator instanceof PageBoundsFilterEvaluator boundsEvaluator) {
+                    // Pages decided by bounds do not feed the profiler, so accepted pages on sorted data
+                    // cannot disable filtering for straddling pages
+                    long start = System.nanoTime();
+                    Decision decision = boundsEvaluator.decide(page);
+                    filterTimeNanos += System.nanoTime() - start;
+                    if (decision == Decision.SELECT_ALL) {
+                        continue;
+                    }
+                }
                 SelectionResult result = evaluator.evaluate(session, activePositions, page);
                 profiler.recordSelectivity(activePositions, result.selectedPositions(), filterIndex);
                 filterTimeNanos += result.filterTimeNanos();

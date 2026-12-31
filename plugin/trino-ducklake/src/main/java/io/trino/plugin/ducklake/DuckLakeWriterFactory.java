@@ -105,6 +105,8 @@ public class DuckLakeWriterFactory
                     .setMaxPageValueCount(getParquetWriterPageValueCount(session))
                     .setMaxBlockSize(getParquetWriterBlockSize(session))
                     .setBatchSize(getParquetWriterBatchSize(session))
+                    .setMaxDictionaryPageSize(parquetWriterConfig.getDictionaryPageSize())
+                    .setPageIndexEnabled(parquetWriterConfig.isPageIndexEnabled())
                     .build();
             return new ParquetFileWriter(
                     outputFile,

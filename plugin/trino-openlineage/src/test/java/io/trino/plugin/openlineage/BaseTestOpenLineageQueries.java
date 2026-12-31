@@ -18,10 +18,9 @@ import io.airlift.units.Duration;
 import io.trino.SessionRepresentation;
 import io.trino.spi.resourcegroups.QueryType;
 import io.trino.testing.AbstractTestQueryFramework;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.net.URI;
 import java.util.Locale;
@@ -34,7 +33,7 @@ import static java.util.Objects.requireNonNull;
  * - TestOpenLineageEventsFromQueries requires sequential execution to properly reset memory listener
  * - TestOpenLineageEventListenerMarquezIntegration multiple parallel tests are flaky, as they increase wait time for marquez to register events
  */
-@Execution(ExecutionMode.SAME_THREAD)
+@SequentialMethods
 public abstract class BaseTestOpenLineageQueries
         extends AbstractTestQueryFramework
 {
@@ -71,7 +70,7 @@ public abstract class BaseTestOpenLineageQueries
         }
     }
 
-    public abstract void assertCreateTableAsSelectFromTable(
+    protected abstract void assertCreateTableAsSelectFromTable(
             String queryId,
             String query,
             String fullTableName,
@@ -122,7 +121,7 @@ public abstract class BaseTestOpenLineageQueries
         }
     }
 
-    public abstract void assertCreateTableAsSelectFromView(
+    protected abstract void assertCreateTableAsSelectFromView(
             String createViewQueryId,
             String createViewQuery,
             String createTableQueryId,
@@ -163,7 +162,7 @@ public abstract class BaseTestOpenLineageQueries
         assertEventually(TIMEOUT, () -> assertCreateTableWithJoin(createTableQueryId, createTableWithJoinQuery, this.getSession().toSessionRepresentation()));
     }
 
-    abstract void assertCreateTableWithJoin(String createTableQueryId, String createTableQuery, SessionRepresentation session)
+    protected abstract void assertCreateTableWithJoin(String createTableQueryId, String createTableQuery, SessionRepresentation session)
             throws Exception;
 
     @Test
@@ -237,7 +236,7 @@ public abstract class BaseTestOpenLineageQueries
         assertEventually(TIMEOUT, () -> assertCreateTableWithCTE(createTableQueryId, createTableWithCTEQuery, this.getSession().toSessionRepresentation()));
     }
 
-    abstract void assertCreateTableWithCTE(String createTableQueryId, String createTableQuery, SessionRepresentation session)
+    protected abstract void assertCreateTableWithCTE(String createTableQueryId, String createTableQuery, SessionRepresentation session)
             throws Exception;
 
     @Test
@@ -280,7 +279,7 @@ public abstract class BaseTestOpenLineageQueries
         assertEventually(TIMEOUT, () -> assertCreateTableWithSubquery(createTableQueryId, createTableWithSubqueryQuery, this.getSession().toSessionRepresentation()));
     }
 
-    abstract void assertCreateTableWithSubquery(String createTableQueryId, String createTableQuery, SessionRepresentation session)
+    protected abstract void assertCreateTableWithSubquery(String createTableQueryId, String createTableQuery, SessionRepresentation session)
             throws Exception;
 
     @Test
@@ -327,7 +326,7 @@ public abstract class BaseTestOpenLineageQueries
         }
     }
 
-    abstract void assertCreateTableWithUnion(String createTableQueryId, String createTableQuery, String fullTableName, SessionRepresentation session)
+    protected abstract void assertCreateTableWithUnion(String createTableQueryId, String createTableQuery, String fullTableName, SessionRepresentation session)
             throws Exception;
 
     @Test
@@ -363,7 +362,7 @@ public abstract class BaseTestOpenLineageQueries
                 this.getSession().toSessionRepresentation()));
     }
 
-    abstract void assertInsertIntoTable(
+    protected abstract void assertInsertIntoTable(
             String createTableQueryId,
             String createTableQuery,
             String insertQueryId,
@@ -430,7 +429,7 @@ public abstract class BaseTestOpenLineageQueries
                 this.getSession().toSessionRepresentation()));
     }
 
-    abstract void assertDeleteFromTable(
+    protected abstract void assertDeleteFromTable(
             String createSchemaQueryId,
             String createSchemaQuery,
             String createTableQueryId,
@@ -504,7 +503,7 @@ public abstract class BaseTestOpenLineageQueries
                 this.getSession().toSessionRepresentation()));
     }
 
-    abstract void assertMergeIntoTable(
+    protected abstract void assertMergeIntoTable(
             String createSchemaQueryId,
             String createSchemaQuery,
             String createTableQueryId,

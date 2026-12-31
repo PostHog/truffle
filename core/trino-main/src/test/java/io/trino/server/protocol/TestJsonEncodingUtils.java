@@ -14,8 +14,9 @@
 package io.trino.server.protocol;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableList;
+import io.airlift.json.JsonMapperProvider;
+import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.client.ClientCapabilities;
 import io.trino.client.CloseableIterator;
@@ -25,39 +26,66 @@ import io.trino.client.QueryDataDecoder;
 import io.trino.client.Row;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.client.spooling.encoding.JsonQueryDataDecoder;
+import io.trino.json.JsonItems;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
+import io.trino.server.protocol.spooling.ServerQueryDataJacksonModule;
 import io.trino.server.protocol.spooling.encoding.JsonQueryDataEncoder;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.AbstractIntType;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimeWithTimeZone;
+import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.SqlTime;
+import io.trino.spi.type.SqlTimeWithTimeZone;
+import io.trino.spi.type.SqlTimestamp;
+import io.trino.spi.type.SqlTimestampWithTimeZone;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimeWithTimeZoneType;
+import io.trino.spi.type.TimeZoneKey;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.UuidType;
 import io.trino.spi.variant.Variant;
 import io.trino.type.LongInterval;
 import org.junit.jupiter.api.Test;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.math.BigInteger;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.math.LongMath.pow;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createBlockOfReals;
@@ -69,23 +97,34 @@ import static io.trino.block.BlockAssertions.createSmallintsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.block.BlockAssertions.createTinyintsBlock;
 import static io.trino.block.BlockAssertions.createTypedLongsBlock;
+import static io.trino.server.protocol.JsonEncodingUtils.createTypeEncoder;
 import static io.trino.server.protocol.ProtocolUtil.createColumn;
 import static io.trino.server.protocol.TestJsonEncodingUtils.TypedColumn.typed;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.IntervalField.DAY;
 import static io.trino.spi.type.IntervalField.SECOND;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_DAY;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_SECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
+import static io.trino.type.IpAddressType.IPADDRESS;
+import static io.trino.type.JsonType.JSON;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Collections.singletonList;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -93,9 +132,196 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestJsonEncodingUtils
 {
+    private static final JsonMapper SERVER_MAPPER = new JsonMapperProvider()
+            .withModules(Set.of(new ServerQueryDataJacksonModule()))
+            .get();
+
     protected QueryDataEncoder createEncoder(Session session, List<OutputColumn> columns)
     {
-        return new JsonQueryDataEncoder.Factory(new JsonMapper()).create(session, columns);
+        return new JsonQueryDataEncoder.Factory(SERVER_MAPPER).create(session, columns);
+    }
+
+    @Test
+    public void testInvalidSpecializedValues()
+            throws IOException
+    {
+        assertThat(JsonEncodingUtils.class.desiredAssertionStatus()).isTrue();
+        assertInvalidSpecializedValue(DecimalType.createDecimalType(1, 0), 10L);
+        assertInvalidSpecializedValue(DecimalType.createDecimalType(19, 0), Int128.valueOf("10000000000000000000"));
+        assertInvalidSpecializedValue(TimeType.createTimeType(3), 1L);
+        assertInvalidSpecializedValue(TimeType.createTimeType(12), -1L);
+        assertInvalidSpecializedValue(TimeWithTimeZoneType.createTimeWithTimeZoneType(3), packTimeWithTimeZone(1, 0));
+        assertInvalidSpecializedValue(TimeWithTimeZoneType.createTimeWithTimeZoneType(12), new LongTimeWithTimeZone(PICOSECONDS_PER_DAY, 0));
+        assertInvalidSpecializedValue(TimestampType.createTimestampType(3), 1L);
+        assertInvalidSpecializedValue(TimestampType.createTimestampType(9), new LongTimestamp(0, 1));
+        assertInvalidSpecializedValue(TimestampWithTimeZoneType.createTimestampWithTimeZoneType(0), packDateTimeWithZone(1, TimeZoneKey.UTC_KEY));
+        assertInvalidSpecializedValue(TimestampWithTimeZoneType.createTimestampWithTimeZoneType(6), LongTimestampWithTimeZone.fromEpochMillisAndFraction(0, 1, TimeZoneKey.UTC_KEY));
+    }
+
+    private static void assertInvalidSpecializedValue(Type type, Object value)
+            throws IOException
+    {
+        BlockBuilder builder = type.createBlockBuilder(null, 1);
+        writeNativeValue(type, builder, value);
+        Block block = builder.build();
+        for (boolean parametric : List.of(false, true)) {
+            try (JsonGenerator generator = SERVER_MAPPER.createGenerator(new ByteArrayOutputStream())) {
+                assertThatThrownBy(() -> createTypeEncoder(type, parametric, true, true, true).encode(generator, block, 0))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+        }
+    }
+
+    @Test
+    public void testDecimalSerialization()
+            throws IOException
+    {
+        for (int precision : new int[] {1, 18, 19, 38}) {
+            for (int scale : new int[] {0, precision / 2, precision}) {
+                DecimalType type = DecimalType.createDecimalType(precision, scale);
+                String max = "9".repeat(precision);
+                BlockBuilder builder = type.createBlockBuilder(null, 4);
+                List<String> values = new ArrayList<>(List.of("0", "1", "-1", max, "-" + max));
+                Random random = new Random(0);
+                for (int i = 0; i < 50; i++) {
+                    BigInteger value = new BigInteger(127, random).mod(BigInteger.TEN.pow(precision));
+                    values.add(value.toString());
+                    values.add(value.negate().toString());
+                }
+                for (String value : values) {
+                    if (type.isShort()) {
+                        type.writeLong(builder, Long.parseLong(value));
+                    }
+                    else {
+                        type.writeObject(builder, Int128.valueOf(value));
+                    }
+                }
+                builder.appendNull();
+                assertSpecializedEncoding(type, builder.build());
+            }
+        }
+    }
+
+    @Test
+    public void testDateSerialization()
+            throws IOException
+    {
+        assertSpecializedEncoding(DATE, createTypedLongsBlock(DATE, null, -2147483648L, -719529L, -1L, 0L, 1L, 2932897L, 2147483647L));
+    }
+
+    @Test
+    public void testTemporalSerialization()
+            throws IOException
+    {
+        for (int precision = 0; precision <= 12; precision++) {
+            long unit = pow(10, 12 - precision);
+            TimeType timeType = TimeType.createTimeType(precision);
+            TimeWithTimeZoneType timeWithTimeZoneType = TimeWithTimeZoneType.createTimeWithTimeZoneType(precision);
+            TimestampType timestampType = TimestampType.createTimestampType(precision);
+            TimestampWithTimeZoneType timestampWithTimeZoneType = TimestampWithTimeZoneType.createTimestampWithTimeZoneType(precision);
+            BlockBuilder times = timeType.createBlockBuilder(null, 20);
+            BlockBuilder timesWithTimeZone = timeWithTimeZoneType.createBlockBuilder(null, 100);
+            BlockBuilder timestamps = timestampType.createBlockBuilder(null, 20);
+            BlockBuilder timestampsWithTimeZone = timestampWithTimeZoneType.createBlockBuilder(null, 100);
+            for (long picos : new long[] {0, 1, 499_999_999, 500_000_000, 999_999_999, 999_999_999_999L, PICOSECONDS_PER_DAY - 1}) {
+                picos = (picos / unit) * unit;
+                timeType.writeLong(times, picos);
+                for (int offset : new int[] {-840, -345, 0, 345, 840}) {
+                    if (timeWithTimeZoneType.isShort()) {
+                        timeWithTimeZoneType.writeLong(timesWithTimeZone, packTimeWithTimeZone(picos / 1000, offset));
+                    }
+                    else {
+                        timeWithTimeZoneType.writeObject(timesWithTimeZone, new LongTimeWithTimeZone(picos, offset));
+                    }
+                }
+            }
+            for (long seconds : new long[] {-377736739200L, -86401, -1, 0, 1, 1711846799, 253402300800L}) {
+                for (long fraction : new long[] {0, 499_999_999, 500_000_000, PICOSECONDS_PER_SECOND - 1}) {
+                    fraction = (fraction / unit) * unit;
+                    long epochMicros = seconds * 1_000_000 + fraction / 1_000_000;
+                    if (timestampType.isShort()) {
+                        timestampType.writeLong(timestamps, epochMicros);
+                    }
+                    else {
+                        timestampType.writeObject(timestamps, new LongTimestamp(epochMicros, (int) (fraction % 1_000_000)));
+                    }
+                    for (String zone : List.of("UTC", "Europe/Warsaw", "America/Los_Angeles", "+05:45")) {
+                        TimeZoneKey zoneKey = TimeZoneKey.getTimeZoneKey(zone);
+                        long epochMillis = seconds * 1000 + fraction / 1_000_000_000;
+                        if (timestampWithTimeZoneType.isShort()) {
+                            timestampWithTimeZoneType.writeLong(timestampsWithTimeZone, packDateTimeWithZone(epochMillis, zoneKey));
+                        }
+                        else {
+                            timestampWithTimeZoneType.writeObject(timestampsWithTimeZone, LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, (int) (fraction % 1_000_000_000), zoneKey));
+                        }
+                    }
+                }
+            }
+            times.appendNull();
+            timesWithTimeZone.appendNull();
+            timestamps.appendNull();
+            timestampsWithTimeZone.appendNull();
+            assertSpecializedEncoding(timeType, times.build());
+            assertSpecializedEncoding(timeWithTimeZoneType, timesWithTimeZone.build());
+            assertSpecializedEncoding(timestampType, timestamps.build());
+            assertSpecializedEncoding(timestampWithTimeZoneType, timestampsWithTimeZone.build());
+        }
+    }
+
+    private void assertSpecializedEncoding(Type type, Block block)
+            throws IOException
+    {
+        int dictionarySize = block.getPositionCount();
+        int[] positions = new int[dictionarySize];
+        for (int i = 0; i < positions.length; i++) {
+            positions[i] = positions.length - i - 1;
+        }
+        // Repeated IDs (4x dictionary size + nonzero region offset) ensure the cached dictionary writer is exercised
+        int regionOffset = 3;
+        int cachedLength = dictionarySize * 4;
+        int[] repeatedIds = new int[cachedLength + regionOffset];
+        for (int i = 0; i < repeatedIds.length; i++) {
+            repeatedIds[i] = (repeatedIds.length - i - 1) % dictionarySize;
+        }
+        Block cachedDictRegion = DictionaryBlock.create(repeatedIds.length, block, repeatedIds).getRegion(regionOffset, cachedLength);
+        for (Block input : List.of(
+                block,
+                DictionaryBlock.create(positions.length, block, positions),
+                cachedDictRegion,
+                RunLengthEncodedBlock.create(block.getSingleValueBlock(0), 5),
+                RunLengthEncodedBlock.create(block.getSingleValueBlock(block.getPositionCount() - 1), 5))) {
+            for (boolean parametric : List.of(false, true)) {
+                Session session = sessionWithoutCapability(ClientCapabilities.PARAMETRIC_DATETIME);
+                if (parametric) {
+                    session = sessionWithCapability(ClientCapabilities.PARAMETRIC_DATETIME);
+                }
+                List<List<Object>> expected = new ArrayList<>();
+                for (int position = 0; position < input.getPositionCount(); position++) {
+                    Object value = type.getObjectValue(input, position);
+                    if (!parametric) {
+                        value = switch (value) {
+                            case SqlTime time -> time.roundTo(3);
+                            case SqlTimeWithTimeZone time -> time.roundTo(3);
+                            case SqlTimestamp timestamp -> timestamp.roundTo(3);
+                            case SqlTimestampWithTimeZone timestamp -> timestamp.roundTo(3);
+                            case null, default -> value;
+                        };
+                    }
+                    expected.add(singletonList(value == null ? null : value.toString()));
+                }
+                ByteArrayOutputStream output = new ByteArrayOutputStream();
+                QueryDataEncoder encoder = newEncoder(session, List.of(typed("value", type)));
+                try {
+                    encoder.encodeTo(output, List.of(new Page(input)));
+                }
+                finally {
+                    encoder.close();
+                }
+                assertThat(output.toString(UTF_8))
+                        .describedAs("%s, parametric=%s, block=%s", type, parametric, input.getClass().getSimpleName())
+                        .isEqualTo(SERVER_MAPPER.writeValueAsString(expected));
+            }
+        }
     }
 
     @Test
@@ -797,7 +1023,7 @@ public class TestJsonEncodingUtils
         Page page = page(blockBuilder.build());
 
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        QueryDataEncoder encoder = new JsonQueryDataEncoder.Factory(new JsonMapper())
+        QueryDataEncoder encoder = new JsonQueryDataEncoder.Factory(SERVER_MAPPER)
                 .create(TEST_SESSION, ImmutableList.of(new OutputColumn(0, "custom", customType)));
 
         encoder.encodeTo(output, List.of(page));
@@ -985,12 +1211,6 @@ public class TestJsonEncodingUtils
         }
 
         @Override
-        public String getDisplayName()
-        {
-            return "custom";
-        }
-
-        @Override
         public Object getObjectValue(Block block, int position)
         {
             if (block.isNull(position)) {
@@ -1000,7 +1220,7 @@ public class TestJsonEncodingUtils
         }
     }
 
-    private record Custom(@JsonProperty("value") int value) {}
+    public record Custom(@JsonProperty("value") int value) {}
 
     static <K, V> Entry<K, V> entry(K key, V value)
     {
@@ -1142,7 +1362,7 @@ public class TestJsonEncodingUtils
                 .hasMessage("Interval map keys collide at millisecond precision; use a client supporting PARAMETRIC_INTERVAL");
 
         AtomicReference<TrinoException> failure = new AtomicReference<>();
-        try (var generator = new JsonMapper().getFactory().createGenerator(new ByteArrayOutputStream())) {
+        try (var generator = SERVER_MAPPER.createGenerator(new ByteArrayOutputStream())) {
             JsonEncodingUtils.writePagesToJsonGenerator(
                     failure::set,
                     generator,
@@ -1152,5 +1372,292 @@ public class TestJsonEncodingUtils
         }
         assertThat(failure.get()).hasMessage("Interval map keys collide at millisecond precision; use a client supporting PARAMETRIC_INTERVAL");
         assertThat(failure.get().getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode());
+    }
+
+    @Test
+    public void testUuidSerialization()
+            throws IOException
+    {
+        UUID nilUuid = new UUID(0L, 0L);
+        UUID maxUuid = new UUID(-1L, -1L);
+        UUID sample1 = UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
+        UUID sample2 = UUID.fromString("deadbeef-0123-4567-89ab-cdef01234567");
+
+        BlockBuilder builder = UuidType.UUID.createBlockBuilder(null, 5);
+        UuidType.UUID.writeSlice(builder, javaUuidToTrinoUuid(nilUuid));
+        UuidType.UUID.writeSlice(builder, javaUuidToTrinoUuid(maxUuid));
+        UuidType.UUID.writeSlice(builder, javaUuidToTrinoUuid(sample1));
+        UuidType.UUID.writeSlice(builder, javaUuidToTrinoUuid(sample2));
+        builder.appendNull();
+        Block block = builder.build();
+
+        assertSpecializedEncoding(UuidType.UUID, block);
+
+        // Dictionary with positionCount >= 4 * dictionarySize (exercises cached dictionary writer)
+        int[] ids = new int[] {0, 2, 4, 1, 3, 2, 0, 4, 3, 1, 0, 2, 4, 1, 3, 2, 0, 4, 3, 1};
+        Block dictBlock = DictionaryBlock.create(ids.length, block, ids);
+        String expectedHalf = "[\"" + nilUuid + "\"],[\"" + sample1 + "\"],[null],[\"" + maxUuid + "\"],[\"" + sample2 + "\"],[\"" + sample1 + "\"],[\"" + nilUuid + "\"],[null],[\"" + sample2 + "\"],[\"" + maxUuid + "\"]";
+        assertEncoding(
+                TEST_SESSION,
+                List.of(typed("col0", UuidType.UUID)),
+                page(dictBlock),
+                "[" + expectedHalf + "," + expectedHalf + "]");
+    }
+
+    @Test
+    public void testVarbinarySerializationSizesAndCaching()
+            throws IOException
+    {
+        Random random = new Random(1337);
+        int[] lengths = {0, 1, 2, 3, 4, 5, 31, 32, 33, 128, 3072, 3073, 8192};
+        BlockBuilder builder = VARBINARY.createBlockBuilder(null, lengths.length + 1);
+        List<byte[]> expectedBytes = new ArrayList<>();
+        StringBuilder expectedJson = new StringBuilder("[");
+        for (int len : lengths) {
+            byte[] data = new byte[len];
+            random.nextBytes(data);
+            expectedBytes.add(data);
+            VARBINARY.writeSlice(builder, Slices.wrappedBuffer(data));
+            expectedJson.append("[\"").append(Base64.getEncoder().encodeToString(data)).append("\"],");
+        }
+        builder.appendNull();
+        expectedBytes.add(null);
+        expectedJson.append("[null]]");
+
+        Block block = builder.build();
+        List<TypedColumn> columns = List.of(typed("col0", VARBINARY));
+        List<List<Object>> rows = roundTrip(columns, page(block), expectedJson.toString());
+        assertThat(rows).hasSize(expectedBytes.size());
+        for (int i = 0; i < expectedBytes.size(); i++) {
+            assertThat(rows.get(i).getFirst()).isEqualTo(expectedBytes.get(i));
+        }
+
+        // Dictionary with repeated IDs (>= 4x dictionary size) + nonzero region offset exercises cached dictionary writer
+        int dictSize = block.getPositionCount();
+        int regionOffset = 2;
+        int regionLength = dictSize * 4;
+        int[] ids = new int[regionLength + regionOffset];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = (i * 5 + 1) % dictSize;
+        }
+        Block dictRegion = DictionaryBlock.create(ids.length, block, ids).getRegion(regionOffset, regionLength);
+        ByteArrayOutputStream dictOut = new ByteArrayOutputStream();
+        newEncoder(TEST_SESSION, columns).encodeTo(dictOut, List.of(page(dictRegion)));
+        List<List<Object>> dictRows = parseJson(columns, dictOut.toByteArray());
+        assertThat(dictRows).hasSize(regionLength);
+        for (int i = 0; i < regionLength; i++) {
+            assertThat(dictRows.get(i).getFirst()).isEqualTo(expectedBytes.get(ids[i + regionOffset]));
+        }
+    }
+
+    @Test
+    public void testDictionaryCacheDoesNotLeakAcrossPages()
+            throws IOException
+    {
+        BlockBuilder dict1 = VARCHAR.createBlockBuilder(null, 2);
+        VARCHAR.writeSlice(dict1, utf8Slice("page1-a"));
+        VARCHAR.writeSlice(dict1, utf8Slice("page1-b"));
+
+        BlockBuilder dict2 = VARCHAR.createBlockBuilder(null, 2);
+        VARCHAR.writeSlice(dict2, utf8Slice("page2-x"));
+        VARCHAR.writeSlice(dict2, utf8Slice("page2-y"));
+
+        int[] ids = {0, 1, 0, 1, 0, 1, 0, 1};
+        Page page1 = page(DictionaryBlock.create(ids.length, dict1.build(), ids));
+        Page page2 = page(DictionaryBlock.create(ids.length, dict2.build(), ids));
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        newEncoder(TEST_SESSION, List.of(typed("col0", VARCHAR))).encodeTo(out, List.of(page1, page2));
+        assertThat(out.toString(UTF_8))
+                .isEqualTo("[[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],"
+                        + "[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"]]");
+    }
+
+    @Test
+    public void testJsonRawAndTypedSerialization()
+            throws IOException
+    {
+        BlockBuilder builder = JSON.createBlockBuilder(null, 6);
+        JSON.writeSlice(builder, utf8Slice("{\"a\":1,\"b\":\"hello\"}"));
+        JSON.writeObject(builder, JsonItems.fromText(utf8Slice("{\"typed\":true,\"arr\":[1,2,3],\"dec\":12.30}")));
+        JSON.writeSlice(builder, utf8Slice("null"));
+        JSON.writeSlice(builder, utf8Slice("\"quoted\\\"text\""));
+        builder.appendNull();
+        Block block = builder.build();
+
+        List<TypedColumn> columns = List.of(typed("col0", JSON));
+        String expected = "[[\"{\\\"a\\\":1,\\\"b\\\":\\\"hello\\\"}\"],[\"{\\\"typed\\\":true,\\\"arr\\\":[1,2,3],\\\"dec\\\":12.30}\"],[\"null\"],[\"\\\"quoted\\\\\\\"text\\\"\"],[null]]";
+        assertEncoding(TEST_SESSION, columns, page(block), expected);
+
+        // Region + Dictionary + RLE on JsonBlock
+        Block region = block.getRegion(1, 3);
+        assertEncoding(
+                TEST_SESSION,
+                columns,
+                page(region),
+                "[[\"{\\\"typed\\\":true,\\\"arr\\\":[1,2,3],\\\"dec\\\":12.30}\"],[\"null\"],[\"\\\"quoted\\\\\\\"text\\\"\"]]");
+
+        Block rle = RunLengthEncodedBlock.create(block.getSingleValueBlock(1), 4);
+        assertEncoding(
+                TEST_SESSION,
+                columns,
+                page(rle),
+                "[[\"{\\\"typed\\\":true,\\\"arr\\\":[1,2,3],\\\"dec\\\":12.30}\"],[\"{\\\"typed\\\":true,\\\"arr\\\":[1,2,3],\\\"dec\\\":12.30}\"],[\"{\\\"typed\\\":true,\\\"arr\\\":[1,2,3],\\\"dec\\\":12.30}\"],[\"{\\\"typed\\\":true,\\\"arr\\\":[1,2,3],\\\"dec\\\":12.30}\"]]");
+    }
+
+    @Test
+    public void testIpAddressSerialization()
+            throws IOException
+    {
+        BlockBuilder builder = IPADDRESS.createBlockBuilder(null, 3);
+        // IPv4-mapped IPv6 address for 192.168.1.1
+        byte[] ipv4 = new byte[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xFF, (byte) 0xFF, (byte) 192, (byte) 168, 1, 1};
+        byte[] ipv6 = new byte[] {0x20, 0x01, 0x0D, (byte) 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        IPADDRESS.writeSlice(builder, Slices.wrappedBuffer(ipv4));
+        IPADDRESS.writeSlice(builder, Slices.wrappedBuffer(ipv6));
+        builder.appendNull();
+
+        assertEncoding(
+                TEST_SESSION,
+                List.of(typed("col0", IPADDRESS)),
+                page(builder.build()),
+                "[[\"192.168.1.1\"],[\"2001:db8::1\"],[null]]");
+    }
+
+    @Test
+    public void testCharUtf8PaddingSerialization()
+            throws IOException
+    {
+        CharType charType = CharType.createCharType(6);
+        List<TypedColumn> columns = List.of(typed("col0", charType));
+        Page page = page(createCharsBlock(charType, List.of("żółć", "🦃a", "123456", "")));
+        assertThat(roundTrip(columns, page, "[[\"żółć  \"],[\"🦃a    \"],[\"123456\"],[\"      \"]]"))
+                .isEqualTo(column("żółć  ", "🦃a    ", "123456", "      "));
+    }
+
+    @Test
+    public void testSpecializedMapKeysAndRegions()
+            throws IOException
+    {
+        // VARCHAR keys (including empty, UTF-8, escaped quotes)
+        MapType varcharMapType = new MapType(VARCHAR, BIGINT, new TypeOperators());
+        MapBlockBuilder varcharMapBuilder = varcharMapType.createBlockBuilder(null, 3);
+        varcharMapBuilder.buildEntry((k, v) -> {
+            VARCHAR.writeSlice(k, utf8Slice(""));
+            BIGINT.writeLong(v, 1);
+            VARCHAR.writeSlice(k, utf8Slice("a\"b"));
+            v.appendNull();
+            VARCHAR.writeSlice(k, utf8Slice("żółć"));
+            BIGINT.writeLong(v, 3);
+        });
+        varcharMapBuilder.appendNull();
+        varcharMapBuilder.buildEntry((k, v) -> {
+            VARCHAR.writeSlice(k, utf8Slice("only"));
+            BIGINT.writeLong(v, 99);
+        });
+        Block varcharMapBlock = varcharMapBuilder.build();
+        assertEncoding(
+                TEST_SESSION,
+                List.of(typed("col0", varcharMapType)),
+                page(varcharMapBlock),
+                "[[{\"\":1,\"a\\\"b\":null,\"żółć\":3}],[null],[{\"only\":99}]]");
+        assertEncoding(
+                TEST_SESSION,
+                List.of(typed("col0", varcharMapType)),
+                page(varcharMapBlock.getRegion(1, 2)),
+                "[[null],[{\"only\":99}]]");
+
+        // BIGINT keys
+        MapType bigintMapType = new MapType(BIGINT, VARCHAR, new TypeOperators());
+        MapBlockBuilder bigintMapBuilder = bigintMapType.createBlockBuilder(null, 1);
+        bigintMapBuilder.buildEntry((k, v) -> {
+            BIGINT.writeLong(k, Long.MIN_VALUE);
+            VARCHAR.writeSlice(v, utf8Slice("min"));
+            BIGINT.writeLong(k, 42L);
+            VARCHAR.writeSlice(v, utf8Slice("ans"));
+        });
+        assertEncoding(
+                TEST_SESSION,
+                List.of(typed("col0", bigintMapType)),
+                page(bigintMapBuilder.build()),
+                "[[{\"-9223372036854775808\":\"min\",\"42\":\"ans\"}]]");
+
+        // INTEGER keys
+        MapType intMapType = new MapType(INTEGER, BOOLEAN, new TypeOperators());
+        MapBlockBuilder intMapBuilder = intMapType.createBlockBuilder(null, 1);
+        intMapBuilder.buildEntry((k, v) -> {
+            INTEGER.writeInt(k, -7);
+            BOOLEAN.writeBoolean(v, false);
+            INTEGER.writeInt(k, 100);
+            BOOLEAN.writeBoolean(v, true);
+        });
+        assertEncoding(
+                TEST_SESSION,
+                List.of(typed("col0", intMapType)),
+                page(intMapBuilder.build()),
+                "[[{\"-7\":false,\"100\":true}]]");
+    }
+
+    @Test
+    public void testDateExtremeAndFiveDigitYears()
+            throws IOException
+    {
+        Block block = createTypedLongsBlock(
+                DATE,
+                LocalDate.of(-99999, 1, 1).toEpochDay(),
+                LocalDate.of(-10000, 12, 31).toEpochDay(),
+                LocalDate.of(-1, 12, 31).toEpochDay(),
+                LocalDate.of(0, 1, 1).toEpochDay(),
+                LocalDate.of(9999, 12, 31).toEpochDay(),
+                LocalDate.of(10000, 1, 1).toEpochDay(),
+                LocalDate.of(99999, 12, 31).toEpochDay());
+        assertSpecializedEncoding(DATE, block);
+    }
+
+    @Test
+    public void testTimestampWithTimeZoneDstTransitionBoundaries()
+            throws IOException
+    {
+        TimestampWithTimeZoneType type = TimestampWithTimeZoneType.createTimestampWithTimeZoneType(3);
+        TimeZoneKey warsaw = TimeZoneKey.getTimeZoneKey("Europe/Warsaw");
+        TimeZoneKey losAngeles = TimeZoneKey.getTimeZoneKey("America/Los_Angeles");
+        // Europe/Warsaw 2024 spring-forward: 2024-03-31T01:00:00Z (1711846800)
+        // Europe/Warsaw 2024 fall-back: 2024-10-27T01:00:00Z (1729990800)
+        long springSec = 1_711_846_800L;
+        long fallSec = 1_729_990_800L;
+        long[] epochsMs = {
+                (springSec - 1) * 1000L,
+                springSec * 1000L,
+                (springSec + 1) * 1000L,
+                (springSec - 1) * 1000L, // jump backward across transition!
+                (fallSec - 1) * 1000L,
+                fallSec * 1000L,
+                (fallSec + 1) * 1000L,
+                (fallSec - 1) * 1000L, // jump backward across fall-back transition!
+        };
+
+        // Zone loop outermost so repeated timestamps exercise the cached DST transition window
+        BlockBuilder builder = type.createBlockBuilder(null, epochsMs.length * 2);
+        for (TimeZoneKey zone : List.of(warsaw, losAngeles)) {
+            for (long ms : epochsMs) {
+                type.writeLong(builder, packDateTimeWithZone(ms, zone));
+            }
+        }
+        assertSpecializedEncoding(type, builder.build());
+    }
+
+    @Test
+    public void testDoubleAndRealSpecialValues()
+            throws IOException
+    {
+        List<TypedColumn> doubleCols = List.of(typed("col0", DOUBLE));
+        Page doublePage = page(createDoublesBlock(0.0d, -0.0d, Double.MAX_VALUE, Double.MIN_VALUE, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN));
+        assertThat(roundTrip(doubleCols, doublePage, "[[0.0],[-0.0],[1.7976931348623157E308],[5.0E-324],[\"Infinity\"],[\"-Infinity\"],[\"NaN\"]]"))
+                .isEqualTo(column(0.0d, -0.0d, Double.MAX_VALUE, Double.MIN_VALUE, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN));
+
+        List<TypedColumn> realCols = List.of(typed("col0", REAL));
+        Page realPage = page(createBlockOfReals(0.0f, -0.0f, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN));
+        assertThat(roundTrip(realCols, realPage, "[[0.0],[-0.0],[\"Infinity\"],[\"-Infinity\"],[\"NaN\"]]"))
+                .isEqualTo(column(0.0f, -0.0f, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN));
     }
 }

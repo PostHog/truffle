@@ -46,6 +46,7 @@ import io.trino.execution.scheduler.faulttolerant.PartitionMemoryEstimatorFactor
 import io.trino.execution.scheduler.faulttolerant.StageExecutionStats;
 import io.trino.execution.scheduler.faulttolerant.TaskDescriptorStorage;
 import io.trino.execution.scheduler.policy.ExecutionPolicy;
+import io.trino.execution.v2.control.V2ControlPlane;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.TableHandle;
 import io.trino.node.InternalNodeManager;
@@ -55,6 +56,7 @@ import io.trino.server.BasicQueryInfo;
 import io.trino.server.DynamicFilterService;
 import io.trino.server.DynamicFilterService.DynamicFiltersStats;
 import io.trino.server.ResultQueryInfo;
+import io.trino.server.RuntimeConstraintService;
 import io.trino.server.protocol.Slug;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -78,7 +80,6 @@ import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.tree.ExplainAnalyze;
 import io.trino.sql.tree.Query;
-import io.trino.sql.tree.Statement;
 import io.trino.transaction.TransactionId;
 
 import java.time.Instant;
@@ -98,10 +99,12 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
+import static io.trino.SystemSessionProperties.isEnableBloomDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.execution.ParameterExtractor.bindParameters;
 import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.PLANNING;
+import static io.trino.operator.join.JoinUtils.hasBloomFilterJoin;
 import static io.trino.spi.StandardErrorCode.STACK_OVERFLOW;
 import static io.trino.sql.planner.sanity.PlanSanityChecker.DISTRIBUTED_PLAN_SANITY_CHECKER;
 import static io.trino.tracing.ScopedSpan.scopedSpan;
@@ -139,16 +142,19 @@ public class SqlQueryExecution
     private final NodeTaskMap nodeTaskMap;
     private final ExecutionPolicy executionPolicy;
     private final SplitSchedulerStats schedulerStats;
-    private final Analysis analysis;
+    private final AtomicReference<Analysis> analysis = new AtomicReference<>();
+    private final boolean waitForMinWorkers;
     private final StatsCalculator statsCalculator;
     private final CostCalculator costCalculator;
     private final DynamicFilterService dynamicFilterService;
+    private final RuntimeConstraintService runtimeConstraintService;
     private final TableExecuteContextManager tableExecuteContextManager;
     private final SqlTaskManager coordinatorTaskManager;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
     private final ExchangeMetricsCollector exchangeMetricsCollector;
     private final EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory;
     private final TaskDescriptorStorage taskDescriptorStorage;
+    private final Optional<V2ControlPlane> v2ControlPlane;
     private final PlanOptimizersStatsCollector planOptimizersStatsCollector;
 
     private SqlQueryExecution(
@@ -180,6 +186,7 @@ public class SqlQueryExecution
             StatsCalculator statsCalculator,
             CostCalculator costCalculator,
             DynamicFilterService dynamicFilterService,
+            RuntimeConstraintService runtimeConstraintService,
             WarningCollector warningCollector,
             PlanOptimizersStatsCollector planOptimizersStatsCollector,
             TableExecuteContextManager tableExecuteContextManager,
@@ -187,7 +194,8 @@ public class SqlQueryExecution
             ExchangeManagerRegistry exchangeManagerRegistry,
             ExchangeMetricsCollector exchangeMetricsCollector,
             EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory,
-            TaskDescriptorStorage taskDescriptorStorage)
+            TaskDescriptorStorage taskDescriptorStorage,
+            Optional<V2ControlPlane> v2ControlPlane)
     {
         try (SetThreadName _ = new SetThreadName("Query-" + stateMachine.getQueryId())) {
             this.slug = requireNonNull(slug, "slug is null");
@@ -212,6 +220,7 @@ public class SqlQueryExecution
             this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
             this.costCalculator = requireNonNull(costCalculator, "costCalculator is null");
             this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
+            this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
             this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
 
             checkArgument(scheduleSplitBatchSize > 0, "scheduleSplitBatchSize must be greater than 0");
@@ -220,7 +229,9 @@ public class SqlQueryExecution
             this.stateMachine = requireNonNull(stateMachine, "stateMachine is null");
 
             // analyze query
-            this.analysis = analyze(preparedQuery, stateMachine, warningCollector, planOptimizersStatsCollector, analyzerFactory);
+            Analysis analysis = analyze(preparedQuery, stateMachine, warningCollector, planOptimizersStatsCollector, analyzerFactory);
+            this.analysis.set(analysis);
+            this.waitForMinWorkers = shouldWaitForMinWorkers(analysis);
 
             // for adaptive planner
             this.adaptivePlanOptimizers = ImmutableList.copyOf(requireNonNull(adaptivePlanOptimizers, "adaptivePlanOptimizers is null"));
@@ -231,6 +242,7 @@ public class SqlQueryExecution
                 }
                 unregisterDynamicFilteringQuery(
                         dynamicFilterService.getDynamicFilteringStats(stateMachine.getQueryId()));
+                unregisterRuntimeConstraintQuery();
 
                 tableExecuteContextManager.unregisterTableExecuteContextForQuery(stateMachine.getQueryId());
             });
@@ -241,6 +253,7 @@ public class SqlQueryExecution
             this.exchangeMetricsCollector = requireNonNull(exchangeMetricsCollector, "exchangeMetricsCollector is null");
             this.eventDrivenTaskSourceFactory = requireNonNull(eventDrivenTaskSourceFactory, "taskSourceFactory is null");
             this.taskDescriptorStorage = requireNonNull(taskDescriptorStorage, "taskDescriptorStorage is null");
+            this.v2ControlPlane = requireNonNull(v2ControlPlane, "v2ControlPlane is null");
             this.planOptimizersStatsCollector = requireNonNull(planOptimizersStatsCollector, "planOptimizersStatsCollector is null");
         }
     }
@@ -256,9 +269,32 @@ public class SqlQueryExecution
             return;
         }
 
-        dynamicFilterService.registerQuery(getSession(), getQueryPlan().orElseThrow().getRoot(), plan.getRoot());
+        Plan logicalPlan = getQueryPlan().orElseThrow();
+        dynamicFilterService.registerQuery(getSession(), logicalPlan.getRoot(), logicalPlan.getStatsAndCosts(), plan.getRoot());
         stateMachine.setDynamicFiltersStatsSupplier(
                 () -> dynamicFilterService.getDynamicFilteringStats(stateMachine.getQueryId()));
+    }
+
+    private synchronized void registerRuntimeConstraintQuery(PlanRoot plan)
+    {
+        if (isDone()) {
+            // query has finished or was cancelled asynchronously
+            return;
+        }
+        // The service registers only queries that use Bloom filters without retries. Check the session first, so other
+        // queries skip the plan scan; a query with no join that drops its unmatched probe rows has no filter to exchange.
+        Session session = getSession();
+        if (!isEnableDynamicFiltering(session) || !isEnableBloomDynamicFiltering(session) || getRetryPolicy(session) != RetryPolicy.NONE ||
+                plan.getRoot().getAllFragments().stream().noneMatch(fragment -> hasBloomFilterJoin(fragment.getRoot()))) {
+            return;
+        }
+        runtimeConstraintService.registerQuery(session);
+    }
+
+    private synchronized void unregisterRuntimeConstraintQuery()
+    {
+        checkState(isDone(), "Expected query to be in done state");
+        runtimeConstraintService.removeQuery(stateMachine.getQueryId());
     }
 
     private synchronized void unregisterDynamicFilteringQuery(DynamicFiltersStats finalDynamicFiltersStats)
@@ -393,6 +429,57 @@ public class SqlQueryExecution
     }
 
     @Override
+    public DataSize getPhysicalInputDataSize()
+    {
+        // acquire reference to scheduler before checking finalQueryInfo, because
+        // state change listener sets finalQueryInfo and then clears scheduler when
+        // the query finishes.
+        QueryScheduler scheduler = queryScheduler.get();
+        Optional<QueryInfo> finalQueryInfo = stateMachine.getFinalQueryInfo();
+        if (finalQueryInfo.isPresent()) {
+            return finalQueryInfo.get().getQueryStats().getPhysicalInputDataSize();
+        }
+        if (scheduler == null) {
+            return DataSize.ofBytes(0);
+        }
+        return succinctBytes(scheduler.getPhysicalInputDataSize());
+    }
+
+    @Override
+    public DataSize getPhysicalWrittenDataSize()
+    {
+        // acquire reference to scheduler before checking finalQueryInfo, because
+        // state change listener sets finalQueryInfo and then clears scheduler when
+        // the query finishes.
+        QueryScheduler scheduler = queryScheduler.get();
+        Optional<QueryInfo> finalQueryInfo = stateMachine.getFinalQueryInfo();
+        if (finalQueryInfo.isPresent()) {
+            return finalQueryInfo.get().getQueryStats().getPhysicalWrittenDataSize();
+        }
+        if (scheduler == null) {
+            return DataSize.ofBytes(0);
+        }
+        return succinctBytes(scheduler.getPhysicalWrittenDataSize());
+    }
+
+    @Override
+    public DataSize getOutputDataSize()
+    {
+        // acquire reference to scheduler before checking finalQueryInfo, because
+        // state change listener sets finalQueryInfo and then clears scheduler when
+        // the query finishes.
+        QueryScheduler scheduler = queryScheduler.get();
+        Optional<QueryInfo> finalQueryInfo = stateMachine.getFinalQueryInfo();
+        if (finalQueryInfo.isPresent()) {
+            return finalQueryInfo.get().getQueryStats().getOutputDataSize();
+        }
+        if (scheduler == null) {
+            return DataSize.ofBytes(0);
+        }
+        return succinctBytes(scheduler.getOutputDataSize());
+    }
+
+    @Override
     public BasicQueryInfo getBasicQueryInfo()
     {
         return stateMachine.getFinalQueryInfo()
@@ -428,6 +515,8 @@ public class SqlQueryExecution
                     // DynamicFilterService needs plan for query to be registered.
                     // Query should be registered before dynamic filter suppliers are requested in distribution planning.
                     registerDynamicFilteringQuery(plan);
+                    // the query's tasks exchange runtime constraints only when it is registered before they are created
+                    registerRuntimeConstraintQuery(plan);
                     planDistribution(plan, tableStatsProvider);
                 }
                 finally {
@@ -507,6 +596,9 @@ public class SqlQueryExecution
                 stateMachine.getWarningCollector(),
                 planOptimizersStatsCollector,
                 tableStatsProvider);
+        // planning is the last reader of the analysis
+        Analysis analysis = this.analysis.getAndSet(null);
+        checkState(analysis != null, "Query is already planned or pruned");
         Plan plan = logicalPlanner.plan(analysis);
         queryPlan.set(plan);
 
@@ -541,7 +633,8 @@ public class SqlQueryExecution
                 rootFragment.getTypes());
 
         RetryPolicy retryPolicy = getRetryPolicy(getSession());
-        QueryScheduler scheduler = switch (retryPolicy) {
+        Optional<QueryScheduler> v2Scheduler = v2ControlPlane.flatMap(controlPlane -> controlPlane.createScheduler(stateMachine, plan.getRoot(), plan.isSummarizeTaskInfos(), executionPolicy));
+        QueryScheduler scheduler = v2Scheduler.isPresent() ? v2Scheduler.get() : switch (retryPolicy) {
             case QUERY, NONE -> new PipelinedQueryScheduler(
                     stateMachine,
                     plan.getRoot(),
@@ -558,6 +651,7 @@ public class SqlQueryExecution
                     tracer,
                     schedulerStats,
                     dynamicFilterService,
+                    runtimeConstraintService,
                     tableExecuteContextManager,
                     plannerContext.getMetadata(),
                     splitSourceFactory,
@@ -684,6 +778,12 @@ public class SqlQueryExecution
     public void pruneInfo()
     {
         stateMachine.pruneQueryInfo();
+        if (stateMachine.getFinalQueryInfo().isPresent()) {
+            // planning releases the analysis, so it remains only for queries that fail before planning
+            analysis.set(null);
+            queryPlan.set(null);
+            planOptimizersStatsCollector.close();
+        }
     }
 
     @Override
@@ -753,12 +853,12 @@ public class SqlQueryExecution
     @Override
     public boolean shouldWaitForMinWorkers()
     {
-        return shouldWaitForMinWorkers(analysis.getStatement());
+        return waitForMinWorkers;
     }
 
-    private boolean shouldWaitForMinWorkers(Statement statement)
+    private static boolean shouldWaitForMinWorkers(Analysis analysis)
     {
-        if (statement instanceof Query) {
+        if (analysis.getStatement() instanceof Query) {
             // Allow set session statements and queries on internal system connectors to run without waiting
             Collection<TableHandle> tables = analysis.getTables();
             return !tables.stream()
@@ -818,12 +918,14 @@ public class SqlQueryExecution
         private final StatsCalculator statsCalculator;
         private final CostCalculator costCalculator;
         private final DynamicFilterService dynamicFilterService;
+        private final RuntimeConstraintService runtimeConstraintService;
         private final TableExecuteContextManager tableExecuteContextManager;
         private final SqlTaskManager coordinatorTaskManager;
         private final ExchangeManagerRegistry exchangeManagerRegistry;
         private final ExchangeMetricsCollector exchangeMetricsCollector;
         private final EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory;
         private final TaskDescriptorStorage taskDescriptorStorage;
+        private final Optional<V2ControlPlane> v2ControlPlane;
 
         @Inject
         SqlQueryExecutionFactory(
@@ -851,12 +953,14 @@ public class SqlQueryExecution
                 StatsCalculator statsCalculator,
                 CostCalculator costCalculator,
                 DynamicFilterService dynamicFilterService,
+                RuntimeConstraintService runtimeConstraintService,
                 TableExecuteContextManager tableExecuteContextManager,
                 SqlTaskManager coordinatorTaskManager,
                 ExchangeManagerRegistry exchangeManagerRegistry,
                 ExchangeMetricsCollector exchangeMetricsCollector,
                 EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory,
-                TaskDescriptorStorage taskDescriptorStorage)
+                TaskDescriptorStorage taskDescriptorStorage,
+                Optional<V2ControlPlane> v2ControlPlane)
         {
             this.tracer = requireNonNull(tracer, "tracer is null");
             this.schedulerStats = requireNonNull(schedulerStats, "schedulerStats is null");
@@ -884,12 +988,14 @@ public class SqlQueryExecution
             this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
             this.costCalculator = requireNonNull(costCalculator, "costCalculator is null");
             this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
+            this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
             this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
             this.coordinatorTaskManager = requireNonNull(coordinatorTaskManager, "coordinatorTaskManager is null");
             this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
             this.exchangeMetricsCollector = requireNonNull(exchangeMetricsCollector, "exchangeMetricsCollector is null");
             this.eventDrivenTaskSourceFactory = requireNonNull(eventDrivenTaskSourceFactory, "eventDrivenTaskSourceFactory is null");
             this.taskDescriptorStorage = requireNonNull(taskDescriptorStorage, "taskDescriptorStorage is null");
+            this.v2ControlPlane = requireNonNull(v2ControlPlane, "v2ControlPlane is null");
         }
 
         @Override
@@ -933,6 +1039,7 @@ public class SqlQueryExecution
                     statsCalculator,
                     costCalculator,
                     dynamicFilterService,
+                    runtimeConstraintService,
                     warningCollector,
                     planOptimizersStatsCollector,
                     tableExecuteContextManager,
@@ -940,7 +1047,8 @@ public class SqlQueryExecution
                     exchangeManagerRegistry,
                     exchangeMetricsCollector,
                     eventDrivenTaskSourceFactory,
-                    taskDescriptorStorage);
+                    taskDescriptorStorage,
+                    v2ControlPlane);
         }
     }
 }

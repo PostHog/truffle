@@ -14,7 +14,9 @@
 package io.trino.filesystem.s3;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.io.Closer;
 import com.google.inject.Inject;
+import io.airlift.concurrent.BoundedExecutor;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.instrumentation.awssdk.v2_2.AwsSdkTelemetry;
 import io.trino.filesystem.Location;
@@ -28,6 +30,7 @@ import jakarta.annotation.PreDestroy;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.client.config.ClientOverrideConfiguration;
 import software.amazon.awssdk.http.SdkHttpClient;
@@ -44,10 +47,12 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.auth.scheme.S3AuthSchemeProvider;
-import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -59,27 +64,34 @@ import java.util.function.Supplier;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.concurrent.Threads.virtualThreadsNamed;
 import static io.trino.filesystem.s3.S3FileSystemConfig.RetryMode.getRetryStrategy;
 import static io.trino.filesystem.s3.S3FileSystemUtils.createS3PreSigner;
 import static io.trino.filesystem.s3.S3FileSystemUtils.createStaticCredentialsProvider;
 import static io.trino.filesystem.s3.S3FileSystemUtils.createStsClient;
+import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
+import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.Executors.newCachedThreadPool;
+import static java.util.concurrent.Executors.newThreadPerTaskExecutor;
 import static software.amazon.awssdk.core.checksums.ResponseChecksumValidation.WHEN_REQUIRED;
 
 final class S3FileSystemLoader
         implements Function<Location, TrinoFileSystemFactory>
 {
+    private static final int DEFAULT_SDK_MAX_CONNECTIONS = 50;
+
     private final Optional<S3SecurityMappingProvider> mappingProvider;
     private final SdkHttpClient httpClient;
     private final S3ClientFactory clientFactory;
     private final S3PresignerSettings presignerSettings;
     private final S3Context context;
-    private final ExecutorService uploadExecutor = newCachedThreadPool(daemonThreadsNamed("s3-upload-%s"));
+    private final ExecutorService uploadExecutorService = newThreadPerTaskExecutor(virtualThreadsNamed("s3-upload-#v%s"));
+    private final Executor uploadExecutor;
     private final ExecutorService dnsRefreshExecutor = newCachedThreadPool(daemonThreadsNamed("s3-dns-refresh-%s"));
     private final Map<Optional<S3SecurityMappingResult>, S3Client> clients = new ConcurrentHashMap<>();
-    private final Map<Optional<S3SecurityMappingResult>, S3Presigner> preSigners = new ConcurrentHashMap<>();
+    private final Map<Optional<S3SecurityMappingResult>, S3ObjectPresigner> preSigners = new ConcurrentHashMap<>();
 
     @Inject
     public S3FileSystemLoader(S3SecurityMappingProvider mappingProvider, OpenTelemetry openTelemetry, S3FileSystemConfig config, S3FileSystemStats stats)
@@ -104,6 +116,7 @@ final class S3FileSystemLoader
         this.presignerSettings = new S3PresignerSettings(config);
         this.context = new S3Context(
                 toIntExact(config.getStreamingPartSize().toBytes()),
+                config.getStreamingMaxConcurrentUploads(),
                 config.isRequesterPays(),
                 S3SseContext.of(
                         config.getSseType(),
@@ -113,6 +126,10 @@ final class S3FileSystemLoader
                 config.getStorageClass(),
                 config.getCannedAcl(),
                 config.getChecksumAlgorithm());
+        // Leave about a quarter of the HTTP connections for requests other than background part uploads.
+        int maxConnections = requireNonNullElse(config.getMaxConnections(), DEFAULT_SDK_MAX_CONNECTIONS);
+        int maxUploadConcurrency = max(1, maxConnections - max(1, maxConnections / 4));
+        this.uploadExecutor = new BoundedExecutor(uploadExecutorService, maxUploadConcurrency);
     }
 
     @Override
@@ -140,7 +157,7 @@ final class S3FileSystemLoader
         Optional<S3SecurityMappingResult> mapping = mappingProvider.orElseThrow().getMapping(identity, location);
 
         S3Client client = clients.computeIfAbsent(mapping, _ -> clientFactory.create(mapping));
-        S3Presigner preSigner = preSigners.computeIfAbsent(mapping, _ -> createS3PreSigner(presignerSettings, client));
+        S3ObjectPresigner preSigner = preSigners.computeIfAbsent(mapping, _ -> createS3PreSigner(presignerSettings, client));
 
         if (mapping.isPresent() && mapping.get().kmsKeyId().isPresent()) {
             checkState(mapping.get().sseCustomerKey().isEmpty(), "Both SSE-C and KMS-managed keys cannot be used at the same time");
@@ -157,11 +174,15 @@ final class S3FileSystemLoader
     @PreDestroy
     public void destroy()
     {
-        try (httpClient) {
-            uploadExecutor.shutdownNow();
+        try (Closer closer = Closer.create()) {
+            closer.register(dnsRefreshExecutor::shutdownNow);
+            closer.register(httpClient::close);
+            closer.register(uploadExecutorService::shutdownNow);
+            preSigners.values().forEach(preSigner -> closer.register(preSigner::close));
         }
-        finally {
-            dnsRefreshExecutor.shutdownNow();
+        catch (IOException e) {
+            // None of the registered steps throws a checked exception
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -191,6 +212,7 @@ final class S3FileSystemLoader
         boolean crossRegionAccessEnabled = config.isCrossRegionAccessEnabled();
         S3Configuration serviceConfiguration = S3Configuration.builder()
                 .chunkedEncodingEnabled(config.isChunkedEncodingEnabled())
+                .expectContinueEnabled(config.isExpectContinueEnabled())
                 .build();
         S3AuthType authType = config.getAuthType();
         Optional<String> staticIamRole = Optional.ofNullable(config.getIamRole());
@@ -199,6 +221,7 @@ final class S3FileSystemLoader
         Optional<String> stsEndpoint = Optional.ofNullable(config.getStsEndpoint());
         Optional<String> stsRegion = Optional.ofNullable(config.getStsRegion()).or(() -> staticRegion);
         Optional<S3AuthSchemeProvider> authSchemeProvider = config.getSignerType().map(S3FileSystemLoader::createAuthSchemeProvider);
+        Duration roleSessionDuration = config.getRoleSessionDuration().toJavaTime();
 
         return mapping -> {
             Optional<AwsCredentialsProvider> credentialsProvider = mapping
@@ -227,17 +250,22 @@ final class S3FileSystemLoader
 
             switch (authType) {
                 case ANONYMOUS -> s3.credentialsProvider(AnonymousCredentialsProvider.create());
-                case WEB_IDENTITY -> s3.credentialsProvider(WebIdentityTokenFileCredentialsProvider.builder()
-                        .asyncCredentialUpdateEnabled(true)
-                        .build());
+                case WEB_IDENTITY -> {
+                    WebIdentityTokenFileCredentialsProvider.Builder webIdentity = WebIdentityTokenFileCredentialsProvider.builder()
+                            .asyncCredentialUpdateEnabled(true);
+                    webIdentity.roleSessionDuration(roleSessionDuration);
+                    s3.credentialsProvider(webIdentity.build());
+                }
                 case IAM_ROLE, DEFAULT -> {
                     // A security mapping may supply a per-request IAM role even when the static auth type is DEFAULT.
                     if (iamRole.isPresent()) {
                         s3.credentialsProvider(StsAssumeRoleCredentialsProvider.builder()
-                                .refreshRequest(request -> request
-                                        .roleArn(iamRole.get())
-                                        .roleSessionName(roleSessionName)
-                                        .externalId(externalId))
+                                .refreshRequest(request -> {
+                                    request.roleArn(iamRole.get())
+                                            .roleSessionName(roleSessionName)
+                                            .externalId(externalId);
+                                    request.durationSeconds(toIntExact(roleSessionDuration.toSeconds()));
+                                })
                                 .stsClient(createStsClient(stsEndpoint, stsRegion, credentialsProvider))
                                 .asyncCredentialUpdateEnabled(true)
                                 .build());
@@ -261,6 +289,7 @@ final class S3FileSystemLoader
                         .build().createExecutionInterceptor())
                 .retryStrategy(getRetryStrategy(config.getRetryMode()).toBuilder()
                         .maxAttempts(config.getMaxErrorRetries())
+                        .doNotRetryWhen(request -> request.failure() instanceof AwsServiceException exception && exception.isAuthenticationError())
                         .build())
                 .appId(config.getApplicationId())
                 .addMetricPublisher(metricPublisher)

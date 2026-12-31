@@ -98,10 +98,7 @@ public final class PartialTranslator
         public Void visitBind(Bind bind, Set<Symbol> boundSymbols)
         {
             // Bind is a function-typed expression used to model lambda captures,
-            // so its lambda follows the same rule as Lambda. The captured values are
-            // evaluated outside the lambda, and the caller replaces the symbols they
-            // reference, so they are extracted like any other expression.
-            bind.values().forEach(value -> process(value, boundSymbols));
+            // so it follows the same rule as Lambda.
             return null;
         }
     }

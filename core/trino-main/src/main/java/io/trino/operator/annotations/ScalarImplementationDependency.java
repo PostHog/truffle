@@ -20,8 +20,8 @@ import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.function.ScalarFunctionImplementation;
 
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandleProxies;
 
+import static io.trino.util.SingleAccessMethodCompiler.compileSingleAccessMethod;
 import static java.lang.invoke.MethodHandles.dropArguments;
 import static java.util.Objects.requireNonNull;
 
@@ -62,7 +62,7 @@ public abstract class ScalarImplementationDependency
         if (type == MethodHandle.class) {
             return methodHandle;
         }
-        return MethodHandleProxies.asInterfaceInstance(type, methodHandle);
+        return compileSingleAccessMethod(type.getName(), type, methodHandle);
     }
 
     @Override

@@ -74,6 +74,7 @@ import static java.lang.Math.toIntExact;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.hadoop.hive.ql.io.orc.CompressionKind.SNAPPY;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Fail.fail;
 
 public class TestOrcReaderPositions
@@ -130,7 +131,9 @@ public class TestOrcReaderPositions
                 assertThat(reader.getReaderPosition()).isEqualTo(0);
 
                 // second stripe
+                assertThat(reader.hasReadLastPage()).isFalse();
                 Page page = reader.nextPage().getPage();
+                assertThat(reader.hasReadLastPage()).isFalse();
                 assertThat(page.getPositionCount()).isEqualTo(20);
                 assertThat(reader.getReaderPosition()).isEqualTo(0);
                 assertThat(reader.getFilePosition()).isEqualTo(20);
@@ -142,8 +145,10 @@ public class TestOrcReaderPositions
                 assertThat(reader.getReaderPosition()).isEqualTo(20);
                 assertThat(reader.getFilePosition()).isEqualTo(60);
                 assertCurrentBatch(page, 3);
+                assertThat(reader.hasReadLastPage()).isTrue();
 
                 assertThat(reader.nextPage()).isNull();
+                assertThat(reader.hasReadLastPage()).isFalse();
                 assertThat(reader.getReaderPosition()).isEqualTo(40);
                 assertThat(reader.getFilePosition()).isEqualTo(100);
             }
@@ -190,6 +195,7 @@ public class TestOrcReaderPositions
                     assertThat(reader.getFilePosition()).isEqualTo(position);
                     assertThat(reader.getReaderPosition()).isEqualTo(position);
                     position += page.getPositionCount();
+                    assertThat(reader.hasReadLastPage()).isEqualTo(position == 70_000);
                 }
 
                 assertThat(position).isEqualTo(70_000);
@@ -328,8 +334,34 @@ public class TestOrcReaderPositions
                 page.selectPositions(new int[] {1, 2}, 0, 2);
                 block = page.getBlock(0);
                 assertThat(block.getPositionCount()).isEqualTo(2);
+                assertThat(page.getSizeInBytes()).isEqualTo(block.getSizeInBytes());
                 assertThat(BIGINT.getLong(block, 0)).isEqualTo(3);
                 assertThat(BIGINT.getLong(block, 1)).isEqualTo(5);
+            }
+        }
+    }
+
+    @Test
+    public void testSelectPositionsValidatesSelectedPositions()
+            throws Exception
+    {
+        try (TempFile tempFile = new TempFile()) {
+            createSequentialFile(tempFile.getFile(), 1000);
+
+            try (OrcRecordReader reader = createCustomOrcRecordReader(tempFile, OrcPredicate.TRUE, BIGINT, MAX_BATCH_SIZE)) {
+                SourcePage page = reader.nextPage();
+                assertThatThrownBy(() -> page.selectPositions(new int[] {page.getPositionCount()}, 0, 1))
+                        .isInstanceOf(IndexOutOfBoundsException.class);
+
+                // only the selected positions, not the offset, must be within the page's position count
+                int[] positions = new int[2000];
+                positions[1500] = 10;
+                positions[1501] = 20;
+                page.selectPositions(positions, 1500, 2);
+                Block block = page.getBlock(0);
+                assertThat(block.getPositionCount()).isEqualTo(2);
+                assertThat(BIGINT.getLong(block, 0)).isEqualTo(10);
+                assertThat(BIGINT.getLong(block, 1)).isEqualTo(20);
             }
         }
     }

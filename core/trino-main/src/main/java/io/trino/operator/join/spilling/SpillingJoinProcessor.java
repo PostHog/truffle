@@ -13,7 +13,6 @@
  */
 package io.trino.operator.join.spilling;
 
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.SpillMetrics;
@@ -25,11 +24,11 @@ import io.trino.operator.join.LookupSourceProvider;
 import io.trino.operator.join.PageJoiner;
 import io.trino.operator.join.PageJoiner.PageJoinerFactory;
 import io.trino.operator.join.StaticLookupSourceProvider;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spiller.PartitioningSpillerFactory;
 import jakarta.annotation.Nullable;
 
-import java.io.IOException;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -49,9 +48,8 @@ public class SpillingJoinProcessor
 {
     private final Runnable afterClose;
     private final OptionalInt lookupJoinsCount;
-    private final boolean waitForBuild;
+    private final ListenableFuture<Void> probeReady;
     private final LookupSourceFactory lookupSourceFactory;
-    private final ListenableFuture<LookupSourceProvider> lookupSourceProvider;
     private final SpillMetrics spillMetrics;
     private final PageJoinerFactory pageJoinerFactory;
     private final PageJoiner sourcePagesJoiner;
@@ -71,7 +69,7 @@ public class SpillingJoinProcessor
     public SpillingJoinProcessor(
             Runnable afterClose,
             OptionalInt lookupJoinsCount,
-            boolean waitForBuild,
+            ListenableFuture<Void> probeReady,
             LookupSourceFactory lookupSourceFactory,
             ListenableFuture<LookupSourceProvider> lookupSourceProvider,
             PartitioningSpillerFactory partitioningSpillerFactory,
@@ -81,13 +79,12 @@ public class SpillingJoinProcessor
     {
         this.afterClose = requireNonNull(afterClose, "afterClose is null");
         this.lookupJoinsCount = requireNonNull(lookupJoinsCount, "lookupJoinsCount is null");
-        this.waitForBuild = waitForBuild;
+        this.probeReady = requireNonNull(probeReady, "probeReady is null");
         this.lookupSourceFactory = requireNonNull(lookupSourceFactory, "lookupSourceFactory is null");
-        this.lookupSourceProvider = requireNonNull(lookupSourceProvider, "lookupSourceProvider is null");
         this.spillMetrics = requireNonNull(spillMetrics, "spillMetrics is null");
         this.pageJoinerFactory = requireNonNull(pageJoinerFactory, "pageJoinerFactory is null");
         sourcePagesJoiner = pageJoinerFactory.getPageJoiner(
-                lookupSourceProvider,
+                requireNonNull(lookupSourceProvider, "lookupSourceProvider is null"),
                 Optional.of(partitioningSpillerFactory),
                 emptyIterator());
         joinedSourcePages = sourcePages.transform(sourcePagesJoiner);
@@ -100,7 +97,7 @@ public class SpillingJoinProcessor
         }
         closed = true;
 
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             // `afterClose` must be run last.
             // Closer is documented to mimic try-with-resource, which implies close will happen in reverse order.
             closer.register(afterClose::run);
@@ -108,18 +105,13 @@ public class SpillingJoinProcessor
             closer.register(sourcePagesJoiner);
             sourcePagesJoiner.getSpiller().ifPresent(closer::register);
         }
-        catch (IOException e) {
-            throw new RuntimeException(e);
-        }
     }
 
     @Override
     public WorkProcessor.ProcessState<WorkProcessor<Page>> process()
     {
-        // wait for build side to be completed before fetching any probe data
-        // TODO: fix support for probe short-circuit: https://github.com/trinodb/trino/issues/3957
-        if (waitForBuild && !lookupSourceProvider.isDone()) {
-            return WorkProcessor.ProcessState.blocked(asVoid(lookupSourceProvider));
+        if (!probeReady.isDone()) {
+            return WorkProcessor.ProcessState.blocked(probeReady);
         }
 
         if (!joinedSourcePages.isFinished()) {

@@ -13,6 +13,7 @@
  */
 package io.trino.execution.scheduler;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -58,6 +59,7 @@ import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.operator.RetryPolicy;
 import io.trino.server.DynamicFilterService;
+import io.trino.server.RuntimeConstraintService;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -69,6 +71,7 @@ import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SplitSourceFactory;
 import io.trino.sql.planner.SubPlan;
+import io.trino.sql.planner.SystemPartitioningHandle;
 import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -122,8 +125,6 @@ import static io.trino.SystemSessionProperties.getRetryMaxDelay;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
 import static io.trino.execution.QueryState.STARTING;
-import static io.trino.execution.scheduler.PipelinedQueryScheduler.ConstantKey.EMPTY;
-import static io.trino.execution.scheduler.PipelinedQueryScheduler.ConstantKey.ONE;
 import static io.trino.execution.scheduler.PipelinedStageExecution.createPipelinedStageExecution;
 import static io.trino.execution.scheduler.SourcePartitionedScheduler.newSourcePartitionedSchedulerAsStageScheduler;
 import static io.trino.execution.scheduler.StageExecution.State.ABORTED;
@@ -165,6 +166,8 @@ public class PipelinedQueryScheduler
 {
     private static final Logger log = Logger.get(PipelinedQueryScheduler.class);
 
+    private static final BucketToPartition SINGLE_PARTITION = new BucketToPartition(new int[1], false);
+
     private final QueryStateMachine queryStateMachine;
     private final NodePartitioningManager nodePartitioningManager;
     private final NodeScheduler nodeScheduler;
@@ -175,6 +178,7 @@ public class PipelinedQueryScheduler
     private final ExecutionPolicy executionPolicy;
     private final SplitSchedulerStats schedulerStats;
     private final DynamicFilterService dynamicFilterService;
+    private final RuntimeConstraintService runtimeConstraintService;
     private final TableExecuteContextManager tableExecuteContextManager;
     private final SplitSourceFactory splitSourceFactory;
 
@@ -213,6 +217,7 @@ public class PipelinedQueryScheduler
             Tracer tracer,
             SplitSchedulerStats schedulerStats,
             DynamicFilterService dynamicFilterService,
+            RuntimeConstraintService runtimeConstraintService,
             TableExecuteContextManager tableExecuteContextManager,
             Metadata metadata,
             SplitSourceFactory splitSourceFactory,
@@ -228,6 +233,7 @@ public class PipelinedQueryScheduler
         this.executionPolicy = requireNonNull(executionPolicy, "executionPolicy is null");
         this.schedulerStats = requireNonNull(schedulerStats, "schedulerStats is null");
         this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
+        this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
         this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
         this.splitSourceFactory = requireNonNull(splitSourceFactory, "splitSourceFactory is null");
         this.schedulerSpan = tracer.spanBuilder("scheduler")
@@ -240,6 +246,7 @@ public class PipelinedQueryScheduler
                 metadata,
                 remoteTaskFactory,
                 nodeTaskMap,
+                nodeManager,
                 tracer,
                 schedulerSpan,
                 schedulerStats,
@@ -252,7 +259,6 @@ public class PipelinedQueryScheduler
                 nodeScheduler,
                 stageManager,
                 nodeManager,
-                schedulerExecutor,
                 distributedStagesScheduler,
                 coordinatorTaskManager);
 
@@ -337,6 +343,7 @@ public class PipelinedQueryScheduler
                         splitSourceFactory,
                         splitBatchSize,
                         dynamicFilterService,
+                        runtimeConstraintService,
                         tableExecuteContextManager,
                         retryPolicy,
                         attempt);
@@ -413,7 +420,14 @@ public class PipelinedQueryScheduler
     private void scheduleRetryWithDelay(long delayInMillis)
     {
         try {
-            schedulerExecutor.schedule(this::scheduleRetry, delayInMillis, MILLISECONDS);
+            schedulerExecutor.schedule(() -> {
+                try {
+                    executor.execute(this::scheduleRetry);
+                }
+                catch (Throwable t) {
+                    queryStateMachine.transitionToFailed(t);
+                }
+            }, delayInMillis, MILLISECONDS);
         }
         catch (Throwable t) {
             queryStateMachine.transitionToFailed(t);
@@ -492,6 +506,24 @@ public class PipelinedQueryScheduler
         return stageManager.getTotalCpuTime();
     }
 
+    @Override
+    public long getPhysicalInputDataSize()
+    {
+        return stageManager.getPhysicalInputDataSize();
+    }
+
+    @Override
+    public long getPhysicalWrittenDataSize()
+    {
+        return stageManager.getPhysicalWrittenDataSize();
+    }
+
+    @Override
+    public long getOutputDataSize()
+    {
+        return stageManager.getOutputDataSize();
+    }
+
     private static class QueryOutputTaskLifecycleListener
             implements TaskLifecycleListener
     {
@@ -508,7 +540,7 @@ public class PipelinedQueryScheduler
             URI taskUri = uriBuilderFrom(task.getTaskStatus().self())
                     .appendPath("results")
                     .appendPath("0").build();
-            DirectExchangeInput input = new DirectExchangeInput(task.getTaskId(), taskUri.toString());
+            DirectExchangeInput input = new DirectExchangeInput(task.getTaskId(), taskUri.toString(), task.getNodeInstanceId());
             queryStateMachine.updateInputsForQueryResults(ImmutableList.of(input), false);
         }
 
@@ -533,12 +565,10 @@ public class PipelinedQueryScheduler
      */
     private static class CoordinatorStagesScheduler
     {
-        private static final BucketToPartition SINGLE_PARTITION = new BucketToPartition(new int[1], false);
-
         private final QueryStateMachine queryStateMachine;
         private final NodeScheduler nodeScheduler;
         private final Map<PlanFragmentId, PipelinedOutputBufferManager> outputBuffersForStagesConsumedByCoordinator;
-        private final Map<PlanFragmentId, Optional<BucketToPartition>> bucketToPartitionForStagesConsumedByCoordinator;
+        private final Map<PlanFragmentId, BucketToPartition> bucketToPartitionForStagesConsumedByCoordinator;
         private final TaskLifecycleListener taskLifecycleListener;
         private final StageManager stageManager;
         private final List<StageExecution> stageExecutions;
@@ -552,12 +582,11 @@ public class PipelinedQueryScheduler
                 NodeScheduler nodeScheduler,
                 StageManager stageManager,
                 InternalNodeManager nodeManager,
-                Executor executor,
                 AtomicReference<DistributedStagesScheduler> distributedStagesScheduler,
                 SqlTaskManager coordinatorTaskManager)
         {
             Map<PlanFragmentId, PipelinedOutputBufferManager> outputBuffersForStagesConsumedByCoordinator = createOutputBuffersForStagesConsumedByCoordinator(stageManager);
-            Map<PlanFragmentId, Optional<BucketToPartition>> bucketToPartitionForStagesConsumedByCoordinator = createBucketToPartitionForStagesConsumedByCoordinator(stageManager);
+            Map<PlanFragmentId, BucketToPartition> bucketToPartitionForStagesConsumedByCoordinator = createBucketToPartitionForStagesConsumedByCoordinator(stageManager);
 
             TaskLifecycleListener taskLifecycleListener = new QueryOutputTaskLifecycleListener(queryStateMachine);
             // create executions
@@ -568,8 +597,9 @@ public class PipelinedQueryScheduler
                         outputBuffersForStagesConsumedByCoordinator,
                         taskLifecycleListener,
                         nodeManager,
-                        executor,
-                        bucketToPartitionForStagesConsumedByCoordinator.get(stage.getFragment().getId()).map(BucketToPartition::bucketToPartition),
+                        queryStateMachine.getStateMachineExecutor(),
+                        OptionalInt.empty(),
+                        bucketToPartitionForStagesConsumedByCoordinator.get(stage.getFragment().getId()).bucketToPartition(),
                         OptionalInt.empty(),
                         0);
                 stageExecutions.add(stageExecution);
@@ -616,16 +646,16 @@ public class PipelinedQueryScheduler
             return new PartitionedPipelinedOutputBufferManager(partitioningHandle, 1);
         }
 
-        private static Map<PlanFragmentId, Optional<BucketToPartition>> createBucketToPartitionForStagesConsumedByCoordinator(StageManager stageManager)
+        private static Map<PlanFragmentId, BucketToPartition> createBucketToPartitionForStagesConsumedByCoordinator(StageManager stageManager)
         {
-            ImmutableMap.Builder<PlanFragmentId, Optional<BucketToPartition>> result = ImmutableMap.builder();
+            ImmutableMap.Builder<PlanFragmentId, BucketToPartition> result = ImmutableMap.builder();
 
             SqlStage outputStage = stageManager.getOutputStage();
-            result.put(outputStage.getFragment().getId(), Optional.of(SINGLE_PARTITION));
+            result.put(outputStage.getFragment().getId(), SINGLE_PARTITION);
 
             for (SqlStage coordinatorStage : stageManager.getCoordinatorStagesInTopologicalOrder()) {
                 for (SqlStage childStage : stageManager.getChildren(coordinatorStage.getStageId())) {
-                    result.put(childStage.getFragment().getId(), Optional.of(SINGLE_PARTITION));
+                    result.put(childStage.getFragment().getId(), SINGLE_PARTITION);
                 }
             }
 
@@ -636,7 +666,7 @@ public class PipelinedQueryScheduler
                 QueryStateMachine queryStateMachine,
                 NodeScheduler nodeScheduler,
                 Map<PlanFragmentId, PipelinedOutputBufferManager> outputBuffersForStagesConsumedByCoordinator,
-                Map<PlanFragmentId, Optional<BucketToPartition>> bucketToPartitionForStagesConsumedByCoordinator,
+                Map<PlanFragmentId, BucketToPartition> bucketToPartitionForStagesConsumedByCoordinator,
                 TaskLifecycleListener taskLifecycleListener,
                 StageManager stageManager,
                 List<StageExecution> stageExecutions,
@@ -771,7 +801,7 @@ public class PipelinedQueryScheduler
             return outputBuffersForStagesConsumedByCoordinator;
         }
 
-        public Map<PlanFragmentId, Optional<BucketToPartition>> getBucketToPartitionForStagesConsumedByCoordinator()
+        public Map<PlanFragmentId, BucketToPartition> getBucketToPartitionForStagesConsumedByCoordinator()
         {
             return bucketToPartitionForStagesConsumedByCoordinator;
         }
@@ -842,7 +872,7 @@ public class PipelinedQueryScheduler
      * The implementation is responsible for task creation and orchestration as well as
      * split enumeration, split assignment and state transitioning for the tasks scheduled.
      */
-    private static class DistributedStagesScheduler
+    static class DistributedStagesScheduler
     {
         private final DistributedStagesSchedulerStateMachine stateMachine;
         private final QueryStateMachine queryStateMachine;
@@ -852,6 +882,7 @@ public class PipelinedQueryScheduler
         private final Map<StageId, StageScheduler> stageSchedulers;
         private final Map<StageId, StageExecution> stageExecutions;
         private final DynamicFilterService dynamicFilterService;
+        private final RuntimeConstraintService runtimeConstraintService;
 
         private final AtomicBoolean started = new AtomicBoolean();
 
@@ -868,11 +899,12 @@ public class PipelinedQueryScheduler
                 SplitSourceFactory splitSourceFactory,
                 int splitBatchSize,
                 DynamicFilterService dynamicFilterService,
+                RuntimeConstraintService runtimeConstraintService,
                 TableExecuteContextManager tableExecuteContextManager,
                 RetryPolicy retryPolicy,
                 int attempt)
         {
-            DistributedStagesSchedulerStateMachine stateMachine = new DistributedStagesSchedulerStateMachine(queryStateMachine.getQueryId(), executor);
+            DistributedStagesSchedulerStateMachine stateMachine = new DistributedStagesSchedulerStateMachine(queryStateMachine.getQueryId(), queryStateMachine.getStateMachineExecutor());
 
             Map<PartitioningKey, NodePartitionMap> partitioningCacheMap = new HashMap<>();
             Function<PartitioningKey, NodePartitionMap> partitioningCache = partitioningKey ->
@@ -882,7 +914,7 @@ public class PipelinedQueryScheduler
                             partitioning.handle.equals(SCALED_WRITER_HASH_DISTRIBUTION) ? FIXED_HASH_DISTRIBUTION : partitioning.handle,
                             partitioning.partitionCount));
 
-            Map<PlanFragmentId, Optional<BucketToPartition>> bucketToPartitionMap = createBucketToPartitionMap(
+            Map<PlanFragmentId, BucketToPartition> bucketToPartitionMap = createBucketToPartitionMap(
                     queryStateMachine.getSession(),
                     coordinatorStagesScheduler.getBucketToPartitionForStagesConsumedByCoordinator(),
                     stageManager,
@@ -923,18 +955,16 @@ public class PipelinedQueryScheduler
                 // TODO partitioning should be locked down during the planning phase
                 // This is a compromise to compute output partitioning and skew handling in the
                 // coordinator without having to change the planner code.
-                Optional<BucketToPartition> bucketToPartition = bucketToPartitionMap.get(fragment.getId());
-                OptionalInt skewedBucketCount = OptionalInt.empty();
-                if (bucketToPartition.isPresent()) {
-                    skewedBucketCount = getSkewedBucketCount(queryStateMachine.getSession(), fragment.getOutputPartitioningScheme(), bucketToPartition.get(), nodePartitioningManager);
-                }
+                BucketToPartition bucketToPartition = getRequiredBucketToPartition(bucketToPartitionMap, fragment.getId());
+                OptionalInt skewedBucketCount = getSkewedBucketCount(queryStateMachine.getSession(), fragment.getOutputPartitioningScheme(), bucketToPartition, nodePartitioningManager);
                 StageExecution stageExecution = createPipelinedStageExecution(
                         stageManager.get(fragment.getId()),
                         outputBufferManagers,
                         taskLifecycleListener,
                         nodeManager,
-                        executor,
-                        bucketToPartition.map(BucketToPartition::bucketToPartition),
+                        queryStateMachine.getStateMachineExecutor(),
+                        getInputPartitionCount(fragment, queryStateMachine.getSession(), partitioningCache),
+                        bucketToPartition.bucketToPartition(),
                         skewedBucketCount,
                         attempt);
                 stageExecutions.put(stage.getStageId(), stageExecution);
@@ -968,23 +998,23 @@ public class PipelinedQueryScheduler
                     executionPolicy.createExecutionSchedule(stageExecutions.values()),
                     stageSchedulers.buildOrThrow(),
                     ImmutableMap.copyOf(stageExecutions),
-                    dynamicFilterService);
+                    dynamicFilterService,
+                    runtimeConstraintService);
             distributedStagesScheduler.initialize();
             return distributedStagesScheduler;
         }
 
-        private static Map<PlanFragmentId, Optional<BucketToPartition>> createBucketToPartitionMap(
+        private static Map<PlanFragmentId, BucketToPartition> createBucketToPartitionMap(
                 Session session,
-                Map<PlanFragmentId, Optional<BucketToPartition>> bucketToPartitionForStagesConsumedByCoordinator,
+                Map<PlanFragmentId, BucketToPartition> bucketToPartitionForStagesConsumedByCoordinator,
                 StageManager stageManager,
                 Function<PartitioningKey, NodePartitionMap> partitioningCache)
         {
-            ImmutableMap.Builder<PlanFragmentId, Optional<BucketToPartition>> result = ImmutableMap.builder();
+            ImmutableMap.Builder<PlanFragmentId, BucketToPartition> result = ImmutableMap.builder();
             result.putAll(bucketToPartitionForStagesConsumedByCoordinator);
             for (SqlStage stage : stageManager.getDistributedStagesInTopologicalOrder()) {
                 PlanFragment fragment = stage.getFragment();
-                BucketToPartitionKey bucketToPartitionKey = getKeyForFragment(fragment, session);
-                Optional<BucketToPartition> bucketToPartition = getBucketToPartition(bucketToPartitionKey, partitioningCache);
+                BucketToPartition bucketToPartition = getBucketToPartition(fragment, session, partitioningCache);
                 for (SqlStage childStage : stageManager.getChildren(stage.getStageId())) {
                     result.put(childStage.getFragment().getId(), bucketToPartition);
                 }
@@ -992,40 +1022,48 @@ public class PipelinedQueryScheduler
             return result.buildOrThrow();
         }
 
-        private static BucketToPartitionKey getKeyForFragment(PlanFragment fragment, Session session)
+        private static BucketToPartition getBucketToPartition(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
+        {
+            return getNodePartitionMap(fragment, session, partitioningCache)
+                    .map(NodePartitionMap::getBucketToPartition)
+                    .orElse(SINGLE_PARTITION);
+        }
+
+        /// The number of partitions the stage's input exchanges partition rows into, one per task, for a stage with
+        /// system partitioning whose tasks are the partitions of its [NodePartitionMap]. The coordinator chooses it
+        /// when it schedules the stage, so its tasks learn it from their fragment.
+        @VisibleForTesting
+        static OptionalInt getInputPartitionCount(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
+        {
+            if (!(fragment.getPartitioning().getConnectorHandle() instanceof SystemPartitioningHandle)) {
+                return OptionalInt.empty();
+            }
+            return getNodePartitionMap(fragment, session, partitioningCache)
+                    .map(nodePartitionMap -> OptionalInt.of(nodePartitionMap.getPartitionToNode().size()))
+                    .orElse(OptionalInt.empty());
+        }
+
+        private static Optional<NodePartitionMap> getNodePartitionMap(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
         {
             PartitioningHandle partitioningHandle = fragment.getPartitioning();
-            int partitionCount = getFragmentMaxPartitionCount(session, fragment);
-
             if (partitioningHandle.equals(SOURCE_DISTRIBUTION) || partitioningHandle.equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION)) {
-                return ONE;
+                return Optional.empty();
             }
             if (searchFrom(fragment.getRoot()).where(node -> node instanceof TableScanNode).matches() &&
                     fragment.getRemoteSourceNodes().stream().allMatch(node -> node.getExchangeType() == REPLICATE)) {
-                return EMPTY;
+                return Optional.empty();
             }
-            return new PartitioningKey(partitioningHandle, partitionCount);
-        }
-
-        private static Optional<BucketToPartition> getBucketToPartition(BucketToPartitionKey bucketToPartitionKey, Function<PartitioningKey, NodePartitionMap> partitioningCache)
-        {
-            return switch (bucketToPartitionKey) {
-                case ONE -> Optional.of(new BucketToPartition(new int[1], false));
-                case EMPTY -> Optional.empty();
-                case PartitioningKey key -> {
-                    NodePartitionMap nodePartitionMap = partitioningCache.apply(key);
-                    List<InternalNode> partitionToNode = nodePartitionMap.getPartitionToNode();
-                    // todo this should asynchronously wait a standard timeout period before failing
-                    checkCondition(!partitionToNode.isEmpty(), NO_NODES_AVAILABLE, "No worker nodes available");
-                    yield Optional.of(nodePartitionMap.getBucketToPartition());
-                }
-            };
+            NodePartitionMap nodePartitionMap = partitioningCache.apply(new PartitioningKey(partitioningHandle, getFragmentMaxPartitionCount(session, fragment)));
+            List<InternalNode> partitionToNode = nodePartitionMap.getPartitionToNode();
+            // todo this should asynchronously wait a standard timeout period before failing
+            checkCondition(!partitionToNode.isEmpty(), NO_NODES_AVAILABLE, "No worker nodes available");
+            return Optional.of(nodePartitionMap);
         }
 
         private static Map<PlanFragmentId, PipelinedOutputBufferManager> createOutputBufferManagers(
                 Map<PlanFragmentId, PipelinedOutputBufferManager> outputBuffersForStagesConsumedByCoordinator,
                 StageManager stageManager,
-                Map<PlanFragmentId, Optional<BucketToPartition>> bucketToPartitionMap)
+                Map<PlanFragmentId, BucketToPartition> bucketToPartitionMap)
         {
             ImmutableMap.Builder<PlanFragmentId, PipelinedOutputBufferManager> result = ImmutableMap.builder();
             result.putAll(outputBuffersForStagesConsumedByCoordinator);
@@ -1042,15 +1080,20 @@ public class PipelinedQueryScheduler
                         outputBufferManager = new ScaledPipelinedOutputBufferManager();
                     }
                     else {
-                        Optional<BucketToPartition> bucketToPartition = bucketToPartitionMap.get(fragmentId);
-                        checkArgument(bucketToPartition.isPresent(), "bucketToPartition is expected to be present for fragment: %s", fragmentId);
-                        int partitionCount = Ints.max(bucketToPartition.get().bucketToPartition()) + 1;
+                        int partitionCount = Ints.max(getRequiredBucketToPartition(bucketToPartitionMap, fragmentId).bucketToPartition()) + 1;
                         outputBufferManager = new PartitionedPipelinedOutputBufferManager(partitioningHandle, partitionCount);
                     }
                     result.put(fragmentId, outputBufferManager);
                 }
             }
             return result.buildOrThrow();
+        }
+
+        private static BucketToPartition getRequiredBucketToPartition(Map<PlanFragmentId, BucketToPartition> bucketToPartitionMap, PlanFragmentId fragmentId)
+        {
+            BucketToPartition bucketToPartition = bucketToPartitionMap.get(fragmentId);
+            checkState(bucketToPartition != null, "bucketToPartition is missing for fragment: %s", fragmentId);
+            return bucketToPartition;
         }
 
         private static StageScheduler createStageScheduler(
@@ -1234,7 +1277,8 @@ public class PipelinedQueryScheduler
                 ExecutionSchedule executionSchedule,
                 Map<StageId, StageScheduler> stageSchedulers,
                 Map<StageId, StageExecution> stageExecutions,
-                DynamicFilterService dynamicFilterService)
+                DynamicFilterService dynamicFilterService,
+                RuntimeConstraintService runtimeConstraintService)
         {
             this.stateMachine = requireNonNull(stateMachine, "stateMachine is null");
             this.queryStateMachine = requireNonNull(queryStateMachine, "queryStateMachine is null");
@@ -1244,6 +1288,7 @@ public class PipelinedQueryScheduler
             this.stageSchedulers = ImmutableMap.copyOf(requireNonNull(stageSchedulers, "stageSchedulers is null"));
             this.stageExecutions = ImmutableMap.copyOf(requireNonNull(stageExecutions, "stageExecutions is null"));
             this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
+            this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
         }
 
         private void initialize()
@@ -1264,12 +1309,25 @@ public class PipelinedQueryScheduler
             Set<StageId> finishedStages = ConcurrentHashMap.newKeySet();
             for (StageExecution stageExecution : stageExecutions.values()) {
                 stageExecution.addStateChangeListener(state -> {
+                    // A stage that finished without tasks never delivers its dynamic filters, so they resolve as all.
+                    // A stage that finished with tasks may still deliver them, because the coordinator fetches them after
+                    // the tasks finish. A stage that failed, was aborted or was canceled leaves its dynamic filters pending:
+                    // a failure ends the attempt, and a canceled stage cancels itself and every stage below it, where every
+                    // scan consuming its filters runs, so the scans stop waiting when their split sources close, without
+                    // enumerating splits.
+                    if (state == FINISHED && stageExecution.getAllTasks().isEmpty()) {
+                        dynamicFilterService.abandonStageDynamicFilters(
+                                queryStateMachine.getQueryId(),
+                                stageExecution.getAttemptId(),
+                                stageExecution.getFragment().getId());
+                    }
                     if (stateMachine.getState().isDone()) {
                         return;
                     }
                     int numberOfTasks = stageExecution.getAllTasks().size();
                     if (!state.canScheduleMoreTasks()) {
                         dynamicFilterService.stageCannotScheduleMoreTasks(stageExecution.getStageId(), stageExecution.getAttemptId(), numberOfTasks);
+                        runtimeConstraintService.stageCannotScheduleMoreTasks(stageExecution.getStageId(), numberOfTasks);
                     }
                     if (state == FAILED) {
                         RuntimeException failureCause = stageExecution.getFailureCause()
@@ -1293,6 +1351,7 @@ public class PipelinedQueryScheduler
 
             try (SetThreadName _ = new SetThreadName("Query-" + queryStateMachine.getQueryId())) {
                 stageSchedulers.values().forEach(StageScheduler::start);
+                long sliceStart = System.nanoTime();
                 while (!executionSchedule.isFinished()) {
                     List<ListenableFuture<Void>> blockedStages = new ArrayList<>();
                     StagesScheduleResult stagesScheduleResult = executionSchedule.getStagesToSchedule();
@@ -1338,10 +1397,17 @@ public class PipelinedQueryScheduler
                             try (TimeStat.BlockTimer _ = schedulerStats.getSleepTime().time()) {
                                 tryGetFutureValue(whenAnyComplete(futures.build()), 1, SECONDS);
                             }
+                            sliceStart = System.nanoTime();
                         }
                         for (ListenableFuture<Void> blockedStage : blockedStages) {
                             blockedStage.cancel(true);
                         }
+                    }
+
+                    // Virtual threads are not preempted, so yield after a slice of continuous work
+                    if (System.nanoTime() - sliceStart >= MILLISECONDS.toNanos(10)) {
+                        Thread.yield();
+                        sliceStart = System.nanoTime();
                     }
                 }
 
@@ -1587,18 +1653,7 @@ public class PipelinedQueryScheduler
         }
     }
 
-    private sealed interface BucketToPartitionKey
-            permits ConstantKey, PartitioningKey {}
-
-    enum ConstantKey
-            implements BucketToPartitionKey
-    {
-        ONE,
-        EMPTY,
-    }
-
-    private record PartitioningKey(PartitioningHandle handle, int partitionCount)
-            implements BucketToPartitionKey
+    record PartitioningKey(PartitioningHandle handle, int partitionCount)
     {
         public PartitioningKey(PartitioningHandle handle, int partitionCount)
         {

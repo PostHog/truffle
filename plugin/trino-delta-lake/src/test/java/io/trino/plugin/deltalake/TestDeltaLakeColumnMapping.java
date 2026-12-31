@@ -13,8 +13,6 @@
  */
 package io.trino.plugin.deltalake;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableList;
 import io.airlift.json.JsonMapperProvider;
 import io.trino.filesystem.TrinoFileSystem;
@@ -23,6 +21,8 @@ import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -93,6 +93,31 @@ public class TestDeltaLakeColumnMapping
                         " AS SELECT 1 AS a_int, CAST(row(11) AS row(x integer)) AS a_row", 1));
     }
 
+    @Test
+    public void testPartitionFilterPushdown()
+    {
+        testPartitionFilterPushdown("id");
+        testPartitionFilterPushdown("name");
+        testPartitionFilterPushdown("none");
+    }
+
+    private void testPartitionFilterPushdown(String columnMappingMode)
+    {
+        String tableName = "test_partition_filter_pushdown_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + "(id integer, part date) WITH (column_mapping_mode = '" + columnMappingMode + "', partitioned_by = ARRAY['part'])");
+        assertUpdate("INSERT INTO " + tableName + " VALUES (1, DATE '2026-01-01'), (2, DATE '2026-01-02')", 2);
+
+        assertThat(query("SELECT id FROM " + tableName + " WHERE part = DATE '2026-01-01'"))
+                .describedAs(columnMappingMode)
+                .isFullyPushedDown()
+                .matches("VALUES 1");
+
+        assertUpdate("DELETE FROM " + tableName + " WHERE part = DATE '2026-01-01'", 1);
+        assertQuery("SELECT * FROM " + tableName, "VALUES (2, DATE '2026-01-02')");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
     private void testCreateTableColumnMappingMode(Consumer<String> createTable)
             throws IOException
     {
@@ -108,23 +133,23 @@ public class TestDeltaLakeColumnMapping
         assertThat(metadata.getConfiguration()).containsEntry("delta.columnMapping.maxColumnId", "3"); // 3 comes from a_int + a_row + a_row.x
 
         JsonNode schema = JSON_MAPPER.readTree(metadata.getSchemaString());
-        List<JsonNode> fields = ImmutableList.copyOf(schema.get("fields").elements());
+        List<JsonNode> fields = ImmutableList.copyOf(schema.get("fields").iterator());
         assertThat(fields).hasSize(2);
         JsonNode intColumn = fields.get(0);
         JsonNode rowColumn = fields.get(1);
-        List<JsonNode> rowFields = ImmutableList.copyOf(rowColumn.get("type").get("fields").elements());
+        List<JsonNode> rowFields = ImmutableList.copyOf(rowColumn.get("type").get("fields").iterator());
         assertThat(rowFields).hasSize(1);
         JsonNode nestedInt = rowFields.get(0);
 
         // Verify delta.columnMapping.id and delta.columnMapping.physicalName values
         assertThat(intColumn.get("metadata").get("delta.columnMapping.id").asInt()).isEqualTo(1);
-        assertThat(intColumn.get("metadata").get("delta.columnMapping.physicalName").asText()).containsPattern(PHYSICAL_COLUMN_NAME_PATTERN);
+        assertThat(intColumn.get("metadata").get("delta.columnMapping.physicalName").asString()).containsPattern(PHYSICAL_COLUMN_NAME_PATTERN);
 
         assertThat(rowColumn.get("metadata").get("delta.columnMapping.id").asInt()).isEqualTo(3);
-        assertThat(rowColumn.get("metadata").get("delta.columnMapping.physicalName").asText()).containsPattern(PHYSICAL_COLUMN_NAME_PATTERN);
+        assertThat(rowColumn.get("metadata").get("delta.columnMapping.physicalName").asString()).containsPattern(PHYSICAL_COLUMN_NAME_PATTERN);
 
         assertThat(nestedInt.get("metadata").get("delta.columnMapping.id").asInt()).isEqualTo(2);
-        assertThat(nestedInt.get("metadata").get("delta.columnMapping.physicalName").asText()).containsPattern(PHYSICAL_COLUMN_NAME_PATTERN);
+        assertThat(nestedInt.get("metadata").get("delta.columnMapping.physicalName").asString()).containsPattern(PHYSICAL_COLUMN_NAME_PATTERN);
 
         assertUpdate("DROP TABLE " + tableName);
     }

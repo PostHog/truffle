@@ -15,15 +15,27 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
+import io.airlift.units.MaxDataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
 
+import static com.google.common.math.DoubleMath.roundToLong;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
+import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.FIXED;
+import static java.math.RoundingMode.DOWN;
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TestDynamicFilterConfig
 {
@@ -33,7 +45,7 @@ public class TestDynamicFilterConfig
         assertRecordedDefaults(recordDefaults(DynamicFilterConfig.class)
                 .setEnableDynamicFiltering(true)
                 .setEnableDynamicRowFiltering(true)
-                .setDynamicRowFilterSelectivityThreshold(0.7)
+                .setDynamicRowFilterSelectivityThreshold(Ratio.of(0.7))
                 .setMaxDistinctValuesPerDriver(50_000)
                 .setMaxSizePerDriver(DataSize.of(4, MEGABYTE))
                 .setRangeRowLimitPerDriver(100_000)
@@ -42,7 +54,16 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerDriver(DataSize.of(200, KILOBYTE))
                 .setPartitionedRangeRowLimitPerDriver(30_000)
                 .setPartitionedMaxSizePerOperator(DataSize.of(5, MEGABYTE))
-                .setMaxSizePerFilter(DataSize.of(10, MEGABYTE)));
+                .setMaxSizePerFilter(DataSize.of(10, MEGABYTE))
+                .setWaitPolicy(FIXED)
+                .setMaxWait(new Duration(60, SECONDS))
+                .setBlockingMaxWait(new Duration(10, SECONDS))
+                .setBloomFilterEnabled(false)
+                .setBloomFilterMaxSize(DataSize.of(16, MEGABYTE))
+                .setBloomFilterWaitTimeout(new Duration(1, SECONDS))
+                .setBloomFilterMaxTotalSizePerQuery(DataSize.of(64, MEGABYTE))
+                // HeapSizeParser rounds relative sizes down
+                .setBloomFilterMaxTotalSizePerCoordinator(DataSize.ofBytes(roundToLong(Runtime.getRuntime().maxMemory() * 5.0 / 100, DOWN)).toString()));
     }
 
     @Test
@@ -61,12 +82,20 @@ public class TestDynamicFilterConfig
                 .put("dynamic-filtering.partitioned.range-row-limit-per-driver", "200000")
                 .put("dynamic-filtering.partitioned.max-size-per-operator", "643kB")
                 .put("dynamic-filtering.max-size-per-filter", "3411kB")
+                .put("dynamic-filtering.wait-policy", "ADAPTIVE")
+                .put("dynamic-filtering.max-wait", "2m")
+                .put("dynamic-filtering.blocking-max-wait", "5s")
+                .put("dynamic-filtering.bloom-filter.enabled", "true")
+                .put("dynamic-filtering.bloom-filter.max-size", "4MB")
+                .put("dynamic-filtering.bloom-filter.wait-timeout", "5s")
+                .put("dynamic-filtering.bloom-filter.max-total-size-per-query", "32MB")
+                .put("dynamic-filtering.bloom-filter.max-total-size-per-coordinator", "10%")
                 .buildOrThrow();
 
         DynamicFilterConfig expected = new DynamicFilterConfig()
                 .setEnableDynamicFiltering(false)
                 .setEnableDynamicRowFiltering(false)
-                .setDynamicRowFilterSelectivityThreshold(0.8)
+                .setDynamicRowFilterSelectivityThreshold(Ratio.of(0.8))
                 .setMaxDistinctValuesPerDriver(256)
                 .setMaxSizePerDriver(DataSize.of(64, KILOBYTE))
                 .setRangeRowLimitPerDriver(200000)
@@ -75,8 +104,40 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerDriver(DataSize.of(64, KILOBYTE))
                 .setPartitionedRangeRowLimitPerDriver(200000)
                 .setPartitionedMaxSizePerOperator(DataSize.of(643, KILOBYTE))
-                .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE));
+                .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE))
+                .setWaitPolicy(ADAPTIVE)
+                .setMaxWait(new Duration(2, MINUTES))
+                .setBlockingMaxWait(new Duration(5, SECONDS))
+                .setBloomFilterEnabled(true)
+                .setBloomFilterMaxSize(DataSize.of(4, MEGABYTE))
+                .setBloomFilterWaitTimeout(new Duration(5, SECONDS))
+                .setBloomFilterMaxTotalSizePerQuery(DataSize.of(32, MEGABYTE))
+                .setBloomFilterMaxTotalSizePerCoordinator("10%");
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testSelectivityThresholdValidation()
+    {
+        assertValidates(new DynamicFilterConfig().setDynamicRowFilterSelectivityThreshold(Ratio.ZERO));
+        assertValidates(new DynamicFilterConfig().setDynamicRowFilterSelectivityThreshold(Ratio.ONE));
+        assertFailsValidation(
+                new DynamicFilterConfig().setDynamicRowFilterSelectivityThreshold(Ratio.of(1.1)),
+                "dynamicRowFilterSelectivityThreshold",
+                "must be less than or equal to 1",
+                MaxRatio.class);
+    }
+
+    @Test
+    public void testBloomFilterMaxSizeValidation()
+    {
+        // a filter larger than the exchange client reads could never reach a task
+        assertValidates(new DynamicFilterConfig().setBloomFilterMaxSize(DataSize.of(63, MEGABYTE)));
+        assertFailsValidation(
+                new DynamicFilterConfig().setBloomFilterMaxSize(DataSize.of(64, MEGABYTE)),
+                "bloomFilterMaxSize",
+                "must be less than or equal to 63MB",
+                MaxDataSize.class);
     }
 }

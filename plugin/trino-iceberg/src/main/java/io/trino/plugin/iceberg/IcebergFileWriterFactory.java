@@ -29,6 +29,7 @@ import io.trino.orc.OrcWriterOptions;
 import io.trino.orc.OrcWriterStats;
 import io.trino.orc.OutputStreamOrcDataSink;
 import io.trino.parquet.writer.ParquetWriterOptions;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveCompressionOption;
@@ -50,6 +51,7 @@ import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types;
+import org.apache.parquet.schema.MessageType;
 import org.weakref.jmx.Managed;
 
 import java.io.IOException;
@@ -57,6 +59,7 @@ import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
@@ -83,15 +86,19 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterMinSt
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterValidateMode;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterBatchSize;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterDeltaLengthByteArrayEncodingEnabled;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterDictionaryPageSize;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterPageSize;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterPageValueCount;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetWriterRowGroupMaxRowCount;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isOrcWriterValidate;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetWriterPageIndexEnabled;
 import static io.trino.plugin.iceberg.IcebergTableProperties.ORC_BLOOM_FILTER_FPP_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergUtil.getHiveCompressionCodec;
 import static io.trino.plugin.iceberg.IcebergUtil.getOrcBloomFilterColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.getOrcBloomFilterFpp;
 import static io.trino.plugin.iceberg.IcebergUtil.getParquetBloomFilterColumns;
+import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumnNames;
+import static io.trino.plugin.iceberg.IcebergUtil.resolveParquetDictionaryDisabledColumns;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert;
 import static io.trino.plugin.iceberg.util.OrcTypeConverter.toOrcType;
@@ -115,6 +122,7 @@ public class IcebergFileWriterFactory
     private final OrcReaderOptions orcReaderOptions;
     private final OrcWriterOptions orcWriterOptions;
     private final DataSize parquetRowGroupSize;
+    private final VariantShreddingMode parquetVariantShreddingMode;
 
     @Inject
     public IcebergFileWriterFactory(
@@ -134,12 +142,21 @@ public class IcebergFileWriterFactory
         this.orcReaderOptions = orcReaderConfig.toOrcReaderOptions();
         this.orcWriterOptions = orcWriterConfig.toOrcWriterOptions();
         this.parquetRowGroupSize = parquetWriterConfig.getRowGroupSize();
+        this.parquetVariantShreddingMode = icebergConfig.getParquetVariantShreddingMode();
     }
 
     @Managed
     public OrcWriterStats getOrcWriterStats()
     {
         return orcWriterStats;
+    }
+
+    /// Returns the mode of the session, or else of the table, or else of the catalog.
+    public VariantShreddingMode getParquetVariantShreddingMode(ConnectorSession session, Map<String, String> storageProperties)
+    {
+        return IcebergSessionProperties.getParquetVariantShreddingMode(session)
+                .or(() -> IcebergUtil.getParquetVariantShreddingMode(storageProperties))
+                .orElse(parquetVariantShreddingMode);
     }
 
     public IcebergFileWriter createDataFileWriter(
@@ -153,7 +170,7 @@ public class IcebergFileWriterFactory
     {
         return switch (fileFormat) {
             // TODO use metricsConfig https://github.com/trinodb/trino/issues/9791
-            case PARQUET -> createParquetWriter(MetricsConfig.getDefault(), fileSystem, outputPath, icebergSchema, session, storageProperties);
+            case PARQUET -> createParquetWriter(MetricsConfig.getDefault(), fileSystem, outputPath, icebergSchema, session, storageProperties, getParquetDictionaryDisabledColumnNames(storageProperties));
             case ORC -> createOrcWriter(metricsConfig, fileSystem, outputPath, icebergSchema, session, storageProperties, getOrcStringStatisticsLimit(session));
             case AVRO -> createAvroWriter(fileSystem, outputPath, icebergSchema, storageProperties);
         };
@@ -167,7 +184,8 @@ public class IcebergFileWriterFactory
             Map<String, String> storageProperties)
     {
         return switch (fileFormat) {
-            case PARQUET -> createParquetWriter(MetricsConfig.forPositionDelete(), fileSystem, outputPath, POSITION_DELETE_SCHEMA, session, storageProperties);
+            // The dictionary setting names table columns, so it does not apply to delete files
+            case PARQUET -> createParquetWriter(MetricsConfig.forPositionDelete(), fileSystem, outputPath, POSITION_DELETE_SCHEMA, session, storageProperties, ImmutableSet.of());
             case ORC -> createOrcWriter(MetricsConfig.forPositionDelete(), fileSystem, outputPath, POSITION_DELETE_SCHEMA, session, storageProperties, DataSize.ofBytes(Integer.MAX_VALUE));
             case AVRO -> createAvroWriter(fileSystem, outputPath, POSITION_DELETE_SCHEMA, storageProperties);
         };
@@ -179,7 +197,8 @@ public class IcebergFileWriterFactory
             Location outputPath,
             Schema icebergSchema,
             ConnectorSession session,
-            Map<String, String> storageProperties)
+            Map<String, String> storageProperties,
+            Set<String> dictionaryDisabledColumnNames)
     {
         List<String> fileColumnNames = icebergSchema.columns().stream()
                 .map(Types.NestedField::name)
@@ -194,14 +213,20 @@ public class IcebergFileWriterFactory
 
             RollbackAction rollbackAction = () -> fileSystem.deleteFile(outputPath);
 
+            MessageType parquetSchema = convert(icebergSchema, "table");
+
             ParquetWriterOptions parquetWriterOptions = ParquetWriterOptions.builder()
+                    .setPageIndexEnabled(isParquetWriterPageIndexEnabled(session))
                     .setMaxPageSize(getParquetWriterPageSize(session))
+                    .setMaxDictionaryPageSize(getParquetWriterDictionaryPageSize(session))
                     .setMaxPageValueCount(getParquetWriterPageValueCount(session))
                     .setMaxBlockSize(getParquetWriterRowGroupSize(storageProperties, parquetRowGroupSize))
                     .setMaxRowGroupRowCount(getParquetWriterRowGroupMaxRowCount(session))
                     .setBatchSize(getParquetWriterBatchSize(session))
                     .setBloomFilterColumns(getParquetBloomFilterColumns(storageProperties))
+                    .setDictionaryDisabledColumns(resolveParquetDictionaryDisabledColumns(icebergSchema, parquetSchema, dictionaryDisabledColumnNames))
                     .setUseDeltaLengthByteArrayEncoding(getParquetWriterDeltaLengthByteArrayEncodingEnabled(session))
+                    .setVariantShreddingMode(getParquetVariantShreddingMode(session, storageProperties))
                     .build();
 
             HiveCompressionCodec compressionCodec = getHiveCompressionCodec(PARQUET, storageProperties)
@@ -213,7 +238,7 @@ public class IcebergFileWriterFactory
                     rollbackAction,
                     fileColumnTypes,
                     fileColumnNames,
-                    convert(icebergSchema, "table"),
+                    parquetSchema,
                     makeTypeMap(fileColumnTypes, fileColumnNames),
                     parquetWriterOptions,
                     IntStream.range(0, fileColumnNames.size()).toArray(),

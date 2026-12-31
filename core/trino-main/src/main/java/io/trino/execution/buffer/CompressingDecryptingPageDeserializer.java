@@ -24,30 +24,37 @@ import io.trino.spi.block.BlockEncodingSerde;
 
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
-import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.UnsupportedEncodingException;
 import java.security.GeneralSecurityException;
 import java.util.Optional;
-import java.util.OptionalInt;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.trino.execution.buffer.PagesSerdeUtil.ESTIMATED_AES_CIPHER_RETAINED_SIZE;
-import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NAME;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NONCE_SIZE;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_TAG_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_BLOCK_MASK;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
+import static io.trino.execution.buffer.PagesSerdeUtil.createPageCipher;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
+import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPageUncompressedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.readRawPage;
+import static io.trino.execution.buffer.PagesSerdeUtil.updateEncryptedChunkAssociatedData;
+import static io.trino.spi.StandardErrorCode.CORRUPT_PAGE;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.util.Ciphers.is256BitSecretKeySpec;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static javax.crypto.Cipher.DECRYPT_MODE;
 
@@ -64,8 +71,7 @@ public class CompressingDecryptingPageDeserializer
             Optional<Decompressor> decompressor,
             int decompressorRetainedSize,
             Optional<SecretKey> encryptionKey,
-            int blockSizeInBytes,
-            OptionalInt maxCompressedBlockSizeInBytes)
+            int blockSizeInBytes)
     {
         this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
         requireNonNull(encryptionKey, "encryptionKey is null");
@@ -74,8 +80,7 @@ public class CompressingDecryptingPageDeserializer
                 requireNonNull(decompressor, "decompressor is null"),
                 decompressorRetainedSize,
                 encryptionKey,
-                blockSizeInBytes,
-                maxCompressedBlockSizeInBytes);
+                blockSizeInBytes);
     }
 
     @Override
@@ -103,14 +108,25 @@ public class CompressingDecryptingPageDeserializer
         private final int decompressorRetainedSize;
         private final Optional<SecretKey> encryptionKey;
         private final Optional<Cipher> cipher;
+        private final Slice associatedData;
 
         private final ReadBuffer[] buffers;
+        private final int blockSizeInBytes;
+        private int maxDecompressedBlockSize;
 
-        private SerializedPageInput(Optional<Decompressor> decompressor, int decompressorRetainedSize, Optional<SecretKey> encryptionKey, int blockSizeInBytes, OptionalInt maxCompressedBlockSizeInBytes)
+        private int positionCount;
+        private int uncompressedSize;
+        private int chunkIndex;
+        // the nonce of the first chunk, which every later chunk of the page advances by its index
+        private int firstChunkNoncePrefix;
+        private long firstChunkNonceCounter;
+
+        private SerializedPageInput(Optional<Decompressor> decompressor, int decompressorRetainedSize, Optional<SecretKey> encryptionKey, int blockSizeInBytes)
         {
             this.decompressor = requireNonNull(decompressor, "decompressor is null");
             this.decompressorRetainedSize = decompressorRetainedSize;
             this.encryptionKey = requireNonNull(encryptionKey, "encryptionKey is null");
+            this.blockSizeInBytes = blockSizeInBytes;
 
             buffers = new ReadBuffer[
                     (decompressor.isPresent() ? 1 : 0) // decompression buffer
@@ -118,48 +134,43 @@ public class CompressingDecryptingPageDeserializer
                             + 1 // input buffer
                     ];
             if (decompressor.isPresent()) {
-                int bufferSize = blockSizeInBytes
-                        // to guarantee a single long can always be read entirely
-                        + Long.BYTES;
-                buffers[0] = new ReadBuffer(Slices.allocate(bufferSize));
-                buffers[0].setPosition(bufferSize);
+                buffers[0] = new ReadBuffer(Slices.EMPTY_SLICE);
             }
             if (encryptionKey.isPresent()) {
-                int bufferSize;
-                if (decompressor.isPresent()) {
-                    // to store compressed block size
-                    bufferSize = maxCompressedBlockSizeInBytes.orElseThrow()
-                            // to store compressed block size
-                            + Integer.BYTES
-                            // to guarantee a single long can always be read entirely
-                            + Long.BYTES;
-                }
-                else {
-                    bufferSize = blockSizeInBytes
-                            // to guarantee a single long can always be read entirely
-                            + Long.BYTES;
-                }
-                buffers[buffers.length - 2] = new ReadBuffer(Slices.allocate(bufferSize));
-                buffers[buffers.length - 2].setPosition(bufferSize);
+                buffers[buffers.length - 2] = new ReadBuffer(Slices.EMPTY_SLICE);
 
                 try {
-                    cipher = Optional.of(Cipher.getInstance(SERIALIZED_PAGE_CIPHER_NAME));
+                    cipher = Optional.of(createPageCipher());
                 }
                 catch (GeneralSecurityException e) {
                     throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to create cipher: " + e.getMessage(), e);
                 }
+                associatedData = Slices.allocate(SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE);
             }
             else {
                 cipher = Optional.empty();
+                associatedData = Slices.EMPTY_SLICE;
             }
         }
 
         public int startPage(Slice page)
         {
-            int positionCount = getSerializedPagePositionCount(page);
+            if (encryptionKey.isPresent()) {
+                if (page.length() < SERIALIZED_PAGE_HEADER_SIZE || page.getInt(SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET) != page.length() - SERIALIZED_PAGE_HEADER_SIZE) {
+                    throw new TrinoException(CORRUPT_PAGE, format("Encrypted page of %s bytes does not match its header", page.length()));
+                }
+                chunkIndex = 0;
+            }
+            // a page that failed to read can leave unread bytes behind, which must not be read as the start of this page
+            emptyBuffers();
+            positionCount = getSerializedPagePositionCount(page);
+            uncompressedSize = getSerializedPageUncompressedSizeInBytes(page);
             ReadBuffer buffer = new ReadBuffer(page);
             buffer.setPosition(SERIALIZED_PAGE_HEADER_SIZE);
             buffers[buffers.length - 1] = buffer;
+
+            // every block of the page decompresses to at most the smaller of the block size and the page size
+            maxDecompressedBlockSize = min(blockSizeInBytes, uncompressedSize);
             return positionCount;
         }
 
@@ -215,19 +226,8 @@ public class CompressingDecryptingPageDeserializer
         @Override
         public int read(byte[] destination, int destinationIndex, int length)
         {
-            ReadBuffer buffer = buffers[0];
-            int bytesRemaining = length;
-            while (bytesRemaining > 0) {
-                ensureReadable(min(Long.BYTES, bytesRemaining));
-                int bytesToRead = min(bytesRemaining, buffer.available());
-                int bytesRead = buffer.read(destination, destinationIndex, bytesToRead);
-                if (bytesRead == -1) {
-                    break;
-                }
-                bytesRemaining -= bytesRead;
-                destinationIndex += bytesRead;
-            }
-            return length - bytesRemaining;
+            readBytes(destination, destinationIndex, length);
+            return length;
         }
 
         @Override
@@ -250,7 +250,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int shortsRemaining = length;
             while (shortsRemaining > 0) {
-                ensureReadable(min(Long.BYTES, shortsRemaining * Short.BYTES));
+                ensureReadable(min(shortsRemaining, Long.BYTES / Short.BYTES) * Short.BYTES);
                 int shortsToRead = min(shortsRemaining, buffer.available() / Short.BYTES);
                 buffer.readShorts(destination, destinationIndex, shortsToRead);
                 shortsRemaining -= shortsToRead;
@@ -264,7 +264,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int intsRemaining = length;
             while (intsRemaining > 0) {
-                ensureReadable(min(Long.BYTES, intsRemaining * Integer.BYTES));
+                ensureReadable(min(intsRemaining, Long.BYTES / Integer.BYTES) * Integer.BYTES);
                 int intsToRead = min(intsRemaining, buffer.available() / Integer.BYTES);
                 buffer.readInts(destination, destinationIndex, intsToRead);
                 intsRemaining -= intsToRead;
@@ -278,7 +278,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int longsRemaining = length;
             while (longsRemaining > 0) {
-                ensureReadable(min(Long.BYTES, longsRemaining * Long.BYTES));
+                ensureReadable(Long.BYTES);
                 int longsToRead = min(longsRemaining, buffer.available() / Long.BYTES);
                 buffer.readLongs(destination, destinationIndex, longsToRead);
                 longsRemaining -= longsToRead;
@@ -292,7 +292,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int floatsRemaining = length;
             while (floatsRemaining > 0) {
-                ensureReadable(min(Long.BYTES, floatsRemaining * Float.BYTES));
+                ensureReadable(min(floatsRemaining, Long.BYTES / Float.BYTES) * Float.BYTES);
                 int floatsToRead = min(floatsRemaining, buffer.available() / Float.BYTES);
                 buffer.readFloats(destination, destinationIndex, floatsToRead);
                 floatsRemaining -= floatsToRead;
@@ -306,7 +306,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int doublesRemaining = length;
             while (doublesRemaining > 0) {
-                ensureReadable(min(Long.BYTES, doublesRemaining * Double.BYTES));
+                ensureReadable(Double.BYTES);
                 int doublesToRead = min(doublesRemaining, buffer.available() / Double.BYTES);
                 buffer.readDoubles(destination, destinationIndex, doublesToRead);
                 doublesRemaining -= doublesToRead;
@@ -333,8 +333,31 @@ public class CompressingDecryptingPageDeserializer
             if (buffers[0].available() >= bytes) {
                 return;
             }
-            decrypt();
-            decompress();
+            refill(bytes);
+        }
+
+        private void refill(int bytes)
+        {
+            while (buffers[0].available() < bytes) {
+                if (!hasUndecodedData()) {
+                    throw new TrinoException(CORRUPT_PAGE, format("Cannot read %s bytes with %s bytes left in the page", bytes, buffers[0].available()));
+                }
+                // a chunk holds one block, so decompressing it empties the decryption buffer before the next chunk is decrypted;
+                // without compression, the unread tail of the previous chunk is carried into the next
+                decrypt();
+                decompress();
+            }
+        }
+
+        private boolean hasUndecodedData()
+        {
+            // buffers[0] is read directly; the others hold page data that is not yet decrypted or decompressed
+            for (int i = 1; i < buffers.length; i++) {
+                if (buffers[i].available() > 0) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void decrypt()
@@ -344,48 +367,73 @@ public class CompressingDecryptingPageDeserializer
             }
 
             ReadBuffer source = buffers[buffers.length - 1];
-            if (source.available() == 0) {
-                return;
+            // a page is never read past its last chunk, so a missing or partial chunk means the page was cut
+            if (source.available() < Integer.BYTES + SERIALIZED_PAGE_CIPHER_NONCE_SIZE + SERIALIZED_PAGE_CIPHER_TAG_SIZE) {
+                throw new TrinoException(CORRUPT_PAGE, format("Encrypted page ends %s bytes into chunk %s", source.available(), chunkIndex));
             }
 
-            ReadBuffer sink = buffers[buffers.length - 2];
-            int bytesPreserved = sink.rollOver();
-
             int encryptedSize = source.readInt();
-            int ivSize = cipher.orElseThrow().getBlockSize();
-            IvParameterSpec iv = new IvParameterSpec(
+            // the rest of the page after the nonce, which only the last chunk fills
+            int maxEncryptedSize = source.available() - SERIALIZED_PAGE_CIPHER_NONCE_SIZE;
+            // a chunk holds one block, with its marker when compressing
+            if (encryptedSize < SERIALIZED_PAGE_CIPHER_TAG_SIZE || encryptedSize > maxEncryptedSize || encryptedSize > blockSizeInBytes + Integer.BYTES + SERIALIZED_PAGE_CIPHER_TAG_SIZE) {
+                throw new TrinoException(CORRUPT_PAGE, format("Invalid encrypted chunk size %s with %s bytes left in the page after the nonce and a block size of %s", encryptedSize, maxEncryptedSize, blockSizeInBytes));
+            }
+
+            int noncePrefix = source.getSlice().getInt(source.getPosition());
+            long nonceCounter = source.getSlice().getLong(source.getPosition() + Integer.BYTES);
+            if (chunkIndex == 0) {
+                firstChunkNoncePrefix = noncePrefix;
+                firstChunkNonceCounter = nonceCounter;
+            }
+            else if (noncePrefix != firstChunkNoncePrefix || nonceCounter != firstChunkNonceCounter + chunkIndex) {
+                throw new TrinoException(CORRUPT_PAGE, format("Encrypted chunk %s does not continue the nonce sequence of its page", chunkIndex));
+            }
+            GCMParameterSpec parameterSpec = new GCMParameterSpec(
+                    SERIALIZED_PAGE_CIPHER_TAG_SIZE * Byte.SIZE,
                     source.getSlice().byteArray(),
                     source.getSlice().byteArrayOffset() + source.getPosition(),
-                    ivSize);
-            source.setPosition(source.getPosition() + ivSize);
+                    SERIALIZED_PAGE_CIPHER_NONCE_SIZE);
+            source.setPosition(source.getPosition() + SERIALIZED_PAGE_CIPHER_NONCE_SIZE);
 
-            Cipher cipher = initCipher(encryptionKey.get(), iv);
+            boolean lastChunk = encryptedSize == maxEncryptedSize;
+            Cipher cipher = initCipher(encryptionKey.get(), parameterSpec);
+            updateEncryptedChunkAssociatedData(cipher, associatedData, positionCount, chunkIndex, lastChunk, uncompressedSize);
+            ReadBuffer sink = buffers[buffers.length - 2];
+            // grows with the pages, up to one block with its marker, or a partly read long and one block when the page is not compressed
+            int bytesPreserved = sink.rollOver(encryptedSize - SERIALIZED_PAGE_CIPHER_TAG_SIZE, blockSizeInBytes + Long.BYTES);
             int decryptedSize;
             try {
-                // Do not refactor into single doFinal call, performance and allocation rate are significantly worse
-                // See https://github.com/trinodb/trino/pull/5557
-                decryptedSize = cipher.update(
+                // GCM update buffers all ciphertext until doFinal verifies the tag, copying the whole chunk,
+                // so a single doFinal call decrypts straight into the sink
+                decryptedSize = cipher.doFinal(
                         source.getSlice().byteArray(),
                         source.getSlice().byteArrayOffset() + source.getPosition(),
                         encryptedSize,
                         sink.getSlice().byteArray(),
                         sink.getSlice().byteArrayOffset() + bytesPreserved);
-                decryptedSize += cipher.doFinal(
-                        sink.getSlice().byteArray(),
-                        sink.getSlice().byteArrayOffset() + bytesPreserved + decryptedSize);
             }
             catch (GeneralSecurityException e) {
-                throw new TrinoException(GENERIC_INTERNAL_ERROR, "Cannot decrypt previously encrypted data: " + e.getMessage(), e);
+                throw new TrinoException(CORRUPT_PAGE, "Cannot decrypt previously encrypted data: " + e.getMessage(), e);
             }
             source.setPosition(source.getPosition() + encryptedSize);
             sink.setLimit(bytesPreserved + decryptedSize);
+            chunkIndex++;
+
+            // the page size is authenticated only by the last chunk, so it bounds only that chunk's block
+            if (lastChunk) {
+                maxDecompressedBlockSize = min(blockSizeInBytes, uncompressedSize);
+            }
+            else {
+                maxDecompressedBlockSize = blockSizeInBytes;
+            }
         }
 
-        private Cipher initCipher(SecretKey key, IvParameterSpec iv)
+        private Cipher initCipher(SecretKey key, GCMParameterSpec parameterSpec)
         {
             Cipher cipher = this.cipher.orElseThrow(() -> new VerifyException("cipher is expected to be present"));
             try {
-                cipher.init(DECRYPT_MODE, key, iv);
+                cipher.init(DECRYPT_MODE, key, parameterSpec);
             }
             catch (GeneralSecurityException e) {
                 throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to init cipher: " + e.getMessage(), e);
@@ -406,12 +454,16 @@ public class CompressingDecryptingPageDeserializer
                 return;
             }
 
-            ReadBuffer sink = buffers[0];
-            int bytesPreserved = sink.rollOver();
-
             int compressedBlockMarker = source.readInt();
             int blockSize = getCompressedBlockSize(compressedBlockMarker);
             boolean compressed = isCompressed(compressedBlockMarker);
+            if (blockSize > source.available()) {
+                throw new TrinoException(CORRUPT_PAGE, format("Invalid compressed block size %s with %s bytes left in the page", blockSize, source.available()));
+            }
+
+            ReadBuffer sink = buffers[0];
+            // grows with the pages, up to a partly read long plus one block
+            int bytesPreserved = sink.rollOver(maxDecompressedBlockSize, blockSizeInBytes + Long.BYTES);
 
             int decompressedSize;
             if (compressed) {
@@ -443,7 +495,15 @@ public class CompressingDecryptingPageDeserializer
 
         public void finishPage()
         {
+            // the last chunk was decrypted exactly when at least one chunk was read and nothing follows it
+            if (encryptionKey.isPresent() && (chunkIndex == 0 || buffers[buffers.length - 1].available() != 0)) {
+                throw new TrinoException(CORRUPT_PAGE, format("Encrypted page was not read through its last chunk (chunks read: %s)", chunkIndex));
+            }
             buffers[buffers.length - 1] = null;
+        }
+
+        private void emptyBuffers()
+        {
             for (ReadBuffer buffer : buffers) {
                 if (buffer != null) {
                     buffer.setPosition(buffer.getSlice().length());
@@ -455,7 +515,10 @@ public class CompressingDecryptingPageDeserializer
         @Override
         public int read()
         {
-            return readByte();
+            if (buffers[0].available() == 0 && !hasUndecodedData()) {
+                return -1;
+            }
+            return readUnsignedByte();
         }
 
         @Override
@@ -508,7 +571,7 @@ public class CompressingDecryptingPageDeserializer
             long size = INSTANCE_SIZE;
             size += sizeOf(decompressor, _ -> decompressorRetainedSize);
             size += sizeOf(encryptionKey, _ -> ENCRYPTION_KEY_RETAINED_SIZE);
-            size += sizeOf(cipher, _ -> ESTIMATED_AES_CIPHER_RETAINED_SIZE);
+            size += sizeOf(cipher, _ -> ESTIMATED_AES_CIPHER_RETAINED_SIZE + associatedData.getRetainedSize());
             for (ReadBuffer input : buffers) {
                 if (input != null) {
                     size += input.getRetainedSizeInBytes();
@@ -521,7 +584,7 @@ public class CompressingDecryptingPageDeserializer
         public void readBytes(OutputStream out, int length)
                 throws IOException
         {
-            throw new UnsupportedEncodingException();
+            throw new UnsupportedOperationException();
         }
 
         @Override
@@ -541,7 +604,7 @@ public class CompressingDecryptingPageDeserializer
     {
         private static final int INSTANCE_SIZE = instanceSize(ReadBuffer.class);
 
-        private final Slice slice;
+        private Slice slice;
         private int position;
         private int limit;
 
@@ -577,12 +640,23 @@ public class CompressingDecryptingPageDeserializer
             this.limit = limit;
         }
 
-        public int rollOver()
+        /**
+         * Moves the unread bytes to the start and grows the buffer to fit {@code bytesToAppend} more bytes after them.
+         * When it grows, the new capacity is double the old one, capped at {@code maxCapacity}, or the required size if larger.
+         */
+        public int rollOver(int bytesToAppend, int maxCapacity)
         {
             int bytesToCopy = available();
-            if (bytesToCopy != 0) {
-                slice.setBytes(0, slice, position, bytesToCopy);
+            int requiredCapacity = bytesToCopy + bytesToAppend;
+            Slice target = slice;
+            if (slice.length() < requiredCapacity) {
+                int newCapacity = max(requiredCapacity, min(maxCapacity, slice.length() * 2));
+                target = Slices.allocate(newCapacity);
             }
+            if (bytesToCopy != 0) {
+                target.setBytes(0, slice, position, bytesToCopy);
+            }
+            slice = target;
             position = 0;
             return bytesToCopy;
         }
@@ -634,14 +708,6 @@ public class CompressingDecryptingPageDeserializer
             double value = slice.getDouble(position);
             position += Double.BYTES;
             return value;
-        }
-
-        public int read(byte[] destination, int destinationIndex, int length)
-        {
-            int bytesToRead = min(length, slice.length() - position);
-            slice.getBytes(position, destination, destinationIndex, bytesToRead);
-            position += bytesToRead;
-            return bytesToRead;
         }
 
         public void readBytes(byte[] destination, int destinationIndex, int length)

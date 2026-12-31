@@ -303,6 +303,44 @@ public class PlanFragment
                 languageFunctions);
     }
 
+    public PlanFragment withPartitionCount(OptionalInt partitionCount)
+    {
+        return new PlanFragment(
+                id,
+                root,
+                symbols,
+                partitioning,
+                partitionCount,
+                partitionedSources,
+                partitionedSourcesSet,
+                partitionedSourceNodes,
+                remoteSourceNodes,
+                outputPartitioningScheme,
+                outputSkewedBucketCount,
+                statsAndCosts,
+                activeCatalogs,
+                languageFunctions);
+    }
+
+    public PlanFragment withoutStatsAndCosts()
+    {
+        return new PlanFragment(
+                id,
+                root,
+                symbols,
+                partitioning,
+                partitionCount,
+                partitionedSources,
+                partitionedSourcesSet,
+                partitionedSourceNodes,
+                remoteSourceNodes,
+                outputPartitioningScheme,
+                outputSkewedBucketCount,
+                StatsAndCosts.empty(),
+                activeCatalogs,
+                languageFunctions);
+    }
+
     @Override
     public String toString()
     {

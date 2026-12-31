@@ -34,6 +34,7 @@ import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
 import io.trino.execution.buffer.OutputBufferStatus;
 import io.trino.execution.buffer.OutputBuffers;
+import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
@@ -115,7 +116,9 @@ public class PipelinedStageExecution
     private final Map<PlanFragmentId, PipelinedOutputBufferManager> outputBufferManagers;
     private final TaskLifecycleListener taskLifecycleListener;
     private final InternalNodeManager nodeManager;
-    private final Optional<int[]> bucketToPartition;
+    // the partition count of the stage's input exchanges, which its tasks learn from their fragment
+    private final OptionalInt partitionCount;
+    private final int[] bucketToPartition;
     private final OptionalInt skewedBucketCount;
     private final Map<PlanFragmentId, RemoteSourceNode> exchangeSources;
     private final int attempt;
@@ -142,7 +145,8 @@ public class PipelinedStageExecution
             TaskLifecycleListener taskLifecycleListener,
             InternalNodeManager nodeManager,
             Executor executor,
-            Optional<int[]> bucketToPartition,
+            OptionalInt partitionCount,
+            int[] bucketToPartition,
             OptionalInt skewedBucketCount,
             int attempt)
     {
@@ -159,6 +163,7 @@ public class PipelinedStageExecution
                 outputBufferManagers,
                 taskLifecycleListener,
                 nodeManager,
+                partitionCount,
                 bucketToPartition,
                 skewedBucketCount,
                 exchangeSources.buildOrThrow(),
@@ -173,7 +178,8 @@ public class PipelinedStageExecution
             Map<PlanFragmentId, PipelinedOutputBufferManager> outputBufferManagers,
             TaskLifecycleListener taskLifecycleListener,
             InternalNodeManager nodeManager,
-            Optional<int[]> bucketToPartition,
+            OptionalInt partitionCount,
+            int[] bucketToPartition,
             OptionalInt skewedBucketCount,
             Map<PlanFragmentId, RemoteSourceNode> exchangeSources,
             int attempt)
@@ -183,6 +189,7 @@ public class PipelinedStageExecution
         this.outputBufferManagers = ImmutableMap.copyOf(requireNonNull(outputBufferManagers, "outputBufferManagers is null"));
         this.taskLifecycleListener = requireNonNull(taskLifecycleListener, "taskLifecycleListener is null");
         this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
+        this.partitionCount = requireNonNull(partitionCount, "partitionCount is null");
         this.bucketToPartition = requireNonNull(bucketToPartition, "bucketToPartition is null");
         this.skewedBucketCount = requireNonNull(skewedBucketCount, "skewedBucketCount is null");
         this.exchangeSources = ImmutableMap.copyOf(requireNonNull(exchangeSources, "exchangeSources is null"));
@@ -303,7 +310,8 @@ public class PipelinedStageExecution
                 node,
                 partition,
                 attempt,
-                bucketToPartition,
+                partitionCount,
+                Optional.of(bucketToPartition),
                 skewedBucketCount,
                 outputBuffers,
                 initialSplits,
@@ -391,6 +399,12 @@ public class PipelinedStageExecution
                     stateMachine.transitionToFinished();
                 }
             }
+        }
+
+        // a flushing or finished stage cancels its source stages, so their buffers need no update
+        State state = stateMachine.getState();
+        if (!taskStatus.abandonedRemoteSources().isEmpty() && state != FLUSHING && !state.isDone()) {
+            abandonOutputBuffers(taskStatus.taskId(), taskStatus.abandonedRemoteSources());
         }
     }
 
@@ -504,6 +518,31 @@ public class PipelinedStageExecution
         }
     }
 
+    /**
+     * A task that stopped reading a remote source before it learned about all its source tasks never destroys
+     * its output buffers on the source tasks it does not know. Make all source tasks, including future ones, destroy them,
+     * so that they do not fill up and block the source tasks.
+     */
+    private synchronized void abandonOutputBuffers(TaskId taskId, Set<PlanNodeId> abandonedRemoteSources)
+    {
+        OutputBufferId outputBufferId = new OutputBufferId(taskId.partitionId());
+        exchangeSources.forEach((sourceFragment, remoteSource) -> {
+            if (!abandonedRemoteSources.contains(remoteSource.getId())) {
+                return;
+            }
+            PipelinedOutputBufferManager outputBufferManager = outputBufferManagers.get(sourceFragment);
+            PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
+            outputBufferManager.abandonBuffer(outputBufferId);
+            PipelinedOutputBuffers newOutputBuffers = outputBufferManager.getOutputBuffers();
+            if (newOutputBuffers.equals(outputBuffers)) {
+                return;
+            }
+            for (RemoteTask sourceTask : sourceTasks.get(sourceFragment)) {
+                sourceTask.setOutputBuffers(newOutputBuffers);
+            }
+        });
+    }
+
     private synchronized void updateSourceTasksOutputBuffers(Consumer<PipelinedOutputBufferManager> updater)
     {
         for (PlanFragmentId sourceFragment : exchangeSources.keySet()) {
@@ -585,7 +624,7 @@ public class PipelinedStageExecution
         // Fetch the results from the buffer assigned to the task based on id
         URI exchangeLocation = sourceTask.getTaskStatus().self();
         URI splitLocation = uriBuilderFrom(exchangeLocation).appendPath("results").appendPath(String.valueOf(destinationTask.getTaskId().partitionId())).build();
-        return new Split(REMOTE_CATALOG_HANDLE, new RemoteSplit(new DirectExchangeInput(sourceTask.getTaskId(), splitLocation.toString())));
+        return new Split(REMOTE_CATALOG_HANDLE, new RemoteSplit(new DirectExchangeInput(sourceTask.getTaskId(), splitLocation.toString(), sourceTask.getNodeInstanceId())));
     }
 
     private static class PipelinedStageStateMachine

@@ -60,6 +60,7 @@ import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.plugin.deltalake.DeltaLakeColumnType.REGULAR;
 import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
 import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.createTable;
+import static io.trino.plugin.deltalake.metastore.DeltaTableType.EXTERNAL_TABLE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -78,7 +79,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
     private final TransactionLogReaderFactory transactionLogReaderFactory;
     private final TransactionLogAccess transactionLogAccess;
     private final CachingExtendedStatisticsAccess statistics;
-    private final DeltaLakeTableStatisticsProvider tableStatisticsProvider;
+    private final FileBasedTableStatisticsProvider tableStatisticsProvider;
 
     public TestDeltaLakeFileBasedTableStatisticsProvider()
     {
@@ -100,7 +101,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
                 newDirectExecutorService(),
                 transactionLogReaderFactory);
 
-        statistics = new CachingExtendedStatisticsAccess(new MetaDirStatisticsAccess(new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()), new JsonCodecFactory().jsonCodec(ExtendedStatistics.class)));
+        statistics = new CachingExtendedStatisticsAccess(new MetaDirStatisticsAccess(new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()), new JsonCodecFactory().jsonCodec(ExtendedStatistics.class)), new DeltaLakeConfig());
         tableStatisticsProvider = new FileBasedTableStatisticsProvider(
                 typeManager,
                 transactionLogAccess,
@@ -127,7 +128,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
         return new DeltaLakeTableHandle(
                 schemaTableName.getSchemaName(),
                 schemaTableName.getTableName(),
-                false,
+                EXTERNAL_TABLE,
                 tableLocation,
                 metadataEntry,
                 new ProtocolEntry(1, 2, Optional.empty(), Optional.empty()),
@@ -257,7 +258,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
         DeltaLakeTableHandle tableHandleWithUnenforcedConstraint = new DeltaLakeTableHandle(
                 tableHandle.getSchemaName(),
                 tableHandle.getTableName(),
-                tableHandle.isManaged(),
+                tableHandle.tableType(),
                 tableHandle.getLocation(),
                 tableHandle.getMetadataEntry(),
                 tableHandle.getProtocolEntry(),
@@ -281,7 +282,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
         DeltaLakeTableHandle tableHandleWithNoneEnforcedConstraint = new DeltaLakeTableHandle(
                 tableHandle.getSchemaName(),
                 tableHandle.getTableName(),
-                tableHandle.isManaged(),
+                tableHandle.tableType(),
                 tableHandle.getLocation(),
                 tableHandle.getMetadataEntry(),
                 tableHandle.getProtocolEntry(),
@@ -295,7 +296,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
         DeltaLakeTableHandle tableHandleWithNoneUnenforcedConstraint = new DeltaLakeTableHandle(
                 tableHandle.getSchemaName(),
                 tableHandle.getTableName(),
-                tableHandle.isManaged(),
+                tableHandle.tableType(),
                 tableHandle.getLocation(),
                 tableHandle.getMetadataEntry(),
                 tableHandle.getProtocolEntry(),
@@ -394,6 +395,35 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
     }
 
     @Test
+    public void testStatisticsForProjectedColumns()
+    {
+        DeltaLakeColumnHandle bigintColumn = new DeltaLakeColumnHandle("l", BIGINT, OptionalInt.empty(), "l", BIGINT, REGULAR, Optional.empty());
+        DeltaLakeColumnHandle doubleColumn = new DeltaLakeColumnHandle("dou", DOUBLE, OptionalInt.empty(), "dou", DOUBLE, REGULAR, Optional.empty());
+        DeltaLakeTableHandle tableHandle = registerTable("parquet_struct_statistics");
+
+        TableStatistics allColumns = getTableStatistics(SESSION, tableHandle);
+        TableStatistics projectedColumns = getTableStatistics(SESSION, tableHandle.withProjectedColumns(ImmutableSet.of(bigintColumn, doubleColumn)));
+
+        assertThat(projectedColumns.getRowCount()).isEqualTo(Estimate.of(9));
+        assertThat(projectedColumns.getColumnStatistics().keySet()).containsExactlyInAnyOrder(bigintColumn, doubleColumn);
+        assertThat(allColumns.getColumnStatistics()).containsKeys(bigintColumn, doubleColumn);
+        assertThat(projectedColumns.getColumnStatistics().get(bigintColumn).getRange().get().getMin()).isEqualTo(-10000000.0);
+        assertThat(projectedColumns.getColumnStatistics().get(doubleColumn).getRange().get().getMax()).isEqualTo(0.321);
+    }
+
+    @Test
+    public void testStatisticsForEmptyProjection()
+    {
+        DeltaLakeTableHandle tableHandle = registerTable("parquet_struct_statistics");
+
+        TableStatistics allColumns = getTableStatistics(SESSION, tableHandle);
+        TableStatistics noColumns = getTableStatistics(SESSION, tableHandle.withProjectedColumns(ImmutableSet.of()));
+
+        assertThat(noColumns.getRowCount()).isEqualTo(allColumns.getRowCount());
+        assertThat(noColumns.getColumnStatistics()).isEmpty();
+    }
+
+    @Test
     public void testStatisticsParquetParsedStatisticsNaNValues()
     {
         // The transaction log for this table was created so that the checkpoints only write struct statistics, not json statistics
@@ -483,7 +513,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
         catch (IOException e) {
             throw new RuntimeException(e);
         }
-        return tableStatisticsProvider.getTableStatistics(session, tableHandle, tableSnapshot, Optional.empty());
+        return tableStatisticsProvider.withExtendedStatistics(session, tableHandle, Optional.empty(), tableStatisticsProvider.getFileStatistics(session, tableHandle, tableSnapshot, Optional.empty()));
     }
 
     private Optional<ExtendedStatistics> readExtendedStatisticsFromTableResource(String tableLocationResourceName)

@@ -40,7 +40,7 @@ import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.parquet.variant.ParquetOriginalFieldNames;
 import io.trino.parquet.variant.ShreddedVariantAssembler;
-import io.trino.parquet.variant.VariantShreddingSchema;
+import io.trino.parquet.variant.VariantGroupLayout;
 import io.trino.plugin.hoglake.HoglakeParquetFooterCache.Lookup;
 import io.trino.plugin.hoglake.HoglakeParquetFooterCache.ParsedFooter;
 import io.trino.spi.TrinoException;
@@ -580,10 +580,10 @@ public class HoglakePageSourceProvider
         // Parse shredded VARIANT columns first, which rejects shredded object fields that differ
         // only by case. They have the same lowercase name, so the column IO and the reader below
         // cannot tell them apart, and fail with errors that do not name the column.
-        List<Optional<VariantShreddingSchema>> shreddings = new ArrayList<>();
+        List<Optional<VariantGroupLayout>> shreddings = new ArrayList<>();
         Optional<ParquetOriginalFieldNames> originalNames = Optional.empty();
         for (int i = 0; i < columns.size(); i++) {
-            Optional<VariantShreddingSchema> shredding = Optional.empty();
+            Optional<VariantGroupLayout> shredding = Optional.empty();
             if (bindings.get(i).isPresent() && HoglakeParquetFields.isShreddedVariant(columns.get(i), bindings.get(i).get())) {
                 // Shredded object keys are case-sensitive, and only the Thrift schema keeps their case
                 if (originalNames.isEmpty()) {
@@ -613,16 +613,16 @@ public class HoglakePageSourceProvider
                 continue;
             }
             if (shreddings.get(i).isPresent()) {
-                VariantShreddingSchema shredding = shreddings.get(i).get();
+                VariantGroupLayout shredding = shreddings.get(i).get();
                 ColumnIO groupColumn = lookupColumnByName(messageColumn, bindings.get(i).get().getName());
                 if (variantPathAssembly && variantLazyResidual && column.variantPathTree().isPresent() && readsResidualLazily(shredding, bindings.get(i).get())) {
                     // The top-level metadata and value columns are separate channels, which the assembler
                     // loads only for the batches that need them. Their reads are planned separately, so that
                     // the reads of the other columns do not include them.
                     List<RowType.Field> physicalFields = shredding.physicalType().getFields();
-                    Field typedValue = constructField(RowType.from(List.of(physicalFields.get(2))), groupColumn).orElseThrow();
-                    Field metadata = constructField(RowType.from(List.of(physicalFields.get(0))), groupColumn).orElseThrow();
-                    Field value = constructField(RowType.from(List.of(physicalFields.get(1))), groupColumn).orElseThrow();
+                    Field typedValue = constructField(dataSource.getId(), RowType.from(List.of(physicalFields.get(2))), groupColumn).orElseThrow();
+                    Field metadata = constructField(dataSource.getId(), RowType.from(List.of(physicalFields.get(0))), groupColumn).orElseThrow();
+                    Field value = constructField(dataSource.getId(), RowType.from(List.of(physicalFields.get(1))), groupColumn).orElseThrow();
                     separatelyPlannedColumns.add(leafPath(metadata));
                     separatelyPlannedColumns.add(leafPath(value));
                     if (!predicate.isAll()) {
@@ -642,7 +642,7 @@ public class HoglakePageSourceProvider
                             false));
                     continue;
                 }
-                Field field = constructField(shredding.physicalType(), groupColumn).orElseThrow();
+                Field field = constructField(dataSource.getId(), shredding.physicalType(), groupColumn).orElseThrow();
                 if (!predicate.isAll()) {
                     // Exclude VARIANT column chunks from speculative prefetch when a predicate
                     // may filter out batches before the lazy block is materialized, while
@@ -700,11 +700,11 @@ public class HoglakePageSourceProvider
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, predicateSchema);
         TupleDomain<ColumnDescriptor> parquetDomain = parquetPredicate(fileSchema, descriptorsByPath, predicate);
         Set<ColumnDescriptor> projectedDescriptors = projectedPrimitiveDescriptors(parquetColumns);
-        Optional<TupleDomainParquetPredicate> parquetPredicate;
+        List<TupleDomainParquetPredicate> parquetPredicates;
         List<RowGroupInfo> rowGroups;
         if (parquetDomain.isNone()) {
             rowGroups = List.of();
-            parquetPredicate = Optional.empty();
+            parquetPredicates = List.of();
         }
         else {
             try {
@@ -713,10 +713,10 @@ public class HoglakePageSourceProvider
                 if (canUsePagePruning(parquetDomain, projectedDescriptors)) {
                     rowGroups = disablePagePruningWhereOffsetIndexMissing(rowGroups, projectedDescriptors);
                     boolean anyRowGroupIndexed = rowGroups.stream().anyMatch(rowGroup -> rowGroup.columnIndexStore().isPresent());
-                    parquetPredicate = anyRowGroupIndexed ? Optional.of(builtPredicate) : Optional.empty();
+                    parquetPredicates = anyRowGroupIndexed ? List.of(builtPredicate) : List.of();
                 }
                 else {
-                    parquetPredicate = Optional.empty();
+                    parquetPredicates = List.of();
                 }
             }
             catch (ParquetCorruptionException e) {
@@ -724,7 +724,7 @@ public class HoglakePageSourceProvider
                 // corruption will still fail when constructing metadata or reading the data.
                 TupleDomainParquetPredicate allowAllPredicate = buildPredicate(fileSchema, TupleDomain.all(), descriptorsByPath, DateTimeZone.UTC);
                 rowGroups = filterRowGroups(split, dataSource, parquetMetadata, TupleDomain.all(), allowAllPredicate, descriptorsByPath, options);
-                parquetPredicate = Optional.empty();
+                parquetPredicates = List.of();
             }
         }
 
@@ -760,7 +760,7 @@ public class HoglakePageSourceProvider
                 allocation,
                 options,
                 exception -> HoglakePageSource.handleException(dataSource.getId(), exception),
-                parquetPredicate,
+                parquetPredicates,
                 Optional.empty(),
                 Optional.empty(),
                 false,
@@ -778,7 +778,7 @@ public class HoglakePageSourceProvider
      * The layout of a shredded top-level VARIANT column. Like {@link #readerField},
      * an unsupported layout fails naming the column and the data file.
      */
-    private static VariantShreddingSchema shreddingSchema(
+    private static VariantGroupLayout shreddingSchema(
             HoglakeColumnHandle column,
             org.apache.parquet.schema.Type parquetField,
             MessageType fileSchema,
@@ -792,7 +792,7 @@ public class HoglakePageSourceProvider
                 .findFirst()
                 .orElseThrow();
         try {
-            VariantShreddingSchema shredding = VariantShreddingSchema.fromParquet(parquetField.asGroupType(), originalNames.children().get(index), dataSource.getId());
+            VariantGroupLayout shredding = VariantGroupLayout.fromParquet(parquetField.asGroupType(), originalNames.children().get(index), dataSource.getId());
             // A column of pushed-down subscripts reads only the shredded columns of their paths
             return column.variantPathTree().map(shredding::prune).orElse(shredding);
         }
@@ -812,7 +812,7 @@ public class HoglakePageSourceProvider
      * and {@code value} lazily: a {@code typed_value} column, whose definition levels tell
      * the null rows, and a {@code value} column.
      */
-    private static boolean readsResidualLazily(VariantShreddingSchema shredding, org.apache.parquet.schema.Type physical)
+    private static boolean readsResidualLazily(VariantGroupLayout shredding, org.apache.parquet.schema.Type physical)
     {
         return shredding.value().typedValue().isPresent() && physical.asGroupType().containsField("value");
     }
@@ -897,7 +897,8 @@ public class HoglakePageSourceProvider
         }
         else if (field instanceof VariantField variant) {
             collectPrimitiveDescriptors(variant.getMetadata(), descriptors);
-            collectPrimitiveDescriptors(variant.getValue(), descriptors);
+            // HoglakeParquetFields constructs only unshredded VARIANT fields
+            variant.getValue().untypedValue().ifPresent(value -> collectPrimitiveDescriptors(value, descriptors));
         }
         else if (field instanceof GroupField group) {
             for (Optional<Field> child : group.getChildren()) {
@@ -1061,7 +1062,7 @@ public class HoglakePageSourceProvider
      */
     static void checkNoCaseCollision(MessageType fileSchema, ParquetMetadata parquetMetadata, List<HoglakeColumnHandle> columns, String path)
     {
-        // The names are lowercase, so names that differ only by case are repeated
+        // The names are lowercase, except inside variants, so names that differ only by case are repeated
         if (!hasRepeatedName(fileSchema)) {
             return;
         }
@@ -1094,7 +1095,7 @@ public class HoglakePageSourceProvider
     {
         Set<String> names = new HashSet<>();
         return group.getFields().stream().anyMatch(field ->
-                !names.add(field.getName()) || (!field.isPrimitive() && hasRepeatedName(field.asGroupType())));
+                !names.add(field.getName().toLowerCase(ENGLISH)) || (!field.isPrimitive() && hasRepeatedName(field.asGroupType())));
     }
 
     /**
@@ -1109,7 +1110,7 @@ public class HoglakePageSourceProvider
         GroupType group = field.asGroupType();
         Set<String> names = new HashSet<>();
         Set<String> repeatedNames = group.getFields().stream()
-                .map(org.apache.parquet.schema.Type::getName)
+                .map(nested -> nested.getName().toLowerCase(ENGLISH))
                 .filter(name -> !names.add(name))
                 .collect(toImmutableSet());
         if (!repeatedNames.isEmpty()) {

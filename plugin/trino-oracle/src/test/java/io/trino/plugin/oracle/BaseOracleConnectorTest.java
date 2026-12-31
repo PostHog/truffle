@@ -39,6 +39,7 @@ import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 public abstract class BaseOracleConnectorTest
         extends BaseJdbcConnectorTest
@@ -152,18 +153,6 @@ public abstract class BaseOracleConnectorTest
     public void testShowColumns()
     {
         assertThat(query("SHOW COLUMNS FROM orders")).result().matches(getDescribeOrdersResult());
-    }
-
-    @Test
-    @Override
-    public void testInformationSchemaFiltering()
-    {
-        assertQuery(
-                "SELECT table_name FROM information_schema.tables WHERE table_name = 'orders' LIMIT 1",
-                "SELECT 'orders' table_name");
-        assertQuery(
-                "SELECT table_name FROM information_schema.columns WHERE data_type = 'decimal(19,0)' AND table_name = 'customer' AND column_name = 'custkey' LIMIT 1",
-                "SELECT 'customer' table_name");
     }
 
     @Override
@@ -400,6 +389,32 @@ public abstract class BaseOracleConnectorTest
     }
 
     @Test
+    public void testPredicatePushdownWithEmptyString()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_empty_string_pushdown",
+                "(id varchar(1), a_varchar varchar(1), a_char char(1))",
+                List.of(
+                        "'1', 'a', 'a'",
+                        "'2', 'b', 'b'",
+                        "'3', NULL, NULL"))) {
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE a_varchar <> ''"))
+                    .matches("VALUES '1', '2'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE a_varchar > ''"))
+                    .matches("VALUES '1', '2'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE a_varchar NOT IN ('a', '')"))
+                    .matches("VALUES '2'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE a_char NOT IN (CHAR 'a', CHAR '')"))
+                    .matches("VALUES '2'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertQueryFails("DELETE FROM " + table.getName() + " WHERE a_varchar <> ''", MODIFYING_ROWS_MESSAGE);
+        }
+    }
+
+    @Test
     public void testTooLargeDomainCompactionThreshold()
     {
         assertQueryFails(
@@ -624,5 +639,11 @@ public abstract class BaseOracleConnectorTest
     protected String getUser()
     {
         return TEST_USER;
+    }
+
+    @Override
+    protected TestTable createCollatedVarcharTable(String namePrefix)
+    {
+        return abort("Oracle column collations need MAX_STRING_SIZE=EXTENDED");
     }
 }

@@ -14,29 +14,34 @@
 package io.trino.sql.gen.columnar;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
+import io.airlift.slice.Slice;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.InputChannels;
 import io.trino.spi.connector.ConnectorSession;
-import io.trino.spi.connector.SourcePage;
-import io.trino.spi.function.FunctionNullability;
+import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.InvocationConvention;
+import io.trino.spi.function.InvocationConvention.InvocationArgumentConvention;
+import io.trino.spi.function.InvocationConvention.InvocationReturnConvention;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.type.FunctionType;
-import io.trino.sql.gen.Binding;
-import io.trino.sql.gen.CallSiteBinder;
+import io.trino.spi.type.Type;
 import io.trino.sql.gen.ClassTemplateCache;
+import io.trino.sql.gen.ClassTemplateCache.Bindings;
+import io.trino.sql.gen.RegulatorExpressionCompiler;
+import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.InputChannel;
+import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.RowAccess;
+import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.RowContext;
+import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.RowEvaluator;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
@@ -44,50 +49,59 @@ import io.trino.sql.planner.Symbol;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Function;
+import java.util.function.BiFunction;
+import java.util.function.BinaryOperator;
 
 import static com.google.common.base.Preconditions.checkState;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
-import static io.airlift.bytecode.instruction.Constant.loadBoolean;
-import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
+import static io.airlift.classfile.BytecodeExpressions.defaultValue;
+import static io.airlift.classfile.BytecodeExpressions.inlineIf;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static io.airlift.classfile.Parameter.arg;
+import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
+import static io.trino.metadata.OperatorNameUtil.isOperatorName;
+import static io.trino.metadata.OperatorNameUtil.unmangleOperator;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NULL_FLAG;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.DEFAULT_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.sql.gen.BytecodeUtils.loadBindingHandle;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
+import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.createClassInstance;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.declareBlockVariables;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateBlockMayHaveNull;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateBlockPositionNotNull;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateGetInputChannels;
-import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.updateOutputPositions;
-import static io.trino.util.CompilerUtils.isClassDumpEnabled;
-import static io.trino.util.CompilerUtils.makeClassName;
-import static java.lang.String.format;
+import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.fieldOf;
+import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.generateFilterMethods;
+import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.inputChannels;
+import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.supportsRawRead;
+import static io.trino.util.CompilerUtils.accessibleType;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class CallColumnarFilterGenerator
 {
     private final ResolvedFunction function;
-    private final List<Expression> arguments;
+    private final boolean negated;
     private final Map<Symbol, Integer> layout;
     private final FunctionManager functionManager;
 
-    public CallColumnarFilterGenerator(ResolvedFunction function, List<Expression> arguments, Map<Symbol, Integer> layout, FunctionManager functionManager)
+    // A negated filter selects the rows where the call returns false, and never a row where it returns null
+    public CallColumnarFilterGenerator(Call call, boolean negated, Map<Symbol, Integer> layout, FunctionManager functionManager)
     {
-        arguments.forEach(expression -> {
+        requireNonNull(call, "call is null");
+        call.arguments().forEach(expression -> {
             if (!(expression instanceof Reference) && !(expression instanceof Constant)) {
                 throw new UnsupportedOperationException("Call expression with unsupported argument: " + expression);
             }
@@ -97,13 +111,13 @@ public class CallColumnarFilterGenerator
                 }
             }
         });
-        function.signature().getArgumentTypes().forEach(argumentType -> {
+        call.function().signature().getArgumentTypes().forEach(argumentType -> {
             if (argumentType instanceof FunctionType) {
                 throw new UnsupportedOperationException("Functions with lambda arguments are not supported");
             }
         });
-        this.function = requireNonNull(function, "function is null");
-        this.arguments = ImmutableList.copyOf(requireNonNull(arguments, "arguments is null"));
+        this.function = call.function();
+        this.negated = negated;
         this.layout = requireNonNull(layout, "layout is null");
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
     }
@@ -113,332 +127,244 @@ public class CallColumnarFilterGenerator
         return createClassInstance(templates, filter, this::defineFilterClass);
     }
 
-    private ClassDefinition defineFilterClass(CallSiteBinder callSiteBinder)
+    private ClassDefinition defineFilterClass(Expression filter, Bindings bindings)
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(ColumnarFilter.class.getSimpleName() + function.signature().getName(), Optional.empty()),
-                type(Object.class),
-                type(ColumnarFilter.class));
-
-        CachedInstanceBinder cachedInstanceBinder = new CachedInstanceBinder(classDefinition, callSiteBinder);
+        Call targetCall = negated ? (Call) ((Call) filter).arguments().getFirst() : (Call) filter;
+        List<Expression> filterArguments = targetCall.arguments();
+        ClassDefinition classDefinition = ClassDefinition.define(makeClassDesc(ColumnarFilter.class.getSimpleName() + function.signature().getName()))
+                .access(PUBLIC, FINAL)
+                .addInterface(ColumnarFilter.class);
 
         FieldDefinition inputChannelsField = generateGetInputChannels(classDefinition);
 
-        generateFilterRangeMethod(classDefinition, callSiteBinder, cachedInstanceBinder);
-        generateFilterListMethod(classDefinition, callSiteBinder, cachedInstanceBinder);
+        List<Boolean> argumentNullable = function.functionNullability().getArgumentNullable();
+        List<InputChannel> channels = inputChannels(filterArguments, layout, argumentNullable);
+        BiFunction<Variable, CodeBlock.Builder, Map<Integer, Variable>> setup = (_, body) -> declareConstantVariables(filterArguments, bindings, body);
+        Optional<MethodHandle> instanceFactory;
+        Optional<FieldDefinition> cachedInstanceField;
+        RowEvaluator<Map<Integer, Variable>> evaluator;
+        Optional<BinaryOperator<BytecodeExpression>> directLongComparison = directLongComparison(filterArguments, argumentNullable);
+        Optional<MethodHandle> pattern = channels.isEmpty() ? Optional.empty() : RegulatorExpressionCompiler.bindPattern(bindings, function, filterArguments);
+        if (pattern.isPresent()) {
+            // The handle already holds the pattern. Only the input string is read from the page.
+            setup = (_, _) -> ImmutableMap.of();
+            int field = channels.getFirst().field();
+            MethodHandle handle = pattern.orElseThrow();
+            instanceFactory = Optional.empty();
+            cachedInstanceField = Optional.empty();
+            evaluator = (_, row, result) -> {
+                BytecodeExpression matches = boundMethodHandle(handle).invoke(
+                        row.valueBlock(field).invoke("getSlice", Slice.class, row.valuePosition(field)));
+                return block(result.set(negated ? matches.not() : matches));
+            };
+        }
+        else if (directLongComparison.isPresent()) {
+            BinaryOperator<BytecodeExpression> comparison = directLongComparison.get();
+            instanceFactory = Optional.empty();
+            cachedInstanceField = Optional.empty();
+            evaluator = (context, row, result) -> {
+                BytecodeExpression matches = comparison.apply(
+                        argumentValue(0, filterArguments, context.setup(), row),
+                        argumentValue(1, filterArguments, context.setup(), row));
+                return block(result.set(negated ? matches.not() : matches));
+            };
+        }
+        else {
+            FunctionCall call = resolveFunctionCall(filterArguments, argumentNullable);
+            MethodHandle methodHandle = call.implementation().getMethodHandle();
+            instanceFactory = call.implementation().getInstanceFactory();
+            cachedInstanceField = instanceFactory.map(factory -> classDefinition.field("__cachedInstance", accessibleType(factory.type().returnType()))
+                    .access(PRIVATE, FINAL)
+                    .build());
+            evaluator = (context, row, result) -> generateFunctionCall(
+                    filterArguments,
+                    methodHandle,
+                    call.convention(),
+                    cachedInstanceField,
+                    context,
+                    row,
+                    result);
+        }
 
-        generateConstructor(classDefinition, cachedInstanceBinder, inputChannelsField);
+        generateFilterMethods(classDefinition, channels, setup, evaluator);
+
+        generateConstructor(classDefinition, inputChannelsField, cachedInstanceField, instanceFactory);
         return classDefinition;
     }
 
-    private void generateFilterRangeMethod(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, CachedInstanceBinder cachedInstanceBinder)
+    private InvocationConvention invocationConvention(List<Expression> filterArguments, List<Boolean> argumentNullable, boolean rawValues)
     {
-        Parameter session = arg("session", ConnectorSession.class);
-        Parameter outputPositions = arg("outputPositions", int[].class);
-        Parameter offset = arg("offset", int.class);
-        Parameter size = arg("size", int.class);
-        Parameter page = arg("page", SourcePage.class);
-
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filterPositionsRange",
-                type(int.class),
-                ImmutableList.of(session, outputPositions, offset, size, page));
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-
-        declareBlockVariables(arguments, layout, page, scope, body);
-
-        Variable outputPositionsCount = scope.declareVariable("outputPositionsCount", body, constantInt(0));
-        Variable position = scope.declareVariable(int.class, "position");
-        Variable result = scope.declareVariable(boolean.class, "result");
-
-        FunctionNullability functionNullability = function.functionNullability();
-        IfStatement ifStatement = new IfStatement()
-                .condition(generateBlockMayHaveNull(arguments, layout, functionNullability.getArgumentNullable(), scope));
-        body.append(ifStatement);
-        Function<MethodHandle, BytecodeNode> instance = instanceFactory -> scope.getThis().getField(cachedInstanceBinder.getCachedInstance(instanceFactory));
-
-        /* if (block_0.mayHaveNull() || block_1.mayHaveNull()...) {
-         *     for (position = offset; position < offset + size; position++) {
-         *         if (!block_0.isNull(position) && !block_1.isNull(position)...) {
-         *             boolean result = call_function(position, block_0, block_1, ...);
-         *             outputPositions[outputPositionsCount] = position;
-         *             outputPositionsCount += result ? 1 : 0;
-         *         }
-         *     }
-         * }
-         */
-        ifStatement.ifTrue(new ForLoop("nullable range based loop")
-                .initialize(position.set(offset))
-                .condition(lessThan(position, add(offset, size)))
-                .update(position.increment())
-                .body(new IfStatement()
-                        .condition(generateBlockPositionNotNull(arguments, layout, functionNullability.getArgumentNullable(), scope, position))
-                        .ifTrue(new BytecodeBlock()
-                                .append(generateFullInvocation(functionManager, instance, callSiteBinder, function, arguments, layout, scope, position)
-                                        .putVariable(result))
-                                .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount)))));
-
-        /* for (position = offset; position < offset + size; position++) {
-         *     boolean result = call_function(position, block_0, block_1, ...);
-         *     outputPositions[outputPositionsCount] = position;
-         *     outputPositionsCount += result ? 1 : 0;
-         * }
-         */
-        ifStatement.ifFalse(new ForLoop("nullable function range based loop")
-                .initialize(position.set(offset))
-                .condition(lessThan(position, add(offset, size)))
-                .update(position.increment())
-                .body(new BytecodeBlock()
-                        .append(generateFullInvocation(functionManager, instance, callSiteBinder, function, arguments, layout, scope, position)
-                                .putVariable(result))
-                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))));
-
-        body.append(outputPositionsCount.ret());
-    }
-
-    private void generateFilterListMethod(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, CachedInstanceBinder cachedInstanceBinder)
-    {
-        Parameter session = arg("session", ConnectorSession.class);
-        Parameter outputPositions = arg("outputPositions", int[].class);
-        Parameter activePositions = arg("activePositions", int[].class);
-        Parameter offset = arg("offset", int.class);
-        Parameter size = arg("size", int.class);
-        Parameter page = arg("page", SourcePage.class);
-
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filterPositionsList",
-                type(int.class),
-                ImmutableList.of(session, outputPositions, activePositions, offset, size, page));
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-
-        declareBlockVariables(arguments, layout, page, scope, body);
-
-        Variable outputPositionsCount = scope.declareVariable("outputPositionsCount", body, constantInt(0));
-        Variable index = scope.declareVariable(int.class, "index");
-        Variable position = scope.declareVariable(int.class, "position");
-        Variable result = scope.declareVariable(boolean.class, "result");
-
-        FunctionNullability functionNullability = function.functionNullability();
-        IfStatement ifStatement = new IfStatement()
-                .condition(generateBlockMayHaveNull(arguments, layout, functionNullability.getArgumentNullable(), scope));
-        body.append(ifStatement);
-        Function<MethodHandle, BytecodeNode> instance = instanceFactory -> scope.getThis().getField(cachedInstanceBinder.getCachedInstance(instanceFactory));
-
-        /* if (block_0.mayHaveNull() || block_1.mayHaveNull()...) {
-         *     for (int index = offset; index < offset + size; index++) {
-         *         int position = activePositions[index];
-         *         if (!block_0.isNull(position) && !block_1.isNull(position)...) {
-         *             boolean result = call_function(position, block_0, block_1, ...);
-         *             outputPositions[outputPositionsCount] = position;
-         *             outputPositionsCount += result ? 1 : 0;
-         *         }
-         *     }
-         * }
-         */
-        ifStatement.ifTrue(new ForLoop("nullable positions loop")
-                .initialize(index.set(offset))
-                .condition(lessThan(index, add(offset, size)))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(position.set(activePositions.getElement(index)))
-                        .append(new IfStatement()
-                                .condition(generateBlockPositionNotNull(arguments, layout, functionNullability.getArgumentNullable(), scope, position))
-                                .ifTrue(new BytecodeBlock()
-                                        .append(generateFullInvocation(functionManager, instance, callSiteBinder, function, arguments, layout, scope, position)
-                                                .putVariable(result))
-                                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))))));
-
-        /* for (int index = offset; index < offset + size; index++) {
-         *     int position = activePositions[index];
-         *     boolean result = call_function(position, block_0, block_1, ...);
-         *     outputPositions[outputPositionsCount] = position;
-         *     outputPositionsCount += result ? 1 : 0;
-         * }
-         */
-        ifStatement.ifFalse(new ForLoop("non-nullable positions loop")
-                .initialize(index.set(offset))
-                .condition(lessThan(index, add(offset, size)))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(position.set(activePositions.getElement(index)))
-                        .append(generateFullInvocation(functionManager, instance, callSiteBinder, function, arguments, layout, scope, position)
-                                .putVariable(result))
-                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount))));
-
-        body.append(outputPositionsCount.ret());
-    }
-
-    private static BytecodeBlock generateFullInvocation(
-            FunctionManager functionManager,
-            Function<MethodHandle, BytecodeNode> instanceFactory,
-            CallSiteBinder binder,
-            ResolvedFunction function,
-            List<Expression> arguments,
-            Map<Symbol, Integer> layout,
-            Scope scope,
-            BytecodeExpression position)
-    {
-        String functionName = function.signature().getName().functionName();
-        BytecodeBlock block = new BytecodeBlock()
-                .setDescription("invoke " + functionName);
-
-        ScalarFunctionImplementation implementation = getScalarFunctionImplementation(functionManager, function, arguments);
-
-        Binding binding = binder.bind(implementation.getMethodHandle());
-
-        Optional<BytecodeNode> instance = implementation.getInstanceFactory()
-                .map(instanceFactory);
-
-        MethodType methodType = binding.getType();
-        boolean classDataBinding = binding.getKind() == Binding.Kind.HANDLE;
-        if (classDataBinding) {
-            block.append(loadBindingHandle(binding));
-        }
-
-        // Index of current parameter in the MethodHandle
-        int currentParameterIndex = 0;
-        boolean instanceIsBound = false;
-        while (currentParameterIndex < methodType.parameterArray().length) {
-            Class<?> type = methodType.parameterArray()[currentParameterIndex];
-            if (instance.isPresent() && !instanceIsBound) {
-                checkState(type.equals(binder.getAccessibleType(implementation.getInstanceFactory().get().type().returnType())), "Mismatched type for instance parameter");
-                block.append(instance.get());
-                instanceIsBound = true;
+        ImmutableList.Builder<InvocationArgumentConvention> conventions = ImmutableList.builderWithExpectedSize(filterArguments.size());
+        for (int i = 0; i < filterArguments.size(); i++) {
+            Expression argument = filterArguments.get(i);
+            boolean rawArgument = rawValues && argument instanceof Reference reference && supportsRawRead(reference.type());
+            if (argument instanceof Constant || (rawArgument && !argumentNullable.get(i))) {
+                conventions.add(NEVER_NULL);
             }
-            else if (type == ConnectorSession.class) {
-                block.append(scope.getVariable("session"));
+            else if (rawArgument) {
+                conventions.add(NULL_FLAG);
             }
-            currentParameterIndex++;
-        }
-        for (Expression argumentExpression : arguments) {
-            if (argumentExpression instanceof Reference reference) {
-                Integer channel = layout.get(Symbol.from(reference));
-                checkState(channel != null, "Reference not in layout: %s", reference.name());
-                block.append(generateInputReference(scope.getVariable("block_" + channel), position));
-            }
-            else if (argumentExpression instanceof Constant constant) {
-                block.append(generateConstant(binder, constant));
+            else if (argumentNullable.get(i)) {
+                conventions.add(VALUE_BLOCK_POSITION);
             }
             else {
-                throw new UnsupportedOperationException(format("Unsupported argument expression: %s", argumentExpression));
+                conventions.add(VALUE_BLOCK_POSITION_NOT_NULL);
             }
         }
-        if (classDataBinding) {
-            block.invokeVirtual(MethodHandle.class, "invokeExact", methodType.returnType(), methodType.parameterArray());
+        InvocationReturnConvention returnConvention;
+        if (!function.functionNullability().isReturnNullable()) {
+            returnConvention = FAIL_ON_NULL;
+        }
+        else if (negated) {
+            // The default for null is false, which a negated filter would select
+            returnConvention = NULLABLE_RETURN;
         }
         else {
-            block.append(invoke(binding, functionName));
+            returnConvention = DEFAULT_ON_NULL;
         }
-        return block;
+        return new InvocationConvention(conventions.build(), returnConvention, true, true);
     }
 
-    private static ScalarFunctionImplementation getScalarFunctionImplementation(FunctionManager functionManager, ResolvedFunction resolvedFunction, List<Expression> arguments)
+    private FunctionCall resolveFunctionCall(List<Expression> filterArguments, List<Boolean> argumentNullable)
     {
-        ImmutableList.Builder<InvocationConvention.InvocationArgumentConvention> builder = ImmutableList.builderWithExpectedSize(arguments.size());
-        for (Expression argumentExpression : arguments) {
-            if (argumentExpression instanceof Reference) {
-                builder.add(BLOCK_POSITION);
-            }
-            else if (argumentExpression instanceof Constant) {
-                builder.add(NEVER_NULL);
-            }
-            else {
-                throw new UnsupportedOperationException(format("Unsupported argument expression: %s", argumentExpression));
+        InvocationConvention rawConvention = invocationConvention(filterArguments, argumentNullable, true);
+        try {
+            return new FunctionCall(rawConvention, functionManager.getScalarFunctionImplementation(function, rawConvention));
+        }
+        catch (RuntimeException _) {
+            // The raw form fails when the function accepts only a value block and position, or when it exceeds the 255 parameter slot limit.
+            // A real resolution failure repeats in the lookup below.
+        }
+        InvocationConvention valueBlockConvention = invocationConvention(filterArguments, argumentNullable, false);
+        return new FunctionCall(valueBlockConvention, functionManager.getScalarFunctionImplementation(function, valueBlockConvention));
+    }
+
+    private record FunctionCall(InvocationConvention convention, ScalarFunctionImplementation implementation)
+    {
+        private FunctionCall
+        {
+            requireNonNull(convention, "convention is null");
+            requireNonNull(implementation, "implementation is null");
+        }
+    }
+
+    private static Map<Integer, Variable> declareConstantVariables(List<Expression> filterArguments, Bindings bindings, CodeBlock.Builder body)
+    {
+        Map<Integer, Variable> constants = new HashMap<>();
+        for (int i = 0; i < filterArguments.size(); i++) {
+            // Booleans are part of the template key. Other constants are placeholder bindings, so filters differing only in them reuse the same compiled unit.
+            if (filterArguments.get(i) instanceof Constant constant && constant.type().getJavaType() != boolean.class) {
+                constants.put(i, body.declare("constant_" + i, bindings.constant(constant)));
             }
         }
-
-        InvocationConvention invocationConvention = new InvocationConvention(
-                builder.build(),
-                resolvedFunction.functionNullability().isReturnNullable() ? DEFAULT_ON_NULL : FAIL_ON_NULL,
-                true,
-                true);
-        return functionManager.getScalarFunctionImplementation(resolvedFunction, invocationConvention);
+        return constants;
     }
 
-    private static BytecodeNode generateInputReference(BytecodeExpression block, BytecodeExpression position)
+    private CodeBlock generateFunctionCall(
+            List<Expression> filterArguments,
+            MethodHandle methodHandle,
+            InvocationConvention convention,
+            Optional<FieldDefinition> cachedInstanceField,
+            RowContext<Map<Integer, Variable>> context,
+            RowAccess row,
+            Variable result)
     {
-        BytecodeBlock blockAndPosition = new BytecodeBlock();
-        blockAndPosition.append(block);
-        blockAndPosition.append(position);
-        return blockAndPosition;
-    }
+        String functionName = function.signature().getName().functionName();
+        CodeBlock.Builder block = blockBuilder().description("invoke " + functionName);
+        List<BytecodeExpression> invocationArguments = new ArrayList<>();
 
-    private static BytecodeNode generateConstant(CallSiteBinder callSiteBinder, Constant constant)
-    {
-        Object value = constant.value();
-        Class<?> javaType = constant.type().getJavaType();
-
-        // boolean constants stay as bytecode constants: the two values change control flow
-        // shapes anyway and are part of the filter template key
-        if (javaType == boolean.class) {
-            BytecodeBlock block = new BytecodeBlock();
-            if (isClassDumpEnabled()) {
-                block.comment("constant " + constant.type().getTypeDescriptor());
+        MethodType methodType = methodHandle.type();
+        boolean instanceIsBound = false;
+        for (Class<?> parameterType : methodType.parameterArray()) {
+            if (cachedInstanceField.isPresent() && !instanceIsBound) {
+                FieldDefinition instanceField = cachedInstanceField.get();
+                checkState(classDesc(accessibleType(parameterType)).equals(instanceField.type()), "Mismatched type for instance parameter");
+                invocationArguments.add(context.thisVariable().getField(instanceField));
+                instanceIsBound = true;
             }
-            return block.append(loadBoolean((Boolean) value));
+            else if (parameterType == ConnectorSession.class) {
+                invocationArguments.add(context.session());
+            }
         }
-
-        // All other constants, including primitives, are class data constants, so the
-        // generated bytecode depends only on the filter structure and can be shared
-        // across filters that differ only in constant values
-        Binding binding = callSiteBinder.bind(value, constant.type().getJavaType());
-
-        return new BytecodeBlock()
-                .setDescription("constant " + constant.type())
-                .append(loadConstant(binding));
+        for (int i = 0; i < filterArguments.size(); i++) {
+            switch (convention.getArgumentConvention(i)) {
+                case NEVER_NULL -> invocationArguments.add(argumentValue(i, filterArguments, context.setup(), row));
+                case NULL_FLAG -> {
+                    int field = fieldOf((Reference) filterArguments.get(i), layout);
+                    // The value is read only for a non-null position
+                    Variable isNull = block.declare("isNull_" + i, row.rawValueIsNull(field));
+                    BytecodeExpression value = row.rawValue(field);
+                    invocationArguments.add(inlineIf(isNull, defaultValue(value.type()), value));
+                    invocationArguments.add(isNull);
+                }
+                case VALUE_BLOCK_POSITION, VALUE_BLOCK_POSITION_NOT_NULL -> {
+                    int field = fieldOf((Reference) filterArguments.get(i), layout);
+                    invocationArguments.add(row.valueBlock(field));
+                    invocationArguments.add(row.valuePosition(field));
+                }
+                default -> throw new IllegalStateException("Unexpected argument convention: " + convention.getArgumentConvention(i));
+            }
+        }
+        BytecodeExpression callResult = boundMethodHandle(methodHandle).invoke(invocationArguments.toArray(BytecodeExpression[]::new));
+        if (convention.getReturnConvention() == NULLABLE_RETURN) {
+            Variable returnValue = block.declare("returnValue", callResult);
+            block.append(result.set(returnValue.isNotNull().and(returnValue.invoke("booleanValue", boolean.class).not())));
+            return block.build();
+        }
+        block.append(result.set(negated ? callResult.not() : callResult));
+        return block.build();
     }
 
-    private static void generateConstructor(ClassDefinition classDefinition, CachedInstanceBinder cachedInstanceBinder, FieldDefinition inputChannelsField)
+    private BytecodeExpression argumentValue(int index, List<Expression> filterArguments, Map<Integer, Variable> constants, RowAccess row)
+    {
+        Expression argument = filterArguments.get(index);
+        if (argument instanceof Reference reference) {
+            return row.rawValue(fieldOf(reference, layout));
+        }
+        Constant constant = (Constant) argument;
+        if (constant.type().getJavaType() == boolean.class) {
+            return constantBoolean((Boolean) constant.value());
+        }
+        return requireNonNull(constants.get(index), "constant variable not declared for index " + index);
+    }
+
+    private Optional<BinaryOperator<BytecodeExpression>> directLongComparison(List<Expression> filterArguments, List<Boolean> argumentNullable)
+    {
+        if (filterArguments.size() != 2 || argumentNullable.contains(true)) {
+            return Optional.empty();
+        }
+        Type leftType = filterArguments.getFirst().type();
+        if (!leftType.equals(filterArguments.get(1).type()) || !isDirectLongComparisonValidType(leftType)) {
+            return Optional.empty();
+        }
+        checkState(supportsRawRead(leftType), "Direct comparison type is not read from raw arrays: %s", leftType);
+        CatalogSchemaFunctionName name = function.name();
+        if (!isBuiltinFunctionName(name) || !isOperatorName(name.functionName())) {
+            return Optional.empty();
+        }
+        return switch (unmangleOperator(name.functionName())) {
+            case EQUAL -> Optional.of(BytecodeExpression::equal);
+            case LESS_THAN -> Optional.of(BytecodeExpression::lessThan);
+            case LESS_THAN_OR_EQUAL -> Optional.of(BytecodeExpression::lessThanOrEqual);
+            default -> Optional.empty();
+        };
+    }
+
+    private static void generateConstructor(
+            ClassDefinition classDefinition,
+            FieldDefinition inputChannelsField,
+            Optional<FieldDefinition> cachedInstanceField,
+            Optional<MethodHandle> instanceFactory)
     {
         Parameter inputChannelsParam = arg("inputChannels", InputChannels.class);
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), inputChannelsParam);
+        MethodDefinition constructor = classDefinition.constructor(inputChannelsParam)
+                .access(PUBLIC);
 
-        BytecodeBlock body = constructorDefinition.getBody();
-        Variable thisVariable = constructorDefinition.getThis();
-
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-
+        CodeBlock.Builder body = constructor.body();
+        Variable thisVariable = constructor.thisVariable();
+        body.invokeSuperConstructor();
         body.append(thisVariable.setField(inputChannelsField, inputChannelsParam));
-        cachedInstanceBinder.generateInitializations(thisVariable, body);
+        cachedInstanceField.ifPresent(field -> body.append(thisVariable.setField(field, boundMethodHandle(instanceFactory.orElseThrow()).invoke())));
         body.ret();
-    }
-
-    private static final class CachedInstanceBinder
-    {
-        private final ClassDefinition classDefinition;
-        private final CallSiteBinder callSiteBinder;
-        private Optional<FieldDefinition> field = Optional.empty();
-        private Optional<MethodHandle> method = Optional.empty();
-
-        public CachedInstanceBinder(ClassDefinition classDefinition, CallSiteBinder callSiteBinder)
-        {
-            this.classDefinition = requireNonNull(classDefinition, "classDefinition is null");
-            this.callSiteBinder = requireNonNull(callSiteBinder, "callSiteBinder is null");
-        }
-
-        public FieldDefinition getCachedInstance(MethodHandle methodHandle)
-        {
-            if (field.isEmpty()) {
-                field = Optional.of(classDefinition.declareField(a(PRIVATE, FINAL), "__cachedInstance", callSiteBinder.getAccessibleType(methodHandle.type().returnType())));
-                method = Optional.of(methodHandle);
-            }
-            return field.get();
-        }
-
-        public void generateInitializations(Variable thisVariable, BytecodeBlock block)
-        {
-            if (field.isEmpty()) {
-                return;
-            }
-            Binding binding = callSiteBinder.bind(method.orElseThrow());
-            block.append(thisVariable.setField(field.get(), invoke(binding, "instance")));
-        }
     }
 }

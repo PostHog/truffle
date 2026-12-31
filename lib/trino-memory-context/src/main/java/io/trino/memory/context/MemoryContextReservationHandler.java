@@ -50,17 +50,23 @@ final class MemoryContextReservationHandler
     {
         if (delta != 0) {
             synchronized (this) {
-                long newUsage = memoryUsage + delta;
-                long roundedUsage = roundUpToGranularity(newUsage);
+                long roundedUsage = roundUpToGranularity(memoryUsage + delta);
                 if (roundedUsage != reportedUsage) {
                     memoryContext.setBytes(roundedUsage);
                     reportedUsage = roundedUsage;
                 }
-                // Recorded last, so that a reservation the context rejects leaves nothing behind
-                memoryUsage = newUsage;
+                // Applied last, so that growth the context refuses leaves nothing behind
+                memoryUsage += delta;
             }
         }
         return NOT_BLOCKED;
+    }
+
+    @Override
+    public void waitForMemory()
+    {
+        // not synchronized, so the wait holds no lock
+        memoryContext.waitForMemory();
     }
 
     private static long roundUpToGranularity(long bytes)

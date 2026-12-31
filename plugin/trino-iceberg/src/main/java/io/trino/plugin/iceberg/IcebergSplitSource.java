@@ -33,8 +33,10 @@ import io.trino.filesystem.cache.SplitAffinityProvider;
 import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.plugin.base.metrics.IntList;
 import io.trino.plugin.base.metrics.LongCount;
-import io.trino.plugin.iceberg.IcebergSplit.ParquetFileDecryptionData;
 import io.trino.plugin.iceberg.delete.DeleteFile;
+import io.trino.plugin.iceberg.encryption.DeletionVectorDecryptionData;
+import io.trino.plugin.iceberg.encryption.FileDecryptionData;
+import io.trino.plugin.iceberg.encryption.ParquetFileDecryptionData;
 import io.trino.plugin.iceberg.util.DataFileWithDeleteFiles;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
@@ -68,6 +70,7 @@ import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Scan;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.encryption.EncryptedInputFile;
@@ -89,6 +92,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -99,6 +103,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -110,12 +115,14 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Sets.intersection;
 import static com.google.common.math.LongMath.saturatedAdd;
+import static com.google.common.primitives.Ints.saturatedCast;
 import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.iceberg.ExpressionConverter.isConvertibleToIcebergExpression;
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
+import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergExceptions.translateMetadataException;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getDynamicFilteringWaitTimeout;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getSplitSize;
@@ -128,6 +135,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.getPartitionKeys;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionValues;
 import static io.trino.plugin.iceberg.IcebergUtil.getPathDomain;
 import static io.trino.plugin.iceberg.StructLikeWrapperWithFieldIdToIndex.createStructLikeWrapper;
+import static io.trino.plugin.iceberg.TransformUtils.ICEBERG_BUCKET_PATTERN;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.predicate.FloatingPointValueSet.nanValue;
@@ -135,13 +143,16 @@ import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static java.lang.Integer.parseInt;
 import static java.lang.Math.clamp;
+import static java.lang.Math.max;
 import static java.util.Collections.emptyIterator;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.iceberg.FileContent.EQUALITY_DELETES;
 import static org.apache.iceberg.FileContent.POSITION_DELETES;
 import static org.apache.iceberg.FileFormat.PARQUET;
+import static org.apache.iceberg.FileFormat.PUFFIN;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedInput;
 import static org.apache.iceberg.expressions.Expressions.and;
 import static org.apache.iceberg.types.Conversions.fromByteBuffer;
@@ -153,6 +164,10 @@ public class IcebergSplitSource
     private static final Logger log = Logger.get(IcebergSplitSource.class);
     // Matches IN_PREDICATE_LIMIT in Iceberg InclusiveEvalVisitor and ManifestEvaluator, above which IN predicates do not prune by manifest summaries or file statistics
     private static final int ICEBERG_IN_PREDICATE_LIMIT = 200;
+    // Values per bucket beyond which a bucket filter selects nearly every bucket
+    private static final long BUCKETS_EXPLORATION_LIMIT_FACTOR = 4;
+    // Number of values that is always cheap enough to expand a range into
+    private static final long BUCKETS_EXPLORATION_GUARANTEED_LIMIT = 1000;
 
     private final IcebergFileSystemFactory fileSystemFactory;
     private final ConnectorSession session;
@@ -239,7 +254,7 @@ public class IcebergSplitSource
         this.currentSpecId = icebergTable.spec().specId();
         this.minimumAssignedSplitWeight = minimumAssignedSplitWeight;
         this.projectedBaseColumns = tableHandle.getProjectedColumns().stream()
-                .map(column -> column.getBaseColumnIdentity().getId())
+                .map(IcebergColumnHandle::getBaseColumnId)
                 .collect(toImmutableSet());
         this.dataColumnPredicate = tableHandle.getEnforcedPredicate().filter((column, _) -> !column.isMetadataColumn());
         this.partitionFieldPredicate = PartitionFieldPredicate.fromPredicate(tableHandle.getEnforcedPredicate());
@@ -249,6 +264,11 @@ public class IcebergSplitSource
                 "Cannot enforce LIMIT %s with unenforced predicate %s present",
                 tableHandle.getLimit(),
                 tableHandle.getUnenforcedPredicate());
+        checkArgument(
+                tableHandle.getVariantPredicates().isEmpty() || tableHandle.getLimit().isEmpty(),
+                "Cannot enforce LIMIT %s with variant predicates %s present",
+                tableHandle.getLimit(),
+                tableHandle.getVariantPredicates());
         this.limit = tableHandle.getLimit();
         this.predicatedColumnIds = Stream.concat(
                         tableHandle.getUnenforcedPredicate().getDomains().orElse(ImmutableMap.of()).keySet().stream(),
@@ -312,11 +332,18 @@ public class IcebergSplitSource
                 return ImmutableList.of();
             }
 
-            Expression filterExpression = toIcebergExpression(effectivePredicate);
+            // The schema of the scan has the projected columns only
+            Schema tableSchema = SchemaParser.fromJson(tableHandle.getTableSchemaJson());
+            Expression filterExpression = toIcebergExpression(effectivePredicate, tableSchema);
             TupleDomain<IcebergColumnHandle> partitionDynamicFilterSpans = partitionDynamicFilterPredicate.simplify(ICEBERG_IN_PREDICATE_LIMIT);
             if (!partitionDynamicFilterSpans.equals(partitionDynamicFilterPredicate)) {
                 // Spans of large partition value sets let Iceberg prune by manifest summaries and file statistics
-                filterExpression = and(filterExpression, toIcebergExpression(partitionDynamicFilterSpans));
+                filterExpression = and(filterExpression, toIcebergExpression(partitionDynamicFilterSpans, tableSchema));
+            }
+            TupleDomain<IcebergColumnHandle> bucketColumnValues = getBucketColumnValues(effectivePredicate, specsById.values());
+            if (!bucketColumnValues.isAll()) {
+                // Iceberg prunes buckets by values of bucket source columns but not by their ranges
+                filterExpression = and(filterExpression, toIcebergExpression(bucketColumnValues, tableSchema));
             }
             Scan scan = (Scan) tableScan.filter(filterExpression);
             // Use stats to populate fileStatisticsDomain if there are predicated columns. Otherwise, skip them.
@@ -381,6 +408,30 @@ public class IcebergSplitSource
             finish();
         }
         return splits;
+    }
+
+    // Expands ranges on bucket source columns into values, up to each column's values limit
+    private static TupleDomain<IcebergColumnHandle> getBucketColumnValues(TupleDomain<IcebergColumnHandle> predicate, Collection<PartitionSpec> partitionSpecs)
+    {
+        Map<Integer, Integer> valuesLimits = new HashMap<>();
+        for (PartitionSpec partitionSpec : partitionSpecs) {
+            for (PartitionField partitionField : partitionSpec.fields()) {
+                Matcher matcher = ICEBERG_BUCKET_PATTERN.matcher(partitionField.transform().toString());
+                if (matcher.matches()) {
+                    int valuesLimit = saturatedCast(max(parseInt(matcher.group(1)) * BUCKETS_EXPLORATION_LIMIT_FACTOR, BUCKETS_EXPLORATION_GUARANTEED_LIMIT));
+                    valuesLimits.merge(partitionField.sourceId(), valuesLimit, Math::max);
+                }
+            }
+        }
+        return predicate.transformDomains((columnHandle, domain) -> {
+            Integer valuesLimit = valuesLimits.get(columnHandle.getId());
+            if (valuesLimit == null || domain.isNullableDiscreteSet()) {
+                return Domain.all(domain.getType());
+            }
+            return domain.getValues().tryExpandRanges(valuesLimit)
+                    .map(values -> Domain.create(ValueSet.copyOf(domain.getType(), values), domain.isNullAllowed()))
+                    .orElseGet(() -> Domain.all(domain.getType()));
+        });
     }
 
     private synchronized Iterator<FileScanTaskWithContext> prepareFileTasksIterator(List<FileScanTaskWithContext> fileScanTasks)
@@ -648,7 +699,7 @@ public class IcebergSplitSource
                 .collect(toImmutableList());
         List<DeleteFile> deleteFiles = wholeFileTask.deletes().stream()
                 .peek(file -> verifyDeletionVectorReferencesDataFile(wholeFileTask, file))
-                .map(file -> DeleteFile.fromIceberg(file, parquetFileDecryptionData(
+                .map(file -> DeleteFile.fromIceberg(file, deleteFileDecryptionData(
                         file.format(),
                         file.location(),
                         file.fileSizeInBytes(),
@@ -724,6 +775,29 @@ public class IcebergSplitSource
     }
 
     @VisibleForTesting
+    public static Optional<FileDecryptionData> deleteFileDecryptionData(
+            FileFormat fileFormat,
+            String location,
+            long fileSizeInBytes,
+            @Nullable ByteBuffer keyMetadata,
+            FileIO fileIo,
+            EncryptionManager encryptionManager)
+    {
+        if (fileFormat == PUFFIN) {
+            return nativeKeyMetadata(location, fileSizeInBytes, keyMetadata, fileIo, encryptionManager).map(nativeKeyMetadata -> {
+                // Workers open deletion vectors with the file size, which must match the
+                // encrypted length
+                Long fileLength = nativeKeyMetadata.fileLength();
+                if (fileLength == null || fileLength != fileSizeInBytes) {
+                    throw new TrinoException(ICEBERG_BAD_DATA, "Encrypted file length in key metadata (%s) does not match file size (%s): %s".formatted(fileLength, fileSizeInBytes, location));
+                }
+                return new DeletionVectorDecryptionData(encryptionKey(nativeKeyMetadata), aadPrefix(nativeKeyMetadata), fileLength);
+            });
+        }
+        return parquetFileDecryptionData(fileFormat, location, fileSizeInBytes, keyMetadata, fileIo, encryptionManager).map(FileDecryptionData.class::cast);
+    }
+
+    @VisibleForTesting
     public static Optional<ParquetFileDecryptionData> parquetFileDecryptionData(
             FileFormat fileFormat,
             String location,
@@ -733,6 +807,20 @@ public class IcebergSplitSource
             EncryptionManager encryptionManager)
     {
         requireNonNull(fileFormat, "fileFormat is null");
+        if (keyMetadata != null && fileFormat != PARQUET) {
+            throw new TrinoException(NOT_SUPPORTED, "Reading encrypted non-Parquet file is not supported: " + location);
+        }
+        return nativeKeyMetadata(location, fileSizeInBytes, keyMetadata, fileIo, encryptionManager)
+                .map(nativeKeyMetadata -> new ParquetFileDecryptionData(encryptionKey(nativeKeyMetadata), aadPrefix(nativeKeyMetadata)));
+    }
+
+    private static Optional<NativeEncryptionKeyMetadata> nativeKeyMetadata(
+            String location,
+            long fileSizeInBytes,
+            @Nullable ByteBuffer keyMetadata,
+            FileIO fileIo,
+            EncryptionManager encryptionManager)
+    {
         requireNonNull(location, "location is null");
         requireNonNull(fileIo, "fileIo is null");
         requireNonNull(encryptionManager, "encryptionManager is null");
@@ -741,21 +829,23 @@ public class IcebergSplitSource
             return Optional.empty();
         }
 
-        if (fileFormat != PARQUET) {
-            throw new TrinoException(NOT_SUPPORTED, "Reading encrypted non-Parquet file is not supported: " + location);
-        }
-
         EncryptedInputFile encryptedInputFile = encryptedInput(fileIo.newInputFile(location, fileSizeInBytes), keyMetadata.duplicate());
         InputFile inputFile = encryptionManager.decrypt(encryptedInputFile);
 
         if (!(inputFile instanceof NativeEncryptionInputFile nativeEncryptionInputFile)) {
-            return Optional.empty();
+            throw new TrinoException(NOT_SUPPORTED, "Reading file with non-native encryption is not supported: " + location);
         }
+        return Optional.of(nativeEncryptionInputFile.keyMetadata());
+    }
 
-        NativeEncryptionKeyMetadata nativeKeyMetadata = nativeEncryptionInputFile.keyMetadata();
-        ByteBuffer encryptionKey = requireNonNull(nativeKeyMetadata.encryptionKey(), "native encryption key is null");
-        ByteBuffer aadPrefix = requireNonNull(nativeKeyMetadata.aadPrefix(), "native AAD prefix is null");
-        return Optional.of(new ParquetFileDecryptionData(toByteArray(encryptionKey), toByteArray(aadPrefix)));
+    private static byte[] encryptionKey(NativeEncryptionKeyMetadata nativeKeyMetadata)
+    {
+        return toByteArray(requireNonNull(nativeKeyMetadata.encryptionKey(), "native encryption key is null"));
+    }
+
+    private static byte[] aadPrefix(NativeEncryptionKeyMetadata nativeKeyMetadata)
+    {
+        return toByteArray(requireNonNull(nativeKeyMetadata.aadPrefix(), "native AAD prefix is null"));
     }
 
     @VisibleForTesting
@@ -777,6 +867,11 @@ public class IcebergSplitSource
             else {
                 Long nullValueCount = nullValueCounts.get(fieldId);
                 mayContainNulls = nullValueCount == null || nullValueCount > 0;
+            }
+            // The bounds of a variant are for its shredded fields
+            if (!column.getType().isOrderable()) {
+                domainBuilder.put(column, Domain.create(ValueSet.all(column.getType()), mayContainNulls));
+                continue;
             }
             Long nanValueCount = nanValueCounts == null ? null : nanValueCounts.get(fieldId);
             boolean mayContainNaN = nanValueCount == null || nanValueCount > 0;

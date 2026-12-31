@@ -45,6 +45,7 @@ import io.trino.memory.QueryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.TaskContext;
 import io.trino.operator.TaskStats;
 import io.trino.plugin.base.util.Lazy;
@@ -60,6 +61,7 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.testing.TestingMetadata.TestingColumnHandle;
 
 import java.net.URI;
@@ -225,7 +227,7 @@ public class MockRemoteTaskFactory
                     memoryPool,
                     new TestingGcMonitor(),
                     executor,
-                    scheduledExecutor,
+                    DriverYieldScanner.NOOP,
                     scheduledExecutor,
                     DataSize.of(1, MEGABYTE),
                     spillSpaceTracker);
@@ -264,6 +266,12 @@ public class MockRemoteTaskFactory
         }
 
         @Override
+        public String getNodeInstanceId()
+        {
+            return nodeId + "-instance";
+        }
+
+        @Override
         public TaskInfo getTaskInfo()
         {
             return new TaskInfo(
@@ -273,7 +281,8 @@ public class MockRemoteTaskFactory
                     ImmutableSet.of(),
                     taskContext.getTaskStats(),
                     Optional.empty(),
-                    true);
+                    true,
+                    RuntimeConstraintWiringReport.EMPTY);
         }
 
         @Override
@@ -311,7 +320,10 @@ public class MockRemoteTaskFactory
                     new Duration(0, MILLISECONDS),
                     INITIAL_DYNAMIC_FILTERS_VERSION,
                     queuedSplitsInfo.getWeightSum(),
-                    combinedSplitsInfo.getWeightSum() - queuedSplitsInfo.getWeightSum());
+                    combinedSplitsInfo.getWeightSum() - queuedSplitsInfo.getWeightSum(),
+                    0,
+                    0,
+                    ImmutableSet.of());
         }
 
         private synchronized void updateSplitQueueSpace()

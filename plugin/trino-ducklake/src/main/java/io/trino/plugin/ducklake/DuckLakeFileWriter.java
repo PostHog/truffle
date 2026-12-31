@@ -203,7 +203,7 @@ public class DuckLakeFileWriter
     {
         ParquetMetadata metadata;
         try {
-            metadata = new ParquetMetadata(writer.getFileMetadata(), new ParquetDataSourceId(relativePath), Optional.empty());
+            metadata = new ParquetMetadata(writer.getFileMetadata(), new ParquetDataSourceId(relativePath), Optional.empty(), Optional.empty());
         }
         catch (IOException | UncheckedIOException e) {
             throw new TrinoException(DUCKLAKE_WRITER_ERROR, "Failed to read back the metadata of " + relativePath, e);

@@ -13,22 +13,16 @@
  */
 package io.trino.plugin.deltalake.transactionlog;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.base.Enums;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.Streams;
 import io.airlift.json.JsonMapperProvider;
 import io.airlift.log.Logger;
 import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
 import io.trino.plugin.deltalake.DeltaLakeColumnMetadata;
 import io.trino.plugin.deltalake.DeltaLakeTable;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
-import io.trino.plugin.hive.util.HiveUtil;
 import io.trino.spi.Location;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnMetadata;
@@ -39,12 +33,17 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
-import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeNotFoundException;
 import io.trino.spi.type.VarcharType;
 import jakarta.annotation.Nullable;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.AbstractMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -57,15 +56,17 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.collect.Streams.stream;
 import static io.trino.plugin.deltalake.DeltaLakeColumnType.PARTITION_KEY;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA;
+import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_TABLE;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.APPEND_ONLY_FEATURE_NAME;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.CHANGE_DATA_FEED_FEATURE_NAME;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.CHECK_CONSTRAINTS_FEATURE_NAME;
@@ -87,16 +88,20 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.StandardTypes.JSON;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.containsTimestampWithTimeZone;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Boolean.parseBoolean;
+import static java.lang.Math.addExact;
 import static java.lang.String.format;
+import static java.math.RoundingMode.DOWN;
+import static java.time.temporal.ChronoUnit.MICROS;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 
@@ -116,6 +121,20 @@ public final class DeltaLakeSchemaSupport
     public static final String DELETION_VECTORS_CONFIGURATION_KEY = "delta.enableDeletionVectors";
     // https://github.com/delta-io/delta/blob/master/docs/source/delta-uniform.md
     private static final String UNIVERSAL_FORMAT_CONFIGURATION_KEY = "delta.universalFormat.enabledFormats";
+    public static final String DELETED_FILE_RETENTION_DURATION_CONFIGURATION_KEY = "delta.deletedFileRetentionDuration";
+    public static final String CHECK_CONSTRAINT_KEY_PREFIX = "delta.constraints.";
+    private static final Map<String, Duration> INTERVAL_UNITS = ImmutableMap.<String, Duration>builder()
+            .put("week", Duration.ofDays(7))
+            .put("day", Duration.ofDays(1))
+            .put("hour", Duration.ofHours(1))
+            .put("minute", Duration.ofMinutes(1))
+            .put("second", Duration.ofSeconds(1))
+            .put("millisecond", Duration.ofMillis(1))
+            .put("microsecond", Duration.of(1, MICROS))
+            .buildOrThrow();
+    private static final Pattern INTERVAL_PREFIX_PATTERN = Pattern.compile("^\\s*interval\\s");
+    // One "<sign> <amount> <unit>" part, such as "+ 1.5 seconds"
+    private static final Pattern INTERVAL_PART_PATTERN = Pattern.compile("\\G\\s*([+-]?)\\s*([\\d.]+)\\s+([a-z]+)\\b");
 
     public enum ColumnMappingMode
     {
@@ -154,6 +173,7 @@ public final class DeltaLakeSchemaSupport
             .put(BOOLEAN, "boolean")
             .put(VARBINARY, "binary")
             .put(DATE, "date")
+            .put(VARIANT, "variant")
             .buildOrThrow();
 
     private static final JsonMapper JSON_MAPPER = new JsonMapperProvider().get();
@@ -198,6 +218,56 @@ public final class DeltaLakeSchemaSupport
     {
         String formats = metadataEntry.getConfiguration().get(UNIVERSAL_FORMAT_CONFIGURATION_KEY);
         return formats == null ? ImmutableList.of() : SPLITTER.splitToList(formats);
+    }
+
+    public static Optional<Duration> getDeletedFileRetentionDuration(MetadataEntry metadataEntry)
+    {
+        String value = metadataEntry.getConfiguration().get(DELETED_FILE_RETENTION_DURATION_CONFIGURATION_KEY);
+        if (value == null) {
+            return Optional.empty();
+        }
+        return Optional.of(parseIntervalDuration(value)
+                // Like Delta Lake, reject negative durations
+                .filter(duration -> !duration.isNegative())
+                .orElseThrow(() -> new TrinoException(DELTA_LAKE_INVALID_TABLE, "Invalid value for table property %s: %s".formatted(DELETED_FILE_RETENTION_DURATION_CONFIGURATION_KEY, value))));
+    }
+
+    // Parses the interval syntax Delta Lake uses for duration table properties, such as "interval 1 week". Simplified version of Delta kernel's IntervalParserUtils.
+    // Returns empty when a value cannot be parsed.
+    // https://github.com/delta-io/delta/blob/master/kernel/kernel-api/src/main/java/io/delta/kernel/internal/util/IntervalParserUtils.java
+    static Optional<Duration> parseIntervalDuration(String value)
+    {
+        String text = INTERVAL_PREFIX_PATTERN.matcher(value.toLowerCase(ENGLISH)).replaceFirst("");
+        Matcher matcher = INTERVAL_PART_PATTERN.matcher(text);
+        long micros = 0;
+        int end = -1;
+        try {
+            while (matcher.find()) {
+                end = matcher.end();
+                String unitName = matcher.group(3);
+                unitName = unitName.endsWith("s") ? unitName.substring(0, unitName.length() - 1) : unitName;
+                Duration unit = INTERVAL_UNITS.get(unitName);
+                if (unit == null) {
+                    return Optional.empty();
+                }
+
+                BigDecimal amount = new BigDecimal(matcher.group(1) + matcher.group(2));
+                // Like Delta Lake, only seconds may have a fractional part
+                if (amount.scale() > 0 && !unitName.equals("second")) {
+                    return Optional.empty();
+                }
+                micros = addExact(micros, amount.multiply(BigDecimal.valueOf(unit.toNanos() / 1000)).setScale(0, DOWN).longValueExact());
+            }
+        }
+        // Return empty on NumberFormatException (if the amount is not a number, such as "1.2.3") or ArithmeticException (if addExact or longValueExact overflows)
+        // so callers can handle parsing failures as needed.
+        catch (NumberFormatException | ArithmeticException e) {
+            return Optional.empty();
+        }
+        if (end == -1 || !text.substring(end).isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.of(Duration.of(micros, MICROS));
     }
 
     public static ColumnMappingMode getColumnMappingMode(MetadataEntry metadata, ProtocolEntry protocolEntry)
@@ -252,7 +322,7 @@ public final class DeltaLakeSchemaSupport
         }
         return schema.stream()
                 .filter(entry -> originalPartitionColumns.contains(entry.name()))
-                .map(entry -> new DeltaLakeColumnHandle(entry.name(), entry.type(), OptionalInt.empty(), entry.physicalName(), entry.physicalColumnType(), PARTITION_KEY, Optional.empty()))
+                .map(entry -> new DeltaLakeColumnHandle(entry.name(), entry.type(), entry.fieldId(), entry.physicalName(), entry.physicalColumnType(), PARTITION_KEY, Optional.empty()))
                 .collect(toImmutableList());
     }
 
@@ -261,7 +331,7 @@ public final class DeltaLakeSchemaSupport
         try {
             return JSON_MAPPER.writeValueAsString(serializeStructType(deltaTable));
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, getLocation(e), "Failed to encode Delta Lake schema", e);
         }
     }
@@ -414,7 +484,7 @@ public final class DeltaLakeSchemaSupport
 
     private static void validateType(Optional<Type> rootType, Type type)
     {
-        if (HiveUtil.isStructuralType(type)) {
+        if (isStructural(type)) {
             validateStructuralType(Optional.of(rootType.orElse(type)), type);
         }
         else {
@@ -448,7 +518,7 @@ public final class DeltaLakeSchemaSupport
     }
 
     public static String serializeStatsAsJson(DeltaLakeFileStatistics fileStatistics)
-            throws JsonProcessingException
+            throws JacksonException
     {
         return JSON_MAPPER.writeValueAsString(fileStatistics);
     }
@@ -480,20 +550,19 @@ public final class DeltaLakeSchemaSupport
     {
         try {
             ImmutableList.Builder<DeltaLakeColumnMetadata> columns = ImmutableList.builder();
-            Iterator<JsonNode> nodes = JSON_MAPPER.readTree(json).get("fields").elements();
+            Iterator<JsonNode> nodes = JSON_MAPPER.readTree(json).get("fields").iterator();
             while (nodes.hasNext()) {
                 try {
                     columns.add(mapColumn(typeManager, nodes.next(), mappingMode, partitionColumns));
                 }
                 catch (UnsupportedTypeException e) {
-                    // Write operations are denied by unsupported 'variantType' writer feature,
-                    // as well as reads of unsupported type-widened columns are skipped
+                    // Reads skip columns with unsupported type changes, and writes are denied by the unsupported 'typeWidening' writer feature
                     log.debug("Skip unsupported column type: %s", e.getMessage());
                 }
             }
             return columns.build();
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, getLocation(e), "Failed to parse serialized schema: " + json, e);
         }
     }
@@ -501,7 +570,7 @@ public final class DeltaLakeSchemaSupport
     private static DeltaLakeColumnMetadata mapColumn(TypeManager typeManager, JsonNode node, ColumnMappingMode mappingMode, List<String> partitionColumns)
             throws UnsupportedTypeException
     {
-        String fieldName = node.get("name").asText();
+        String fieldName = node.get("name").asString();
         JsonNode typeNode = node.get("type");
         boolean nullable = node.get("nullable").asBoolean();
         Type columnType = buildType(typeManager, typeNode, false);
@@ -512,16 +581,16 @@ public final class DeltaLakeSchemaSupport
         verifyTypeChanges(metadata, typeNode, partitionColumns.contains(fieldName));
         switch (mappingMode) {
             case ID -> {
-                String columnMappingId = metadata.get("delta.columnMapping.id").asText();
+                String columnMappingId = metadata.get("delta.columnMapping.id").asString();
                 verify(!isNullOrEmpty(columnMappingId), "id is null or empty");
                 fieldId = OptionalInt.of(Integer.parseInt(columnMappingId));
                 // Databricks stores column statistics with physical name
-                physicalName = metadata.get("delta.columnMapping.physicalName").asText();
+                physicalName = metadata.get("delta.columnMapping.physicalName").asString();
                 verify(!isNullOrEmpty(physicalName), "physicalName is null or empty");
                 physicalColumnType = buildType(typeManager, typeNode, true);
             }
             case NAME -> {
-                physicalName = metadata.get("delta.columnMapping.physicalName").asText();
+                physicalName = metadata.get("delta.columnMapping.physicalName").asString();
                 verify(!isNullOrEmpty(physicalName), "physicalName is null or empty");
                 physicalColumnType = buildType(typeManager, typeNode, true);
             }
@@ -557,7 +626,7 @@ public final class DeltaLakeSchemaSupport
             throws UnsupportedTypeException
     {
         if (metadata.has("delta.typeChanges")) {
-            Iterator<JsonNode> typeChanges = metadata.get("delta.typeChanges").elements();
+            Iterator<JsonNode> typeChanges = metadata.get("delta.typeChanges").iterator();
             while (typeChanges.hasNext()) {
                 verifyTypeChange(typeChanges.next());
             }
@@ -567,7 +636,7 @@ public final class DeltaLakeSchemaSupport
     private static void verifyStructTypeChanges(JsonNode container)
             throws UnsupportedTypeException
     {
-        Iterator<JsonNode> fields = container.get("fields").elements();
+        Iterator<JsonNode> fields = container.get("fields").iterator();
         while (fields.hasNext()) {
             JsonNode field = fields.next();
             JsonNode fieldMetadata = field.get("metadata");
@@ -579,8 +648,8 @@ public final class DeltaLakeSchemaSupport
     private static void verifyTypeChange(JsonNode typeChange)
             throws UnsupportedTypeException
     {
-        String fromType = typeChange.get("fromType").asText();
-        String toType = typeChange.get("toType").asText();
+        String fromType = typeChange.get("fromType").asString();
+        String toType = typeChange.get("toType").asString();
 
         if ((fromType.equals("byte") && (toType.equals("short") || toType.equals("integer"))) ||
                 (fromType.equals("short") && toType.equals("integer"))) {
@@ -591,7 +660,7 @@ public final class DeltaLakeSchemaSupport
 
     private static boolean isStruct(JsonNode typeNode)
     {
-        return typeNode.isContainerNode() && Objects.equals(typeNode.get("type").asText(), "struct");
+        return typeNode.isContainer() && Objects.equals(typeNode.get("type").asString(), "struct");
     }
 
     public static Map<String, Object> getColumnTypes(MetadataEntry metadataEntry)
@@ -608,7 +677,7 @@ public final class DeltaLakeSchemaSupport
     private static String getComment(JsonNode node)
     {
         JsonNode comment = node.get("metadata").get("comment");
-        return comment == null ? null : comment.asText();
+        return comment == null || comment.isNull() ? null : comment.asString();
     }
 
     public static Map<String, Boolean> getColumnsNullability(MetadataEntry metadataEntry)
@@ -626,7 +695,7 @@ public final class DeltaLakeSchemaSupport
 
     private static boolean isIdentityColumn(JsonNode node)
     {
-        return Streams.stream(node.get("metadata").fieldNames())
+        return node.get("metadata").propertyNames().stream()
                 .anyMatch(name -> name.startsWith("delta.identity."));
     }
 
@@ -645,22 +714,29 @@ public final class DeltaLakeSchemaSupport
     private static String getInvariantsWriterFeature(JsonNode node)
     {
         JsonNode invariants = node.get("metadata").get("delta.invariants");
-        return invariants == null ? null : invariants.asText();
+        if (invariants == null || invariants.isNull()) {
+            return null;
+        }
+
+        String expression = invariants.asString();
+        // Delta Lake stores invariants as JSON, which tables upgraded from legacy protocol versions keep,
+        // but column metadata set directly through Spark may hold the bare expression
+        return expression.startsWith("{") ? extractInvariantsExpression(expression) : expression;
     }
 
     @Nullable
     private static String getInvariants(JsonNode node)
     {
         JsonNode invariants = node.get("metadata").get("delta.invariants");
-        return invariants == null ? null : extractInvariantsExpression(invariants.asText());
+        return invariants == null || invariants.isNull() ? null : extractInvariantsExpression(invariants.asString());
     }
 
     private static String extractInvariantsExpression(String invariants)
     {
         try {
-            return JSON_MAPPER.readTree(invariants).get("expression").get("expression").asText();
+            return JSON_MAPPER.readTree(invariants).get("expression").get("expression").asString();
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, getLocation(e), "Failed to parse invariants expression: " + invariants, e);
         }
     }
@@ -674,7 +750,7 @@ public final class DeltaLakeSchemaSupport
     private static String getGeneratedColumnExpressions(JsonNode node)
     {
         JsonNode generationExpression = node.get("metadata").get("delta.generationExpression");
-        return generationExpression == null ? null : generationExpression.asText();
+        return generationExpression == null || generationExpression.isNull() ? null : generationExpression.asString();
     }
 
     public static Map<String, String> getCheckConstraints(MetadataEntry metadataEntry, ProtocolEntry protocolEntry)
@@ -683,7 +759,7 @@ public final class DeltaLakeSchemaSupport
             return ImmutableMap.of();
         }
         return metadataEntry.getConfiguration().entrySet().stream()
-                .filter(entry -> entry.getKey().startsWith("delta.constraints."))
+                .filter(entry -> entry.getKey().startsWith(CHECK_CONSTRAINT_KEY_PREFIX))
                 .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 
@@ -714,12 +790,12 @@ public final class DeltaLakeSchemaSupport
     private static <T> Map<String, T> getColumnProperty(String json, Function<JsonNode, T> extractor)
     {
         try {
-            return stream(JSON_MAPPER.readTree(json).get("fields").elements())
-                    .map(field -> new AbstractMap.SimpleEntry<>(field.get("name").asText(), extractor.apply(field)))
+            return JSON_MAPPER.readTree(json).get("fields").valueStream()
+                    .map(field -> new AbstractMap.SimpleEntry<>(field.get("name").asString(), extractor.apply(field)))
                     .filter(entry -> entry.getValue() != null)
                     .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, getLocation(e), "Failed to parse serialized schema: " + json, e);
         }
     }
@@ -730,11 +806,11 @@ public final class DeltaLakeSchemaSupport
     public static List<String> getExactColumnNames(MetadataEntry metadataEntry)
     {
         try {
-            return stream(JSON_MAPPER.readTree(metadataEntry.getSchemaString()).get("fields").elements())
-                    .map(field -> field.get("name").asText())
+            return JSON_MAPPER.readTree(metadataEntry.getSchemaString()).get("fields").valueStream()
+                    .map(field -> field.get("name").asString())
                     .collect(toImmutableList());
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, getLocation(e), "Failed to parse serialized schema: " + metadataEntry.getSchemaString(), e);
         }
     }
@@ -746,7 +822,7 @@ public final class DeltaLakeSchemaSupport
             String json = JSON_MAPPER.writeValueAsString(type);
             return buildType(typeManager, JSON_MAPPER.readTree(json), usePhysicalName);
         }
-        catch (JsonProcessingException e) {
+        catch (JacksonException e) {
             throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Failed to deserialize type: " + type);
         }
     }
@@ -754,10 +830,10 @@ public final class DeltaLakeSchemaSupport
     private static Type buildType(TypeManager typeManager, JsonNode typeNode, boolean usePhysicalName)
             throws UnsupportedTypeException
     {
-        if (typeNode.isContainerNode()) {
+        if (typeNode.isContainer()) {
             return buildContainerType(typeManager, typeNode, usePhysicalName);
         }
-        String primitiveType = typeNode.asText();
+        String primitiveType = typeNode.asString();
         if (primitiveType.startsWith("decimal")) {
             return typeManager.fromSqlType(primitiveType);
         }
@@ -778,7 +854,7 @@ public final class DeltaLakeSchemaSupport
             // For more info, see https://delta-users.slack.com/archives/GKTUWT03T/p1585760533005400
             // and https://cwiki.apache.org/confluence/display/Hive/Different+TIMESTAMP+types
             case "timestamp" -> TIMESTAMP_TZ_MICROS;
-            case "variant" -> typeManager.getType(new TypeDescriptor(JSON));
+            case "variant" -> VARIANT;
             default -> throw new TypeNotFoundException(primitiveType);
         };
     }
@@ -786,7 +862,7 @@ public final class DeltaLakeSchemaSupport
     private static Type buildContainerType(TypeManager typeManager, JsonNode typeNode, boolean usePhysicalName)
             throws UnsupportedTypeException
     {
-        String containerType = typeNode.get("type").asText();
+        String containerType = typeNode.get("type").asString();
         return switch (containerType) {
             case "array" -> buildArrayType(typeManager, typeNode, usePhysicalName);
             case "map" -> buildMapType(typeManager, typeNode, usePhysicalName);
@@ -799,10 +875,10 @@ public final class DeltaLakeSchemaSupport
             throws UnsupportedTypeException
     {
         ImmutableList.Builder<RowType.Field> fields = ImmutableList.builder();
-        Iterator<JsonNode> elements = typeNode.get("fields").elements();
+        Iterator<JsonNode> elements = typeNode.get("fields").iterator();
         while (elements.hasNext()) {
             JsonNode element = elements.next();
-            String fieldName = usePhysicalName ? element.get("metadata").get("delta.columnMapping.physicalName").asText() : element.get("name").asText();
+            String fieldName = usePhysicalName ? element.get("metadata").get("delta.columnMapping.physicalName").asString() : element.get("name").asString();
             verify(!isNullOrEmpty(fieldName), "fieldName is null or empty");
             fields.add(RowType.field(
                     // We lower case the struct field names.
@@ -831,9 +907,11 @@ public final class DeltaLakeSchemaSupport
                 typeManager.getTypeOperators());
     }
 
-    private static Optional<Location> getLocation(JsonProcessingException e)
+    private static Optional<Location> getLocation(JacksonException e)
     {
-        return Optional.ofNullable(e.getLocation()).map(location -> new Location(location.getLineNr(), location.getColumnNr()));
+        return Optional.ofNullable(e.getLocation())
+                .filter(location -> location.getLineNr() >= 1 && location.getColumnNr() >= 1)
+                .map(location -> new Location(location.getLineNr(), location.getColumnNr()));
     }
 
     public static class UnsupportedTypeException

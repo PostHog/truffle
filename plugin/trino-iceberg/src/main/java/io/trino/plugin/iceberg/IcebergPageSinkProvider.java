@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg;
 
 import com.google.inject.Inject;
+import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.json.JsonCodec;
 import io.airlift.units.DataSize;
 import io.trino.plugin.hive.SortingFileWriterConfig;
@@ -33,6 +34,7 @@ import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableExecuteHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.TypeManager;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.PartitionSpec;
@@ -46,17 +48,28 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Maps.transformValues;
+import static io.opentelemetry.context.Context.taskWrapping;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.maxPartitionsPerWriter;
 import static io.trino.plugin.iceberg.IcebergUtil.getLocationProvider;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 public class IcebergPageSinkProvider
         implements ConnectorPageSinkProvider
 {
+    // Bound concurrent writer closes per catalog per node so small-file puts stay bounded
+    // outside the S3 upload pool and unaccounted close-time buffers stay capped.
+    private static final int WRITER_CLOSE_PARALLELISM = min(2 * Runtime.getRuntime().availableProcessors(), 32);
+    // Bound the sorted writers per catalog per node that merge and commit after waiting for disk space
+    private static final int WRITER_COMMIT_PARALLELISM = Runtime.getRuntime().availableProcessors();
+
     private final IcebergFileSystemFactory fileSystemFactory;
+    private final IcebergFileNameProvider fileNameProvider;
     private final JsonCodec<CommitTaskData> jsonCodec;
     private final IcebergFileWriterFactory fileWriterFactory;
     private final PageIndexerFactory pageIndexerFactory;
@@ -66,19 +79,27 @@ public class IcebergPageSinkProvider
     private final DataSize targetMaxFileSize;
     private final TypeManager typeManager;
     private final PageSorter pageSorter;
+    private final Executor writerCloseExecutor;
+    private final Executor writerCommitExecutor;
+    private final DiskSpaceManager diskSpaceManager;
 
     @Inject
     public IcebergPageSinkProvider(
             IcebergFileSystemFactory fileSystemFactory,
+            IcebergFileNameProvider fileNameProvider,
             JsonCodec<CommitTaskData> jsonCodec,
             IcebergFileWriterFactory fileWriterFactory,
             PageIndexerFactory pageIndexerFactory,
             SortingFileWriterConfig sortingFileWriterConfig,
             IcebergConfig icebergConfig,
             TypeManager typeManager,
-            PageSorter pageSorter)
+            PageSorter pageSorter,
+            DiskSpaceManager diskSpaceManager,
+            @ForIcebergWriterClose ExecutorService writerCloseExecutor,
+            @ForIcebergWriterCommit ExecutorService writerCommitExecutor)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
+        this.fileNameProvider = requireNonNull(fileNameProvider, "fileNameProvider is null");
         this.jsonCodec = requireNonNull(jsonCodec, "jsonCodec is null");
         this.fileWriterFactory = requireNonNull(fileWriterFactory, "fileWriterFactory is null");
         this.pageIndexerFactory = requireNonNull(pageIndexerFactory, "pageIndexerFactory is null");
@@ -88,6 +109,13 @@ public class IcebergPageSinkProvider
         this.targetMaxFileSize = icebergConfig.getTargetMaxFileSize();
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.pageSorter = requireNonNull(pageSorter, "pageSorter is null");
+        this.writerCloseExecutor = new BoundedExecutor(
+                taskWrapping(requireNonNull(writerCloseExecutor, "writerCloseExecutor is null")),
+                WRITER_CLOSE_PARALLELISM);
+        this.writerCommitExecutor = new BoundedExecutor(
+                requireNonNull(writerCommitExecutor, "writerCommitExecutor is null"),
+                WRITER_COMMIT_PARALLELISM);
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
     }
 
     @Override
@@ -121,6 +149,7 @@ public class IcebergPageSinkProvider
                 schema,
                 partitionSpec,
                 locationProvider,
+                fileNameProvider,
                 fileWriterFactory,
                 pageIndexerFactory,
                 fileSystemFactory.create(session.getIdentity(), tableCredentials),
@@ -137,7 +166,10 @@ public class IcebergPageSinkProvider
                 sortingFileWriterMaxOpenFiles,
                 sortingFileWriterLocalStagingPath,
                 typeManager,
-                pageSorter);
+                pageSorter,
+                diskSpaceManager,
+                writerCloseExecutor,
+                writerCommitExecutor);
     }
 
     @Override
@@ -158,6 +190,7 @@ public class IcebergPageSinkProvider
                         schema,
                         partitionSpec,
                         locationProvider,
+                        fileNameProvider,
                         fileWriterFactory,
                         pageIndexerFactory,
                         fileSystemFactory.create(session.getIdentity(), tableCredentials.map(IcebergTableCredentials.class::cast).get()),
@@ -174,7 +207,10 @@ public class IcebergPageSinkProvider
                         sortingFileWriterMaxOpenFiles,
                         sortingFileWriterLocalStagingPath,
                         typeManager,
-                        pageSorter);
+                        pageSorter,
+                        diskSpaceManager,
+                        writerCloseExecutor,
+                        writerCommitExecutor);
             }
             case OPTIMIZE_MANIFESTS, DROP_EXTENDED_STATS, ROLLBACK_TO_SNAPSHOT, EXPIRE_SNAPSHOTS, REMOVE_ORPHAN_FILES, ADD_FILES, ADD_FILES_FROM_TABLE -> {
                 // handled via ConnectorMetadata.executeTableExecute
@@ -211,6 +247,7 @@ public class IcebergPageSinkProvider
         return new IcebergMergeSink(
                 formatVersion,
                 locationProvider,
+                fileNameProvider,
                 fileWriterFactory,
                 fileSystemFactory.create(session.getIdentity(), icebergTableCredentials),
                 jsonCodec,

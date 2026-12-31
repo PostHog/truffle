@@ -23,12 +23,16 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.block.Bitmap.clear;
 import static io.trino.spi.block.Bitmap.clearBits;
+import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
+import static io.trino.spi.block.BlockUtil.buildBlockRegion;
+import static io.trino.spi.block.BlockUtil.checkValidRegion;
 import static io.trino.spi.block.RowBlock.createRowBlockInternal;
+import static java.lang.Math.multiplyExact;
 import static java.lang.String.format;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
@@ -37,6 +41,7 @@ public class RowBlockBuilder
         implements BlockBuilder
 {
     private static final int INSTANCE_SIZE = instanceSize(RowBlockBuilder.class);
+    private static final int SIZE_IN_BYTES_PER_POSITION = Integer.BYTES + Byte.BYTES;
 
     @Nullable
     private final BlockBuilderStatus blockBuilderStatus;
@@ -46,7 +51,8 @@ public class RowBlockBuilder
     @Nullable
     private long[] valueIsValid;
     private final BlockBuilder[] fieldBlockBuilders;
-    private final List<BlockBuilder> fieldBlockBuildersList;
+    @Nullable
+    private List<BlockBuilder> fieldBlockBuildersList;
 
     private boolean currentEntryOpened;
     private boolean hasNullRow;
@@ -67,7 +73,6 @@ public class RowBlockBuilder
         this.positionCapacity = positionCapacity;
         this.valueIsValid = valueIsValid;
         this.fieldBlockBuilders = requireNonNull(fieldBlockBuilders, "fieldBlockBuilders is null");
-        this.fieldBlockBuildersList = List.of(fieldBlockBuilders);
     }
 
     private static BlockBuilder[] createFieldBlockBuilders(List<Type> fieldTypes, BlockBuilderStatus blockBuilderStatus, int expectedEntries)
@@ -89,7 +94,7 @@ public class RowBlockBuilder
     @Override
     public long getSizeInBytes()
     {
-        long sizeInBytes = (Integer.BYTES + Byte.BYTES) * (long) positionCount;
+        long sizeInBytes = SIZE_IN_BYTES_PER_POSITION * (long) positionCount;
         for (BlockBuilder fieldBlockBuilder : fieldBlockBuilders) {
             sizeInBytes += fieldBlockBuilder.getSizeInBytes();
         }
@@ -116,6 +121,9 @@ public class RowBlockBuilder
             throw new IllegalStateException("Expected current entry to be closed but was opened");
         }
 
+        if (fieldBlockBuildersList == null) {
+            fieldBlockBuildersList = List.of(fieldBlockBuilders);
+        }
         currentEntryOpened = true;
         builder.build(fieldBlockBuildersList);
         entryAdded(false);
@@ -233,6 +241,10 @@ public class RowBlockBuilder
             hasNonNullRow |= hasSetBit(rawValueIsValid, startOffset + offset, length);
         }
         positionCount += length;
+
+        if (blockBuilderStatus != null) {
+            blockBuilderStatus.addBytes(multiplyExact(length, SIZE_IN_BYTES_PER_POSITION));
+        }
     }
 
     private static void appendRangeToField(Block fieldBlock, int offset, int length, BlockBuilder fieldBlockBuilder)
@@ -288,7 +300,7 @@ public class RowBlockBuilder
         positionCount += count;
 
         if (blockBuilderStatus != null) {
-            blockBuilderStatus.addBytes(Integer.BYTES + Byte.BYTES);
+            blockBuilderStatus.addBytes(multiplyExact(count, SIZE_IN_BYTES_PER_POSITION));
         }
     }
 
@@ -354,6 +366,10 @@ public class RowBlockBuilder
             hasNonNullRow |= hasSetBit(rawValueIsValid, startOffset, positions, offset, length);
         }
         positionCount += length;
+
+        if (blockBuilderStatus != null) {
+            blockBuilderStatus.addBytes(multiplyExact(length, SIZE_IN_BYTES_PER_POSITION));
+        }
     }
 
     private static void appendPositionsToField(Block fieldBlock, int[] positions, int offset, int length, BlockBuilder fieldBlockBuilder)
@@ -424,20 +440,14 @@ public class RowBlockBuilder
         }
 
         if (blockBuilderStatus != null) {
-            blockBuilderStatus.addBytes(Integer.BYTES + Byte.BYTES);
+            blockBuilderStatus.addBytes(SIZE_IN_BYTES_PER_POSITION);
         }
     }
 
     @Override
     public Block build()
     {
-        if (currentEntryOpened) {
-            throw new IllegalStateException("Current entry must be closed before the block can be built");
-        }
-        if (!hasNonNullRow) {
-            return nullRle(positionCount);
-        }
-        return buildValueBlock();
+        return buildRegion(0, positionCount);
     }
 
     @Override
@@ -452,6 +462,27 @@ public class RowBlockBuilder
             fieldBlocks[i] = fieldBlockBuilders[i].build();
         }
         return createRowBlockInternal(0, positionCount, hasNullRow ? valueIsValid : null, fieldBlocks);
+    }
+
+    Block buildRegion(int startPosition, int length)
+    {
+        if (currentEntryOpened) {
+            throw new IllegalStateException("Current entry must be closed before the block can be built");
+        }
+        checkValidRegion(positionCount, startPosition, length);
+        if (!hasNonNullRow) {
+            return nullRle(length);
+        }
+        if (startPosition == 0 && length == positionCount) {
+            return buildValueBlock();
+        }
+
+        Block[] fieldBlocks = new Block[fieldBlockBuilders.length];
+        for (int i = 0; i < fieldBlockBuilders.length; i++) {
+            fieldBlocks[i] = buildBlockRegion(fieldBlockBuilders[i], startPosition, length);
+        }
+        long[] regionValueIsValid = compactBitmap(valueIsValid, startPosition, length);
+        return createRowBlockInternal(0, length, regionValueIsValid, fieldBlocks);
     }
 
     private void ensureCapacity(int capacity)

@@ -19,6 +19,7 @@ import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
+import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.RepeatedTest;
@@ -395,7 +396,15 @@ final class TestIcebergLocalConcurrentWrites
                             .build())
                     .forEach(MoreFutures::getDone);
 
-            assertQuery("SELECT * FROM " + tableName, "VALUES (21, 30), (31, 40)");
+            // TRUNCATE removes the rows of every INSERT that commits before it, so only the rows of INSERTs committing after it remain
+            List<List<Object>> rows = computeActual("SELECT a, part FROM " + tableName + " ORDER BY a").getMaterializedRows().stream()
+                    .map(MaterializedRow::getFields)
+                    .toList();
+            assertThat(rows).isIn(
+                    ImmutableList.of(ImmutableList.of(21, 30), ImmutableList.of(31, 40)),
+                    ImmutableList.of(ImmutableList.of(21, 30)),
+                    ImmutableList.of(ImmutableList.of(31, 40)),
+                    ImmutableList.of());
         }
         finally {
             assertUpdate("DROP TABLE " + tableName);
@@ -778,34 +787,35 @@ final class TestIcebergLocalConcurrentWrites
         String sourceTableName = "test_concurrent_merges_source_table_" + randomNameSuffix();
 
         // Helper table to simulate longer query time during MERGE
-        assertUpdate("CREATE TABLE " + sourceTableName + "  (a, part, string_rep)  AS SELECT *, format('a%spart%s', a, part) FROM " +
-                "(select * from UNNEST(SEQUENCE(1, 2000)) AS t(a)) CROSS JOIN (select * from UNNEST(SEQUENCE(1, 2000)) AS t(part))", 4000000);
-        assertUpdate("INSERT INTO " + sourceTableName + " VALUES (42, NULL, 'a42partNULL')", 1);
-
-        assertUpdate("CREATE TABLE " + tableName + " (a, part)  WITH (partitioning = ARRAY['part']) AS VALUES (1, 10), (11, 20), (21, 30), (31, 40), (41, NULL)", 5);
-        // Add more files in the partition 30
-        assertUpdate("INSERT INTO " + tableName + " VALUES (22, 30)", 1);
+        String blackholeTable = "blackhole_merge_" + randomNameSuffix();
         try {
+            assertUpdate("CREATE TABLE blackhole.default.%s (a INT) WITH (split_count = 1, pages_per_split = 1, rows_per_page = 1, page_processing_delay = '500ms')".formatted(blackholeTable));
+            assertUpdate("CREATE TABLE " + sourceTableName + " (a, part) AS VALUES (12, 20), (42, NULL)", 2);
+
+            assertUpdate("CREATE TABLE " + tableName + " (a, part)  WITH (partitioning = ARRAY['part']) AS VALUES (1, 10), (11, 20), (21, 30), (31, 40), (41, NULL)", 5);
+            // Add more files in the partition 30
+            assertUpdate("INSERT INTO " + tableName + " VALUES (22, 30)", 1);
             // merge data concurrently by using non-overlapping partition predicate
             executor.invokeAll(ImmutableList.<Callable<Void>>builder()
                             .add(() -> {
                                 barrier.await(10, SECONDS);
+                                // The blackhole count predicate delays the merge so concurrent updates overlap
                                 getQueryRunner().execute(
                                         """
-                                        MERGE INTO %s t USING (select a, part from %s where string_rep LIKE '%%a12part20') AS s
+                                        MERGE INTO %s t USING (SELECT a, part FROM %s WHERE a = 12 AND (SELECT count(*) FROM blackhole.default.%s) = 1) AS s
                                         ON (FALSE)
                                         WHEN NOT MATCHED THEN INSERT (a, part) VALUES(s.a, s.part)
-                                        """.formatted(tableName, sourceTableName));
+                                        """.formatted(tableName, sourceTableName, blackholeTable));
                                 return null;
                             })
                             .add(() -> {
                                 barrier.await(10, SECONDS);
                                 getQueryRunner().execute(
                                         """
-                                        MERGE INTO %s t USING (select a, part from %s where string_rep LIKE '%%a42partNULL') AS s
+                                        MERGE INTO %s t USING (SELECT a, part FROM %s WHERE a = 42 AND (SELECT count(*) FROM blackhole.default.%s) = 1) AS s
                                         ON (FALSE)
                                         WHEN NOT MATCHED THEN INSERT (a, part) VALUES(s.a, s.part)
-                                        """.formatted(tableName, sourceTableName));
+                                        """.formatted(tableName, sourceTableName, blackholeTable));
                                 return null;
                             })
                             .add(() -> {
@@ -834,7 +844,9 @@ final class TestIcebergLocalConcurrentWrites
             assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, 10), (11, 20), (12, 20), (32, 40), (41, NULL), (42, NULL)");
         }
         finally {
-            assertUpdate("DROP TABLE " + tableName);
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTableName);
+            assertUpdate("DROP TABLE IF EXISTS blackhole.default." + blackholeTable);
             executor.shutdownNow();
             assertThat(executor.awaitTermination(10, SECONDS)).isTrue();
         }
@@ -910,8 +922,11 @@ final class TestIcebergLocalConcurrentWrites
                 MaterializedResult expected1 = computeActual("VALUES (1, 10)");
                 // If MERGE is executed before INSERTS:
                 MaterializedResult expected2 = computeActual("VALUES (1, 10), (8, 10), (21, 30)");
+                // If MERGE is executed between the INSERTS, it deletes only the row inserted before it:
+                MaterializedResult expected3 = computeActual("VALUES (1, 10), (21, 30)");
+                MaterializedResult expected4 = computeActual("VALUES (1, 10), (8, 10)");
                 assertThat(computeActual("SELECT * FROM " + tableName + " ORDER BY a"))
-                        .isIn(expected1, expected2);
+                        .isIn(expected1, expected2, expected3, expected4);
             }
         }
         finally {

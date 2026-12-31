@@ -13,7 +13,6 @@
  */
 package io.trino.sql.planner.plan;
 
-import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -30,6 +29,7 @@ import io.trino.sql.planner.SymbolKeyDeserializer;
 import io.trino.type.TypeDescriptorKeyDeserializer;
 import io.trino.type.TypeDeserializer;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.util.Map;
 import java.util.Optional;
@@ -66,7 +66,6 @@ public class TestWindowNode
 
     @Test
     public void testSerializationRoundtrip()
-            throws Exception
     {
         SymbolAllocator symbolAllocator = emptySymbolAllocator();
         Symbol columnA = symbolAllocator.newSymbol("a", BIGINT);
@@ -113,6 +112,7 @@ public class TestWindowNode
         assertThat(actualNode.getFrames()).isEqualTo(windowNode.getFrames());
         assertThat(actualNode.getPrePartitionedInputs()).isEqualTo(windowNode.getPrePartitionedInputs());
         assertThat(actualNode.getPreSortedOrderPrefix()).isEqualTo(windowNode.getPreSortedOrderPrefix());
+        assertThat(actualNode.getOutputSymbols()).isEqualTo(windowNode.getOutputSymbols());
     }
 
     private static PlanNodeId newId()

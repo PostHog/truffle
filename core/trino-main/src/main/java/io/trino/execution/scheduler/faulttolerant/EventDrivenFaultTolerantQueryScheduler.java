@@ -26,7 +26,6 @@ import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Multimaps;
 import com.google.common.collect.SetMultimap;
 import com.google.common.collect.Sets;
-import com.google.common.io.Closer;
 import com.google.common.primitives.ImmutableLongArray;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -86,10 +85,12 @@ import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.operator.RetryPolicy;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.server.DynamicFilterService;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeContext;
 import io.trino.spi.exchange.ExchangeId;
@@ -118,9 +119,6 @@ import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.lang.ref.SoftReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -351,7 +349,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 nodePartitioningManager,
                 session,
                 maxPartitionCount);
-        Closer closer = Closer.create();
+        UncheckedCloser closer = UncheckedCloser.create();
         NodeAllocator nodeAllocator = closer.register(nodeAllocatorService.getNodeAllocator(session));
         try {
             scheduler = new Scheduler(
@@ -453,8 +451,27 @@ public class EventDrivenFaultTolerantQueryScheduler
         return stageRegistry.getTotalCpuTime();
     }
 
+    @Override
+    public long getPhysicalInputDataSize()
+    {
+        return stageRegistry.getPhysicalInputDataSize();
+    }
+
+    @Override
+    public long getPhysicalWrittenDataSize()
+    {
+        return stageRegistry.getPhysicalWrittenDataSize();
+    }
+
+    @Override
+    public long getOutputDataSize()
+    {
+        return stageRegistry.getOutputDataSize();
+    }
+
+    @VisibleForTesting
     @ThreadSafe
-    private static class StageRegistry
+    static class StageRegistry
     {
         private final QueryStateMachine queryStateMachine;
         private final Metadata metadata;
@@ -593,6 +610,33 @@ public class EventDrivenFaultTolerantQueryScheduler
                     .mapToLong(stage -> stage.getTotalCpuTime().toMillis())
                     .sum();
             return new Duration(millis, MILLISECONDS);
+        }
+
+        public long getPhysicalInputDataSize()
+        {
+            long bytes = 0;
+            for (SqlStage stage : stages.values()) {
+                bytes += stage.getPhysicalInputDataSize();
+            }
+            return bytes;
+        }
+
+        public long getPhysicalWrittenDataSize()
+        {
+            long bytes = 0;
+            for (SqlStage stage : stages.values()) {
+                bytes += stage.getPhysicalWrittenDataSize();
+            }
+            return bytes;
+        }
+
+        public long getOutputDataSize()
+        {
+            SqlStage rootStage = stages.get(StageId.create(queryStateMachine.getQueryId(), plan.get().getFragment().getId()));
+            if (rootStage == null) {
+                return 0;
+            }
+            return rootStage.getOutputDataSize();
         }
 
         public void failTaskRemotely(TaskId taskId, Throwable failureCause)
@@ -746,7 +790,8 @@ public class EventDrivenFaultTolerantQueryScheduler
         }
     }
 
-    private static class Scheduler
+    @VisibleForTesting
+    static class Scheduler
             implements EventListener<Void>
     {
         private static final int EVENT_BUFFER_CAPACITY = 100;
@@ -796,6 +841,7 @@ public class EventDrivenFaultTolerantQueryScheduler
         private final List<Event> eventBuffer = new ArrayList<>(EVENT_BUFFER_CAPACITY);
         private final Stopwatch noEventsStopwatch = Stopwatch.createUnstarted();
         private final Stopwatch debugInfoStopwatch = Stopwatch.createUnstarted();
+        private long sliceStartNanos;
         private final Optional<EventDebugInfos> eventDebugInfos;
         private final Queue<Entry<TaskId, RuntimeException>> taskFailures = new ArrayDeque<>(TASK_FAILURES_LOG_SIZE);
 
@@ -811,7 +857,7 @@ public class EventDrivenFaultTolerantQueryScheduler
         private final SetMultimap<StageId, StageId> stageConsumers = HashMultimap.create();
 
         private final SchedulingQueue schedulingQueue = new SchedulingQueue();
-        private int nextSchedulingPriority;
+        private Map<StageId, Integer> schedulingPriorities;
 
         private final PreSchedulingTaskContexts preSchedulingTaskContexts = new PreSchedulingTaskContexts();
 
@@ -896,7 +942,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 eventDebugInfos = Optional.empty();
             }
 
-            planInTopologicalOrder = sortPlanInTopologicalOrder(plan);
+            updatePlanInTopologicalOrder();
             noEventsStopwatch.start();
         }
 
@@ -913,16 +959,15 @@ public class EventDrivenFaultTolerantQueryScheduler
 
             Optional<Throwable> failure = Optional.empty();
             try {
+                sliceStartNanos = System.nanoTime();
                 // schedule() is the main logic, but expensive, so we do not want to call it after every event.
                 // Process events for some time (measured by schedulingDelayer) before invoking schedule() next time.
                 if (schedule()) {
                     while (processEvents()) {
-                        if (schedulingDelayer.getRemainingDelayInMillis() > 0) {
-                            continue;
-                        }
-                        if (!schedule()) {
+                        if (schedulingDelayer.getRemainingDelayInMillis() == 0 && !schedule()) {
                             break;
                         }
+                        yieldIfTimeSliceExpired();
                     }
                 }
             }
@@ -946,7 +991,16 @@ public class EventDrivenFaultTolerantQueryScheduler
             schedulerSpan.end();
         }
 
-        private Optional<Throwable> closeAndAddSuppressed(Optional<Throwable> existingFailure, Closeable closeable)
+        private void yieldIfTimeSliceExpired()
+        {
+            // Virtual threads are not preempted, so yield after a slice of continuous work
+            if (System.nanoTime() - sliceStartNanos >= MILLISECONDS.toNanos(10)) {
+                Thread.yield();
+                sliceStartNanos = System.nanoTime();
+            }
+        }
+
+        private Optional<Throwable> closeAndAddSuppressed(Optional<Throwable> existingFailure, UncheckedCloseable closeable)
         {
             try {
                 closeable.close();
@@ -968,7 +1022,11 @@ public class EventDrivenFaultTolerantQueryScheduler
         private boolean processEvents()
         {
             try {
-                Event event = eventQueue.poll(EVENT_PROCESSING_ENFORCED_FREQUENCY_MILLIS, MILLISECONDS);
+                Event event = eventQueue.poll();
+                if (event == null) {
+                    event = eventQueue.poll(EVENT_PROCESSING_ENFORCED_FREQUENCY_MILLIS, MILLISECONDS);
+                    sliceStartNanos = System.nanoTime();
+                }
                 if (event != null) {
                     eventBuffer.add(event);
                 }
@@ -1000,6 +1058,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 }
 
                 eventBuffer.clear();
+                yieldIfTimeSliceExpired();
             }
 
             // handle diagnostics logging on query failure
@@ -1066,7 +1125,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                     .add("maxPartitionCount", maxPartitionCount)
                     .add("stageEstimationForEagerParentEnabled", stageEstimationForEagerParentEnabled)
                     .add("started", started)
-                    .add("nextSchedulingPriority", nextSchedulingPriority)
+                    .add("schedulingPriorities", schedulingPriorities)
                     .add("preSchedulingTaskContexts", preSchedulingTaskContexts)
                     .add("schedulingDelayer", schedulingDelayer)
                     .add("queryOutputSet", queryOutputSet)
@@ -1162,9 +1221,25 @@ public class EventDrivenFaultTolerantQueryScheduler
             SubPlan oldPlan = plan;
             plan = optimizePlan(plan);
             if (plan != oldPlan) {
-                planInTopologicalOrder = sortPlanInTopologicalOrder(plan);
+                updatePlanInTopologicalOrder();
                 stageRegistry.updatePlan(plan);
             }
+        }
+
+        private void updatePlanInTopologicalOrder()
+        {
+            planInTopologicalOrder = sortPlanInTopologicalOrder(plan);
+            ImmutableMap.Builder<StageId, Integer> priorities = ImmutableMap.builder();
+            for (int priority = 0; priority < planInTopologicalOrder.size(); priority++) {
+                StageId stageId = getStageId(planInTopologicalOrder.get(priority).getFragment().getId());
+                priorities.put(stageId, priority);
+                StageExecution stageExecution = stageExecutions.get(stageId);
+                if (stageExecution != null) {
+                    stageExecution.setSchedulingPriority(priority);
+                }
+            }
+            schedulingPriorities = priorities.buildOrThrow();
+            schedulingQueue.updatePriorities(schedulingPriorities);
         }
 
         private SubPlan optimizePlan(SubPlan plan)
@@ -1249,7 +1324,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                                 subPlan,
                                 fragmentId.equals(rootFragmentId),
                                 result.getSourceOutputSizeEstimates(),
-                                nextSchedulingPriority++,
+                                schedulingPriorities.get(stageId),
                                 result.isSpeculative(),
                                 result.isEager());
                     }
@@ -1471,7 +1546,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 boolean speculative,
                 boolean eager)
         {
-            Closer closer = Closer.create();
+            UncheckedCloser closer = UncheckedCloser.create();
 
             try {
                 PlanFragment fragment = subPlan.getFragment();
@@ -1487,6 +1562,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                         session,
                         summarizeTaskInfo,
                         nodeTaskMap,
+                        nodeManager,
                         queryStateMachine.getStateMachineExecutor(),
                         tracer,
                         schedulerSpan,
@@ -1522,14 +1598,18 @@ public class EventDrivenFaultTolerantQueryScheduler
                 }
 
                 Map<PlanFragmentId, Exchange> sourceExchanges = sourceExchangesBuilder.buildOrThrow();
+                Map<PlanNodeId, OutputDataSizeEstimate> sourceSizes = outputDataSizeEstimates.buildOrThrow();
+                FaultTolerantPartitioningScheme sourcePartitioningScheme = partitioningSchemeFactory.get(fragment.getPartitioning(), fragment.getPartitionCount());
+                TaskSizing taskSizing = taskSourceFactory.taskSizing(session, fragment.getPartitioning());
                 EventDrivenTaskSource taskSource = closer.register(taskSourceFactory.create(
                         session,
                         stage.getStageSpan(),
                         fragment,
                         sourceExchanges,
-                        partitioningSchemeFactory.get(fragment.getPartitioning(), fragment.getPartitionCount()),
+                        sourcePartitioningScheme,
                         stage::recordSplitSourceMetrics,
-                        outputDataSizeEstimates.buildOrThrow()));
+                        sourceSizes,
+                        taskSizing));
 
                 FaultTolerantPartitioningScheme sinkPartitioningScheme = partitioningSchemeFactory.get(
                         fragment.getOutputPartitioningScheme().getPartitioning().getHandle(),
@@ -1719,7 +1799,7 @@ public class EventDrivenFaultTolerantQueryScheduler
         public Void onSinkInstanceHandleAcquired(SinkInstanceHandleAcquiredEvent sinkInstanceHandleAcquiredEvent)
         {
             ScheduledTask scheduledTask = new ScheduledTask(sinkInstanceHandleAcquiredEvent.getStageId(), sinkInstanceHandleAcquiredEvent.getPartitionId());
-            PreSchedulingTaskContext context = preSchedulingTaskContexts.removeContext(scheduledTask);
+            PreSchedulingTaskContext context = preSchedulingTaskContexts.getContext(scheduledTask);
             verify(context != null, "expected %s in preSchedulingTaskContexts", scheduledTask);
             verify(context.getNodeLease().getNode().isDone(), "expected node set for %s", scheduledTask);
             verify(context.isWaitingForSinkInstanceHandle(), "expected isWaitingForSinkInstanceHandle set for %s", scheduledTask);
@@ -1731,6 +1811,8 @@ public class EventDrivenFaultTolerantQueryScheduler
             StageExecution stageExecution = getStageExecution(stageId);
 
             Optional<RemoteTask> remoteTask = stageExecution.schedule(partitionId, sinkInstanceHandle, attempt, nodeLease, context.getExecutionClass().isSpeculative());
+            // The context stays registered while schedule() runs, so that scheduler cleanup releases the node lease when it throws.
+            preSchedulingTaskContexts.removeContext(scheduledTask);
             remoteTask.ifPresent(task -> {
                 task.addStateChangeListener(createExchangeSinkInstanceHandleUpdateRequiredListener());
                 task.addStateChangeListener(taskStatus -> {
@@ -1826,9 +1908,9 @@ public class EventDrivenFaultTolerantQueryScheduler
 
         private void loadMoreTaskDescriptorsIfNecessary()
         {
-            boolean schedulingQueueIsFull = schedulingQueue.getTaskCount(STANDARD) >= maxTasksWaitingForExecution;
             for (StageExecution stageExecution : stageExecutions.values()) {
-                if (!schedulingQueueIsFull || stageExecution.hasOpenTaskRunning() || stageExecution.isEager()) {
+                boolean shouldLoadMoreTaskDescriptors = schedulingQueue.shouldLoadMoreTaskDescriptors(stageExecution.getSchedulingPriority(), maxTasksWaitingForExecution);
+                if (shouldLoadMoreTaskDescriptors || stageExecution.hasOpenTaskRunning() || stageExecution.isEager()) {
                     stageExecution.loadMoreTaskDescriptors().ifPresent(future -> Futures.addCallback(future, new FutureCallback<>()
                     {
                         @Override
@@ -1989,8 +2071,11 @@ public class EventDrivenFaultTolerantQueryScheduler
                     executionFailureInfo.remoteHost());
         }
 
-        private static class PreSchedulingTaskContexts
+        @VisibleForTesting
+        static class PreSchedulingTaskContexts
         {
+            private static final int MAX_CONTEXTS_TO_LOG = 10;
+
             private final Map<ScheduledTask, PreSchedulingTaskContext> contexts = new HashMap<>();
             private final Map<TaskExecutionClass, AtomicInteger> waitCounters;
 
@@ -2074,6 +2159,17 @@ public class EventDrivenFaultTolerantQueryScheduler
                 }
                 context.setExecutionClass(executionClass);
             }
+
+            @Override
+            public String toString()
+            {
+                return toStringHelper(this)
+                        .add("taskCount", contexts.size())
+                        .add("waitCounters", waitCounters)
+                        .add("contexts", contexts.entrySet().stream().limit(MAX_CONTEXTS_TO_LOG).toList())
+                        .add("omittedContexts", Math.max(0, contexts.size() - MAX_CONTEXTS_TO_LOG))
+                        .toString();
+            }
         }
     }
 
@@ -2091,7 +2187,7 @@ public class EventDrivenFaultTolerantQueryScheduler
         private final PartitionMemoryEstimator partitionMemoryEstimator;
         private final OutputStatsEstimator outputStatsEstimator;
         private final int maxTaskExecutionAttempts;
-        private final int schedulingPriority;
+        private int schedulingPriority;
         private final boolean eager;
         private boolean speculative;
 
@@ -2405,6 +2501,16 @@ public class EventDrivenFaultTolerantQueryScheduler
                 runningPartitions.add(partitionId);
             });
             return task;
+        }
+
+        public int getSchedulingPriority()
+        {
+            return schedulingPriority;
+        }
+
+        public void setSchedulingPriority(int schedulingPriority)
+        {
+            this.schedulingPriority = schedulingPriority;
         }
 
         public boolean isEager()
@@ -2755,14 +2861,9 @@ public class EventDrivenFaultTolerantQueryScheduler
 
         public void abort()
         {
-            Closer closer = createStageExecutionCloser();
+            UncheckedCloser closer = createStageExecutionCloser();
             closer.register(stage::abort);
-            try {
-                closer.close();
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            closer.close();
         }
 
         public void fail(Throwable t)
@@ -2771,20 +2872,15 @@ public class EventDrivenFaultTolerantQueryScheduler
                 // stage already done; ignore
                 return;
             }
-            Closer closer = createStageExecutionCloser();
+            UncheckedCloser closer = createStageExecutionCloser();
             closer.register(() -> stage.fail(t));
-            try {
-                closer.close();
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            closer.close();
             taskDescriptorLoadingComplete();
         }
 
-        private Closer createStageExecutionCloser()
+        private UncheckedCloser createStageExecutionCloser()
         {
-            Closer closer = Closer.create();
+            UncheckedCloser closer = UncheckedCloser.create();
             closer.register(taskSource);
             closer.register(this::closeExchange);
             return closer;
@@ -3209,18 +3305,20 @@ public class EventDrivenFaultTolerantQueryScheduler
         }
     }
 
-    private record ScheduledTask(StageId stageId, int partitionId)
+    @VisibleForTesting
+    record ScheduledTask(StageId stageId, int partitionId)
     {
-        private ScheduledTask
+        ScheduledTask
         {
             requireNonNull(stageId, "stageId is null");
             checkArgument(partitionId >= 0, "partitionId must be greater than or equal to zero: %s", partitionId);
         }
     }
 
-    private record PrioritizedScheduledTask(ScheduledTask task, TaskExecutionClass executionClass, int priority)
+    @VisibleForTesting
+    record PrioritizedScheduledTask(ScheduledTask task, TaskExecutionClass executionClass, int priority)
     {
-        private PrioritizedScheduledTask
+        PrioritizedScheduledTask
         {
             requireNonNull(task, "task is null");
             requireNonNull(executionClass, "executionClass is null");
@@ -3249,7 +3347,8 @@ public class EventDrivenFaultTolerantQueryScheduler
         }
     }
 
-    private static class SchedulingQueue
+    @VisibleForTesting
+    static class SchedulingQueue
     {
         private final Map<TaskExecutionClass, IndexedPriorityQueue<ScheduledTask>> queues;
 
@@ -3261,6 +3360,17 @@ public class EventDrivenFaultTolerantQueryScheduler
         private int getTaskCount(TaskExecutionClass executionClass)
         {
             return queues.get(executionClass).size();
+        }
+
+        public boolean shouldLoadMoreTaskDescriptors(int priority, int maxTasksWaitingForExecution)
+        {
+            IndexedPriorityQueue<ScheduledTask> queue = queues.get(STANDARD);
+            if (queue.size() < maxTasksWaitingForExecution) {
+                return true;
+            }
+            // A stage ranked ahead of every queued task loads past the limit.
+            IndexedPriorityQueue.Prioritized<ScheduledTask> nextTask = queue.peekPrioritized();
+            return nextTask != null && priority < nextTask.priority();
         }
 
         public SchedulingQueue()
@@ -3283,6 +3393,21 @@ public class EventDrivenFaultTolerantQueryScheduler
         {
             queues.values().forEach(queue -> queue.remove(prioritizedTask.task()));
             queues.get(prioritizedTask.getExecutionClass()).addOrUpdate(prioritizedTask.task(), prioritizedTask.priority());
+        }
+
+        public void updatePriorities(Map<StageId, Integer> priorities)
+        {
+            for (IndexedPriorityQueue<ScheduledTask> queue : queues.values()) {
+                for (ScheduledTask task : ImmutableList.copyOf(queue)) {
+                    Integer priority = priorities.get(task.stageId());
+                    if (priority == null) {
+                        queue.remove(task);
+                    }
+                    else {
+                        queue.addOrUpdate(task, priority);
+                    }
+                }
+            }
         }
 
         private static PrioritizedScheduledTask getPrioritizedTask(TaskExecutionClass executionClass, IndexedPriorityQueue.Prioritized<ScheduledTask> task)
@@ -3711,7 +3836,8 @@ public class EventDrivenFaultTolerantQueryScheduler
         }
     }
 
-    private static class PreSchedulingTaskContext
+    @VisibleForTesting
+    static class PreSchedulingTaskContext
     {
         private final NodeLease nodeLease;
         private TaskExecutionClass executionClass;
@@ -3719,7 +3845,7 @@ public class EventDrivenFaultTolerantQueryScheduler
         private boolean waitingForSinkInstanceHandle;
 
         // called only from PreSchedulingTaskContexts
-        private PreSchedulingTaskContext(NodeLease nodeLease, TaskExecutionClass executionClass)
+        PreSchedulingTaskContext(NodeLease nodeLease, TaskExecutionClass executionClass)
         {
             this.nodeLease = requireNonNull(nodeLease, "nodeLease is null");
             this.executionClass = requireNonNull(executionClass, "executionClass is null");
@@ -3742,8 +3868,9 @@ public class EventDrivenFaultTolerantQueryScheduler
             this.executionClass = executionClass;
         }
 
-        // to be called only from TaskExecutionContexts methods
-        private void markWaitingForNodeCompleted()
+        // Called when the scheduler processes the node acquisition event.
+        @VisibleForTesting
+        void markWaitingForNodeCompleted()
         {
             verify(waitingForNode, "waitingForNode flag is false");
             waitingForNode = false;
@@ -3768,7 +3895,9 @@ public class EventDrivenFaultTolerantQueryScheduler
         public String toString()
         {
             return toStringHelper(this)
-                    .add("nodeLease", nodeLease)
+                    .add("nodeFutureDone", nodeLease.getNode().isDone())
+                    .add("nodeFutureCancelled", nodeLease.getNode().isCancelled())
+                    .add("waitingForNode", waitingForNode)
                     .add("executionClass", executionClass)
                     .add("waitingForSinkInstanceHandle", waitingForSinkInstanceHandle)
                     .toString();

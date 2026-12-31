@@ -41,6 +41,7 @@ import io.trino.spi.connector.ConnectorContext;
 import io.trino.spi.connector.ConnectorExpressionEvaluator;
 import io.trino.spi.connector.ConnectorFactory;
 import io.trino.spi.connector.ConnectorName;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.TypeManager;
 import io.trino.sql.planner.OptimizerConfig;
 import io.trino.transaction.TransactionManager;
@@ -86,6 +87,7 @@ public class DefaultCatalogFactory
     private final SecretsResolver secretsResolver;
     private final ConnectorExpressionEvaluator evaluator;
     private final CacheManagerRegistry cacheManagerRegistry;
+    private final DiskSpaceManager diskSpaceManager;
 
     @Inject
     public DefaultCatalogFactory(
@@ -104,7 +106,8 @@ public class DefaultCatalogFactory
             OptimizerConfig optimizerConfig,
             SecretsResolver secretsResolver,
             ConnectorExpressionEvaluator evaluator,
-            CacheManagerRegistry cacheManagerRegistry)
+            CacheManagerRegistry cacheManagerRegistry,
+            DiskSpaceManager diskSpaceManager)
     {
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
@@ -122,6 +125,7 @@ public class DefaultCatalogFactory
         this.secretsResolver = requireNonNull(secretsResolver, "secretsResolver is null");
         this.evaluator = requireNonNull(evaluator, "evaluator is null");
         this.cacheManagerRegistry = requireNonNull(cacheManagerRegistry, "cacheManagerRegistry is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
     }
 
     @Override
@@ -231,7 +235,8 @@ public class DefaultCatalogFactory
                 new InternalFunctionBundleFactory(),
                 blocksHashFactory,
                 evaluator,
-                cacheManagerRegistry.createConnectorCacheFactory(catalogName));
+                cacheManagerRegistry.createConnectorCacheFactory(catalogName),
+                diskSpaceManager);
 
         try (ThreadContextClassLoader _ = new ThreadContextClassLoader(connectorFactory.getClass().getClassLoader())) {
             // TODO: connector factory should take CatalogName

@@ -324,7 +324,7 @@ public class HoglakeConfig
         catch (URISyntaxException e) {
             throw new IllegalArgumentException("Invalid hoglake.auth.caller-exchange-uri: not a valid URI");
         }
-        if (!"http".equals(parsed.getScheme()) && !"https".equals(parsed.getScheme()) || parsed.getHost() == null) {
+        if ((!"http".equals(parsed.getScheme()) && !"https".equals(parsed.getScheme())) || parsed.getHost() == null) {
             throw new IllegalArgumentException("Invalid hoglake.auth.caller-exchange-uri: must be an http(s) URL with a host");
         }
         if (parsed.getRawUserInfo() != null) {
@@ -444,7 +444,7 @@ public class HoglakeConfig
         catch (URISyntaxException e) {
             throw new IllegalArgumentException("Invalid " + property + " '" + value + "': " + e.getMessage(), e);
         }
-        if (!"http".equals(parsed.getScheme()) && !"https".equals(parsed.getScheme()) || parsed.getHost() == null) {
+        if ((!"http".equals(parsed.getScheme()) && !"https".equals(parsed.getScheme())) || parsed.getHost() == null) {
             throw new IllegalArgumentException("Invalid " + property + " '" + value + "': must be an http(s) URL with a host");
         }
         return parsed.toString();

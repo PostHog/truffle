@@ -13,10 +13,6 @@
  */
 package io.trino.server.security;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
-import com.fasterxml.jackson.core.StreamReadFeature;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
 import com.google.common.cache.Cache;
@@ -35,6 +31,11 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.cache.EvictableCacheBuilder;
 import org.weakref.jmx.Managed;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.ObjectReadContext;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.json.JsonFactory;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -55,7 +56,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
-import static com.fasterxml.jackson.core.JsonFactory.Feature.CANONICALIZE_FIELD_NAMES;
 import static com.google.common.collect.Maps.toImmutableEnumMap;
 import static com.google.common.hash.Hashing.hmacSha256;
 import static io.airlift.http.client.HeaderNames.ACCEPT;
@@ -73,6 +73,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static tools.jackson.core.TokenStreamFactory.Feature.CANONICALIZE_PROPERTY_NAMES;
 
 public final class TrinoCallerTokenClient
 {
@@ -88,7 +89,7 @@ public final class TrinoCallerTokenClient
     private static final MediaType JSON = MediaType.create("application", "json");
     private static final JsonFactory JSON_FACTORY = JsonFactory.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-            .disable(CANONICALIZE_FIELD_NAMES)
+            .disable(CANONICALIZE_PROPERTY_NAMES)
             .build();
 
     private final HttpClient httpClient;
@@ -667,7 +668,7 @@ public final class TrinoCallerTokenClient
             catch (AcquisitionException e) {
                 throw e;
             }
-            catch (IOException | RuntimeException _) {
+            catch (RuntimeException _) {
                 throw new AcquisitionException(Failure.MALFORMED, 200);
             }
         }
@@ -691,9 +692,8 @@ public final class TrinoCallerTokenClient
     }
 
     private static Grant parseToken(byte[] bytes)
-            throws IOException
     {
-        try (JsonParser parser = JSON_FACTORY.createParser(bytes)) {
+        try (JsonParser parser = JSON_FACTORY.createParser(ObjectReadContext.empty(), bytes)) {
             if (parser.nextToken() != JsonToken.START_OBJECT) {
                 throw new AcquisitionException(Failure.MALFORMED, 200);
             }
@@ -701,7 +701,7 @@ public final class TrinoCallerTokenClient
             boolean bearer = false;
             int expiresInSeconds = 0;
             while (parser.nextToken() != JsonToken.END_OBJECT) {
-                if (parser.currentToken() != JsonToken.FIELD_NAME) {
+                if (parser.currentToken() != JsonToken.PROPERTY_NAME) {
                     throw new AcquisitionException(Failure.MALFORMED, 200);
                 }
                 String field = parser.currentName();
@@ -711,10 +711,10 @@ public final class TrinoCallerTokenClient
                         if (value != JsonToken.VALUE_STRING) {
                             throw new AcquisitionException(Failure.MALFORMED, 200);
                         }
-                        accessToken = parser.getText();
+                        accessToken = parser.getString();
                     }
                     case "token_type" -> {
-                        if (value != JsonToken.VALUE_STRING || !"Bearer".equalsIgnoreCase(parser.getText())) {
+                        if (value != JsonToken.VALUE_STRING || !"Bearer".equalsIgnoreCase(parser.getString())) {
                             throw new AcquisitionException(Failure.MALFORMED, 200);
                         }
                         bearer = true;

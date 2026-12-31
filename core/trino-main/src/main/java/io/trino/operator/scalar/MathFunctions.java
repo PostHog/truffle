@@ -56,6 +56,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.OperatorType.HASH_CODE;
@@ -69,6 +70,7 @@ import static io.trino.spi.type.Int128Math.rescale;
 import static io.trino.spi.type.Int128Math.rescaleTruncate;
 import static io.trino.spi.type.Int128Math.subtract;
 import static io.trino.type.DecimalOperators.moduloScalarFunction;
+import static io.trino.type.NumberOperators.toTrinoNumber;
 import static io.trino.util.Failures.checkCondition;
 import static java.lang.Character.MAX_RADIX;
 import static java.lang.Character.MIN_RADIX;
@@ -88,11 +90,11 @@ public final class MathFunctions
     private static final Int128[] DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE;
 
     static {
-        DECIMAL_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION];
-        DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION];
+        DECIMAL_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION + 1];
+        DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION + 1];
         DECIMAL_HALF_UNSCALED_FOR_SCALE[0] = Int128.ZERO;
         DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE[0] = Int128.ZERO;
-        for (int scale = 1; scale < Decimals.MAX_PRECISION; ++scale) {
+        for (int scale = 1; scale <= Decimals.MAX_PRECISION; ++scale) {
             DECIMAL_HALF_UNSCALED_FOR_SCALE[scale] = Int128.valueOf(
                     BigInteger.TEN
                             .pow(scale)
@@ -973,13 +975,22 @@ public final class MathFunctions
     }
 
     @Description("Round to given number of decimal places")
-    @ScalarFunction(neverFails = true)
+    @ScalarFunction
     @SqlType(StandardTypes.NUMBER)
     public static TrinoNumber round(@SqlType(StandardTypes.NUMBER) TrinoNumber num, @SqlType(StandardTypes.INTEGER) long decimals)
     {
         return switch (num.toBigDecimal()) {
             case NotANumber(), Infinity(_) -> num;
-            case BigDecimalValue(BigDecimal value) -> TrinoNumber.from(value.setScale(toIntExact(decimals), RoundingMode.HALF_UP));
+            case BigDecimalValue(BigDecimal value) -> {
+                // Avoid computing a huge power of ten when the result is the input or zero
+                if (decimals >= value.scale()) {
+                    yield num;
+                }
+                if (value.precision() - value.scale() < -decimals) {
+                    yield TrinoNumber.from(BigDecimal.ZERO);
+                }
+                yield toTrinoNumber(value.setScale(toIntExact(decimals), RoundingMode.HALF_UP));
+            }
         };
     }
 
@@ -1070,11 +1081,15 @@ public final class MathFunctions
         @SqlType("decimal(rp, s)")
         @Constraint(variable = "rp", expression = "min(38, p + 1)")
         public static Int128 roundNLong(
+                @LiteralParameter("p") int numPrecision,
                 @LiteralParameter("s") int numScale,
                 @LiteralParameter("rp") int resultPrecision,
                 @SqlType("decimal(p, s)") Int128 num,
                 @SqlType(StandardTypes.INTEGER) long decimals)
         {
+            if (numPrecision - numScale + decimals < 0) {
+                return Int128.ZERO;
+            }
             if (decimals >= numScale) {
                 return num;
             }
@@ -1097,12 +1112,13 @@ public final class MathFunctions
         @SqlType("decimal(rp, s)")
         @Constraint(variable = "rp", expression = "min(38, p + 1)")
         public static Int128 roundNShortLong(
+                @LiteralParameter("p") int numPrecision,
                 @LiteralParameter("s") int numScale,
                 @LiteralParameter("rp") int resultPrecision,
                 @SqlType("decimal(p, s)") long num,
                 @SqlType(StandardTypes.INTEGER) long decimals)
         {
-            return roundNLong(numScale, resultPrecision, Int128.valueOf(num), decimals);
+            return roundNLong(numPrecision, numScale, resultPrecision, Int128.valueOf(num), decimals);
         }
     }
 
@@ -1544,25 +1560,36 @@ public final class MathFunctions
         double upper = Math.max(bound1, bound2);
 
         if (operand < lower) {
-            result = 0;
+            result = bound1 < bound2 ? 0 : incrementBucketCount(bucketCount, operand);
         }
         else if (operand >= upper) {
-            try {
-                result = Math.addExact(bucketCount, 1);
-            }
-            catch (ArithmeticException e) {
-                throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Bucket for value %s is out of range", operand));
-            }
+            result = bound1 < bound2 ? incrementBucketCount(bucketCount, operand) : 0;
         }
         else {
-            result = (long) ((double) bucketCount * (operand - lower) / (upper - lower) + 1);
-        }
-
-        if (bound1 > bound2) {
-            result = (bucketCount - result) + 1;
+            double range = upper - lower;
+            if (!isFinite(range)) {
+                double fraction = (operand * 0.5 - lower * 0.5) / (upper * 0.5 - lower * 0.5);
+                result = Math.min((long) ((double) bucketCount * fraction + 1), bucketCount);
+            }
+            else {
+                result = (long) ((double) bucketCount * (operand - lower) / range + 1);
+            }
+            if (bound1 > bound2) {
+                result = (bucketCount - result) + 1;
+            }
         }
 
         return result;
+    }
+
+    private static long incrementBucketCount(long bucketCount, double operand)
+    {
+        try {
+            return Math.addExact(bucketCount, 1);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Bucket for value %s is out of range", operand));
+        }
     }
 
     @Description("The bucket number of a value given an array of bins")
@@ -1617,7 +1644,7 @@ public final class MathFunctions
             @OperatorDependency(
                     operator = HASH_CODE,
                     argumentTypes = "varchar",
-                    convention = @Convention(arguments = BLOCK_POSITION, result = FAIL_ON_NULL))
+                    convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = FAIL_ON_NULL))
             BlockPositionHashCode varcharHashCode,
             @SqlType("map(varchar,double)") SqlMap leftMap,
             @SqlType("map(varchar,double)") SqlMap rightMap)
@@ -1647,7 +1674,7 @@ public final class MathFunctions
             @OperatorDependency(
                     operator = HASH_CODE,
                     argumentTypes = "varchar",
-                    convention = @Convention(arguments = BLOCK_POSITION, result = FAIL_ON_NULL))
+                    convention = @Convention(arguments = BLOCK_POSITION_NOT_NULL, result = FAIL_ON_NULL))
             BlockPositionHashCode varcharHashCode,
             @SqlType("map(varchar,double)") SqlMap leftMap,
             @SqlType("map(varchar,double)") SqlMap rightMap)

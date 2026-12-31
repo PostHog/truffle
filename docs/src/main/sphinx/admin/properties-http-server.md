@@ -172,8 +172,9 @@ communication](/security/internal-communication) between all
 - **Type:** [](prop-type-string)
 
 The string to use as secret that only the coordinators and workers in a specific
-cluster share and use to authenticate within the cluster. See
-[](internal-secret) for details.
+cluster share and use to authenticate within the cluster. Must be at least 32
+characters long when automatic internal TLS is enabled. See [](internal-secret)
+for details.
 
 ### `internal-communication.http2.enabled`
 
@@ -189,4 +190,6 @@ issues with HTTP/2 usage within the cluster in your deployment.
 - **Type:** [](prop-type-boolean)
 - **Default value:** `false`
 
-Enable the use of [SSL/TLS for all internal communication](internal-tls).
+Enable the use of [SSL/TLS for all internal communication](internal-tls). When
+enabled, `exchange.data-integrity-verification` defaults to `NONE` unless
+explicitly configured.

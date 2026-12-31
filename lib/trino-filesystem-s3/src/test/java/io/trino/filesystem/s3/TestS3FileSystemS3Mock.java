@@ -15,6 +15,7 @@ package io.trino.filesystem.s3;
 
 import com.adobe.testing.s3mock.testcontainers.S3MockContainer;
 import io.opentelemetry.api.OpenTelemetry;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -73,6 +74,11 @@ public class TestS3FileSystemS3Mock
 
     @Test
     @Override
+    @Disabled("S3Mock rejects object keys with a leading slash")
+    void testListKeysWithLeadingSlash() {}
+
+    @Test
+    @Override
     public void testPreSignedUris()
     {
         // S3 mock doesn't expire pre-signed URLs
@@ -100,10 +106,6 @@ public class TestS3FileSystemS3Mock
 
     @Test
     @Override
-    public void testOutputStreamAbort()
-    {
-        // this is S3Mock bug, aborting a multipart upload removes the existing object with the same key
-        assertThatThrownBy(super::testOutputStreamAbort)
-                .hasMessageContaining("FileNotFoundException: s3://test-bucket/outputStreamAbort/");
-    }
+    @Disabled("S3Mock bug deletes existing objects on AbortMultipartUpload; cancelling a queued first part before createMultipartUpload makes triggering it timing-dependent")
+    public void testOutputStreamAbort() {}
 }

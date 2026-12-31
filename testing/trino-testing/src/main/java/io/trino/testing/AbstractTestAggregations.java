@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Set;
 
 import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
+import static io.trino.SystemSessionProperties.PREFER_PARTIAL_AGGREGATION;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
 import static io.trino.tpch.TpchTable.CUSTOMER;
@@ -384,6 +385,30 @@ public abstract class AbstractTestAggregations
         assertQuery("SELECT orderstatus, COUNT(DISTINCT orderkey), COUNT(DISTINCT totalprice), SUM(totalprice) from orders group by orderstatus");
         assertQuery("SELECT orderstatus, orderpriority, COUNT(orderstatus), COUNT(DISTINCT orderpriority)," +
                 " COUNT(DISTINCT orderkey), COUNT(DISTINCT totalprice), SUM(totalprice), MAX(custkey) from orders group by orderstatus, orderpriority");
+    }
+
+    @Test
+    public void testGroupByWithLimit()
+    {
+        // without ORDER BY any groups may be returned, but each must be complete
+        @Language("SQL") String rows = "SELECT CASE WHEN orderkey % 7 = 0 THEN NULL ELSE orderkey % 5000 END k, quantity FROM lineitem";
+        @Language("SQL") String groups = "SELECT k, count(*) c, sum(quantity) s FROM (" + rows + ") GROUP BY k";
+        // the same groups through a projection that drops the grouping key
+        @Language("SQL") String projectedGroups = "SELECT max(k) k, count(*) c, sum(quantity) s FROM (" + rows + ") GROUP BY k";
+        for (int limit : new int[] {1, 10, 3000, 10_000}) {
+            for (String limited : new String[] {groups, projectedGroups}) {
+                // each returned row is a distinct group, counting the NULL key as one
+                // array_distinct instead of COUNT(DISTINCT), whose repartitioning trips an adaptive planner failure in fault-tolerant execution
+                assertQuery(
+                        "SELECT count(*), count_if(l.c = g.c AND l.s = g.s), cardinality(array_distinct(array_agg(l.k))) FROM (" + limited + " LIMIT " + limit + ") l JOIN (" + groups + ") g ON l.k IS NOT DISTINCT FROM g.k",
+                        "SELECT least(%1$s, count(*)), least(%1$s, count(*)), least(%1$s, count(*)) FROM (%2$s)".formatted(limit, groups));
+            }
+        }
+        // HAVING is applied before the limit, here rejecting the groups of the lowest order keys, which are read first
+        @Language("SQL") String ranges = "SELECT orderkey / 100 k, count(*) c, min(orderkey) m FROM lineitem GROUP BY orderkey / 100";
+        assertQuery(
+                "SELECT count(*), count_if(l.c = g.c AND l.m = g.m) FROM (" + ranges + " HAVING min(orderkey) >= 40000 LIMIT 10) l JOIN (" + ranges + ") g ON l.k = g.k",
+                "SELECT 10, 10");
     }
 
     // Make sure redundant NULL values are not passed to the aggregations which potentially could happen in GroupId based mixed distinct and non-distinct aggregation implementation
@@ -1678,5 +1703,110 @@ public abstract class AbstractTestAggregations
                 .matches("VALUES DECIMAL '-9000000000000000000000000000.0000000000'");
         assertThat(query("SELECT sum(v) FROM (SELECT DECIMAL '-4500000000000000000000000000.0000000000' FROM (VALUES 1, 2, 3, 4) t(x)) t(v)"))
                 .failure().hasMessageContaining("Decimal overflow");
+    }
+
+    @Test
+    public void testAggregationsSharingPartialAggregation()
+    {
+        String aggregations =
+                """
+                variance(extendedprice), var_samp(extendedprice), var_pop(extendedprice),
+                stddev(extendedprice), stddev_samp(extendedprice), stddev_pop(extendedprice),
+                variance(partkey), stddev_pop(partkey),
+                skewness(extendedprice), kurtosis(extendedprice), skewness(partkey), kurtosis(partkey),
+                covar_samp(extendedprice, discount), covar_pop(extendedprice, discount), covar_pop(discount, extendedprice),
+                covar_samp(CAST(extendedprice AS real), CAST(discount AS real)), covar_pop(CAST(extendedprice AS real), CAST(discount AS real)),
+                regr_slope(extendedprice, discount), regr_intercept(extendedprice, discount), regr_intercept(discount, extendedprice),
+                regr_slope(CAST(extendedprice AS real), CAST(discount AS real)), regr_intercept(CAST(extendedprice AS real), CAST(discount AS real))
+                """;
+
+        assertMatchesWithoutPartialAggregation("SELECT " + aggregations + " FROM lineitem");
+        assertMatchesWithoutPartialAggregation("SELECT returnflag, " + aggregations + " FROM lineitem GROUP BY returnflag");
+        assertMatchesWithoutPartialAggregation("SELECT " + aggregations + " FROM lineitem WHERE false");
+        assertMatchesWithoutPartialAggregation("SELECT returnflag, " + aggregations + " FROM lineitem WHERE false GROUP BY returnflag");
+        assertMatchesWithoutPartialAggregation(
+                "SELECT returnflag, linestatus, " + aggregations + " FROM lineitem GROUP BY GROUPING SETS ((returnflag), (linestatus), ())",
+                """
+                SELECT returnflag, NULL, %1$s FROM lineitem GROUP BY returnflag
+                UNION ALL
+                SELECT NULL, linestatus, %1$s FROM lineitem GROUP BY linestatus
+                UNION ALL
+                SELECT NULL, NULL, %1$s FROM lineitem
+                """.formatted(aggregations));
+    }
+
+    @Test
+    public void testAggregationsSharingPartialAggregationWithFilter()
+    {
+        assertMatchesWithoutPartialAggregation(
+                """
+                SELECT
+                    returnflag,
+                    stddev(extendedprice) FILTER (WHERE shipmode = 'AIR'),
+                    variance(extendedprice) FILTER (WHERE shipmode = 'AIR'),
+                    var_pop(extendedprice) FILTER (WHERE shipmode = 'RAIL'),
+                    stddev_pop(extendedprice),
+                    skewness(extendedprice) FILTER (WHERE shipmode = 'AIR'),
+                    kurtosis(extendedprice) FILTER (WHERE shipmode = 'RAIL'),
+                    covar_samp(extendedprice, discount) FILTER (WHERE shipmode = 'AIR'),
+                    covar_pop(extendedprice, discount) FILTER (WHERE shipmode = 'AIR'),
+                    regr_slope(extendedprice, discount) FILTER (WHERE shipmode = 'AIR'),
+                    regr_intercept(extendedprice, discount)
+                FROM lineitem
+                GROUP BY returnflag
+                """);
+        assertMatchesWithoutPartialAggregation(
+                """
+                SELECT
+                    stddev(extendedprice) FILTER (WHERE shipmode = 'AIR'),
+                    variance(extendedprice) FILTER (WHERE shipmode = 'AIR'),
+                    var_pop(extendedprice),
+                    covar_samp(extendedprice, discount) FILTER (WHERE shipmode = 'AIR'),
+                    covar_pop(extendedprice, discount)
+                FROM lineitem
+                """);
+    }
+
+    @Test
+    public void testAggregationsSharingPartialAggregationWithDistinct()
+    {
+        assertMatchesWithoutPartialAggregation(
+                """
+                SELECT
+                    returnflag,
+                    stddev(DISTINCT quantity),
+                    variance(DISTINCT quantity),
+                    var_pop(quantity),
+                    stddev_pop(quantity),
+                    kurtosis(DISTINCT quantity),
+                    kurtosis(quantity),
+                    count(DISTINCT partkey)
+                FROM lineitem
+                GROUP BY returnflag
+                """);
+        assertMatchesWithoutPartialAggregation(
+                """
+                SELECT
+                    stddev(DISTINCT quantity),
+                    variance(DISTINCT quantity),
+                    var_pop(quantity),
+                    stddev_pop(quantity),
+                    covar_samp(DISTINCT quantity, extendedprice),
+                    covar_pop(quantity, extendedprice)
+                FROM lineitem
+                """);
+    }
+
+    private void assertMatchesWithoutPartialAggregation(@Language("SQL") String query)
+    {
+        assertMatchesWithoutPartialAggregation(query, query);
+    }
+
+    private void assertMatchesWithoutPartialAggregation(@Language("SQL") String query, @Language("SQL") String expected)
+    {
+        Session withoutPartialAggregation = Session.builder(getSession())
+                .setSystemProperty(PREFER_PARTIAL_AGGREGATION, "false")
+                .build();
+        assertThat(query(query)).matches(withoutPartialAggregation, expected);
     }
 }

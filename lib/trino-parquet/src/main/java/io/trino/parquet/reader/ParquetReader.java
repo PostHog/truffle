@@ -33,16 +33,26 @@ import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation;
+import io.trino.parquet.ParquetWriteValidation.OffsetIndexValidation;
 import io.trino.parquet.ParquetWriteValidation.StatisticsValidation;
 import io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder;
+import io.trino.parquet.PresenceField;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.VariantField;
+import io.trino.parquet.VariantValueField;
+import io.trino.parquet.VariantValueField.TypedArrayField;
+import io.trino.parquet.VariantValueField.TypedObjectField;
+import io.trino.parquet.VariantValueField.TypedPrimitiveField;
+import io.trino.parquet.VariantValueField.UntypedField;
 import io.trino.parquet.crypto.FileDecryptionContext;
+import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.metadata.IndexReference;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.reader.FilteredOffsetIndex.OffsetRange;
-import io.trino.parquet.spark.Variant;
+import io.trino.parquet.reader.VariantColumnReader.Positions;
+import io.trino.parquet.reader.flat.FlatColumnReader;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
 import io.trino.spi.block.ArrayBlock;
@@ -52,15 +62,23 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShreddedVariantNode;
+import io.trino.spi.block.ShreddedVariantNode.ArrayNode;
+import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
+import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
+import io.trino.spi.block.ShreddedVariantNode.UntypedNode;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariantBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.variant.Variant;
 import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.filter2.compat.FilterCompat;
@@ -88,6 +106,7 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -100,8 +119,14 @@ import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetValidationUtils.validateParquet;
 import static io.trino.parquet.ParquetWriteValidation.StatisticsValidation.createStatisticsValidationBuilder;
 import static io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder.createWriteChecksumBuilder;
+import static io.trino.parquet.reader.ColumnReaderFactory.isFlatColumn;
 import static io.trino.parquet.reader.ListColumnReader.calculateCollectionOffsets;
 import static io.trino.parquet.reader.PageReader.createPageReader;
+import static io.trino.parquet.reader.VariantColumnReader.calculateArrayOffsets;
+import static io.trino.parquet.reader.VariantColumnReader.calculateContainerPresence;
+import static io.trino.parquet.reader.VariantColumnReader.calculatePresence;
+import static io.trino.parquet.reader.VariantColumnReader.containsLevel;
+import static io.trino.parquet.reader.VariantColumnReader.countPositions;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VariantType.VARIANT;
@@ -141,6 +166,8 @@ public class ParquetReader
     private final List<Column> columnFields;
     private final boolean appendRowNumberColumn;
     private final List<PrimitiveField> primitiveFields;
+    private final List<PresenceField> presenceFields;
+    private final List<PhysicalColumn> physicalColumns;
     private final ParquetDataSource dataSource;
     private final ZoneId zoneId;
     private final ColumnReaderFactory columnReaderFactory;
@@ -148,6 +175,8 @@ public class ParquetReader
 
     private int currentRowGroup = -1;
     private PrunedBlockMetadata currentBlockMetadata;
+    @Nullable
+    private RowGroupValueBounds currentGroupValueBounds;
     private long currentGroupRowCount;
     /**
      * Index in the Parquet file of the first row of the current group
@@ -164,6 +193,7 @@ public class ParquetReader
     private int batchSize;
     private int nextBatchSize = INITIAL_BATCH_SIZE;
     private final Map<Integer, ColumnReader> columnReaders;
+    private final Map<Integer, LevelsReader> levelsReaders;
     private final Map<Integer, SelectedPositionsPushdownCharacteristics> selectedPositionsPushdownCharacteristics = new HashMap<>();
     private final Map<Integer, Double> maxBytesPerCell;
     private double maxCombinedBytesPerRow;
@@ -172,6 +202,9 @@ public class ParquetReader
 
     private AggregatedMemoryContext currentRowGroupMemoryContext;
     private final Map<ChunkKey, ChunkedInputStream> chunkReaders;
+    // Each entry of these maps is built while planning the reads and taken when its column chunk is opened, or dropped with its row group
+    private final Map<ChunkKey, FilteredOffsetIndex> filteredOffsetIndexes = new HashMap<>();
+    private final Map<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders = new HashMap<>();
     private final Optional<ParquetWriteValidation> writeValidation;
     private final Optional<WriteChecksumBuilder> writeChecksumBuilder;
     private final Optional<StatisticsValidation> rowGroupStatisticsValidation;
@@ -188,6 +221,11 @@ public class ParquetReader
     private final Optional<FileDecryptionContext> decryptionContext;
     private final boolean forceSelectedPositionsPushdown;
 
+    // The primitive fields under each column field, empty when prefetch is disabled
+    private final List<List<PrimitiveField>> columnPrimitiveFields;
+    // The columns of the next row group whose prefetch is not started yet, empty when prefetch is disabled
+    private List<NextRowGroupColumn> nextRowGroupColumns = ImmutableList.of();
+
     public ParquetReader(
             Optional<String> fileCreatedBy,
             List<Column> columnFields,
@@ -198,7 +236,7 @@ public class ParquetReader
             AggregatedMemoryContext memoryContext,
             ParquetReaderOptions options,
             Function<Exception, RuntimeException> exceptionTransform,
-            Optional<TupleDomainParquetPredicate> parquetPredicate,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
             Optional<FileDecryptionContext> decryptionContext)
             throws IOException
@@ -212,7 +250,7 @@ public class ParquetReader
                 memoryContext,
                 options,
                 exceptionTransform,
-                parquetPredicate,
+                parquetPredicates,
                 writeValidation,
                 decryptionContext,
                 false);
@@ -229,7 +267,7 @@ public class ParquetReader
             AggregatedMemoryContext memoryContext,
             ParquetReaderOptions options,
             Function<Exception, RuntimeException> exceptionTransform,
-            Optional<TupleDomainParquetPredicate> parquetPredicate,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
             Optional<FileDecryptionContext> decryptionContext,
             boolean forceSelectedPositionsPushdown)
@@ -244,7 +282,7 @@ public class ParquetReader
                 memoryContext,
                 options,
                 exceptionTransform,
-                parquetPredicate,
+                parquetPredicates,
                 writeValidation,
                 decryptionContext,
                 forceSelectedPositionsPushdown,
@@ -266,7 +304,7 @@ public class ParquetReader
             AggregatedMemoryContext memoryContext,
             ParquetReaderOptions options,
             Function<Exception, RuntimeException> exceptionTransform,
-            Optional<TupleDomainParquetPredicate> parquetPredicate,
+            List<TupleDomainParquetPredicate> parquetPredicates,
             Optional<ParquetWriteValidation> writeValidation,
             Optional<FileDecryptionContext> decryptionContext,
             boolean forceSelectedPositionsPushdown,
@@ -278,7 +316,10 @@ public class ParquetReader
         requireNonNull(columnFields, "columnFields is null");
         this.columnFields = ImmutableList.copyOf(columnFields);
         this.appendRowNumberColumn = appendRowNumberColumn;
-        this.primitiveFields = getPrimitiveFields(columnFields.stream().map(Column::field).collect(toImmutableList()));
+        List<Field> rootFields = columnFields.stream().map(Column::field).collect(toImmutableList());
+        this.primitiveFields = getPrimitiveFields(rootFields);
+        Set<Integer> primitiveFieldIds = primitiveFields.stream().map(PrimitiveField::getId).collect(toImmutableSet());
+        this.presenceFields = getPresenceFields(rootFields, primitiveFieldIds);
         this.rowGroups = requireNonNull(rowGroups, "rowGroups is null");
         this.dataSource = requireNonNull(dataSource, "dataSource is null");
         this.zoneId = requireNonNull(timeZone, "timeZone is null").toTimeZone().toZoneId();
@@ -288,6 +329,7 @@ public class ParquetReader
         this.options = requireNonNull(options, "options is null");
         this.maxBatchSize = options.getMaxReadBlockRowCount();
         this.columnReaders = new HashMap<>();
+        this.levelsReaders = new HashMap<>();
         this.maxBytesPerCell = new HashMap<>();
         this.decryptionContext = requireNonNull(decryptionContext, "decryptionContext is null");
         this.forceSelectedPositionsPushdown = forceSelectedPositionsPushdown;
@@ -302,49 +344,89 @@ public class ParquetReader
         this.writeChecksumBuilder = writeValidation.map(validation -> createWriteChecksumBuilder(validation.getTypes()));
         this.rowGroupStatisticsValidation = writeValidation.map(validation -> createStatisticsValidationBuilder(validation.getTypes()));
 
-        requireNonNull(parquetPredicate, "parquetPredicate is null");
-        Optional<FilterPredicate> filter = Optional.empty();
-        if (parquetPredicate.isPresent() && options.isUseColumnIndex()) {
-            filter = parquetPredicate.get().toParquetFilter(timeZone);
-        }
-        this.blockRowRanges = calculateFilteredRowRanges(rowGroups, filter, primitiveFields, timeZone);
+        requireNonNull(parquetPredicates, "parquetPredicates is null");
+        this.blockRowRanges = calculateFilteredRowRanges(rowGroups, options.isUseColumnIndex() ? parquetPredicates : ImmutableList.of(), primitiveFields);
 
         this.exceptionTransform = exceptionTransform;
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
         Set<ChunkKey> separateChunks = new HashSet<>();
+        ImmutableList.Builder<PhysicalColumn> allPhysicalColumnsBuilder = ImmutableList.builder();
+        for (PrimitiveField field : primitiveFields) {
+            allPhysicalColumnsBuilder.add(new PhysicalColumn(field.getId(), field.getDescriptor()));
+        }
+        for (PresenceField field : presenceFields) {
+            allPhysicalColumnsBuilder.add(new PhysicalColumn(field.id(), field.descriptor()));
+        }
+        this.physicalColumns = allPhysicalColumnsBuilder.build();
+        Set<ColumnPath> readPaths = physicalColumns.stream()
+                .map(field -> ColumnPath.get(field.descriptor().getPath()))
+                .collect(toImmutableSet());
         Map<String, LongCount> codecMetrics = new HashMap<>();
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             PrunedBlockMetadata blockMetadata = rowGroups.get(rowGroup).prunedBlockMetadata();
             long rowGroupRowCount = blockMetadata.getRowCount();
-            for (PrimitiveField field : primitiveFields) {
-                int columnId = field.getId();
-                ColumnChunkMetadata chunkMetadata = blockMetadata.getColumnChunkMetaData(field.getDescriptor());
+            // Reads the offset indexes of the large column chunks together when the first of them is needed
+            List<ColumnChunkMetadata> largeChunks = new ArrayList<>();
+            ColumnIndexStore largeChunkOffsetIndexes = new TrinoColumnIndexStore(dataSource, new BlockMetadata(0, rowGroupRowCount, largeChunks), readPaths, ImmutableSet.of(), Optional.empty(), Optional.empty());
+            for (PhysicalColumn field : physicalColumns) {
+                int columnId = field.id();
+                ColumnChunkMetadata chunkMetadata = blockMetadata.getColumnChunkMetaData(field.descriptor());
                 ColumnPath columnPath = chunkMetadata.getPath();
 
                 long startingPosition = chunkMetadata.getStartingPos();
                 long totalLength = chunkMetadata.getTotalSize();
                 long totalDataSize = 0;
-                FilteredOffsetIndex filteredOffsetIndex = null;
+                OffsetIndex offsetIndex = null;
                 if (blockRowRanges[rowGroup] != null) {
-                    filteredOffsetIndex = getFilteredOffsetIndex(blockRowRanges[rowGroup], rowGroup, rowGroupRowCount, columnPath);
+                    offsetIndex = getOffsetIndex(rowGroup, columnPath);
                 }
                 if (separatelyPlannedColumns.contains(columnPath)) {
                     separateChunks.add(new ChunkKey(columnId, rowGroup));
                 }
-                if (filteredOffsetIndex == null) {
+                if (offsetIndex == null) {
                     DiskRange range = new DiskRange(startingPosition, totalLength);
                     totalDataSize = range.length();
                     ranges.put(new ChunkKey(columnId, rowGroup), range);
                 }
                 else {
+                    ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
+                    FilteredOffsetIndex filteredOffsetIndex = FilteredOffsetIndex.filterOffsetIndex(offsetIndex, blockRowRanges[rowGroup].getParquetRowRanges(), rowGroupRowCount);
+                    filteredOffsetIndexes.put(chunkKey, filteredOffsetIndex);
+                    // The pages of a flat column with no rows selected by a batch are skipped by their rows in the filtered offset index, without reading them.
+                    // Write validation reads every page to check it against the offset index.
+                    boolean skippablePages = isFlatColumn(field.descriptor()) && decryptionContext.isEmpty() && writeValidation.isEmpty() && usableOffsetIndex(offsetIndex, chunkMetadata, rowGroupRowCount) != null;
+                    if (skippablePages) {
+                        offsetIndexLoaders.put(chunkKey, () -> filteredOffsetIndex);
+                    }
                     List<OffsetRange> offsetRanges = filteredOffsetIndex.calculateOffsetRanges(startingPosition);
                     for (OffsetRange offsetRange : offsetRanges) {
                         DiskRange range = new DiskRange(offsetRange.getOffset(), offsetRange.getLength());
                         totalDataSize += range.length();
-                        ranges.put(new ChunkKey(columnId, rowGroup), range);
+                        ranges.put(chunkKey, range);
                     }
                     // Initialize columnIndexRowsFiltered only when column indexes are found and used
                     columnIndexRowsFiltered = 0;
+                }
+                IndexReference offsetIndexReference = chunkMetadata.getOffsetIndexReference();
+                if (options.isUseColumnIndex() && blockRowRanges[rowGroup] == null && offsetIndexReference != null && offsetIndexReference.getLength() > 0 && decryptionContext.isEmpty()) {
+                    // The offset index avoids decoding the skipped pages of nested columns, and avoids reading them
+                    // for column chunks larger than the buffer, which are read in parts. Other column chunks are read whole,
+                    // and the offset index is not worth an additional read for them.
+                    boolean largerThanBuffer = totalLength > options.getMaxBufferSize().toBytes();
+                    if (!isFlatColumn(field.descriptor()) || largerThanBuffer) {
+                        ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
+                        OffsetIndex columnIndexStoreOffsetIndex = rowGroups.get(rowGroup).columnIndexStore()
+                                .map(store -> store.getOffsetIndex(columnPath))
+                                .orElse(null);
+                        if (columnIndexStoreOffsetIndex != null) {
+                            // Already read for pruning pages by the column index
+                            offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(columnIndexStoreOffsetIndex, chunkMetadata, rowGroupRowCount));
+                        }
+                        else if (largerThanBuffer) {
+                            largeChunks.add(chunkMetadata);
+                            offsetIndexLoaders.put(chunkKey, () -> usableOffsetIndex(largeChunkOffsetIndexes.getOffsetIndex(columnPath), chunkMetadata, rowGroupRowCount));
+                        }
+                    }
                 }
                 // Update the metrics which records the codecs used along with data size
                 codecMetrics.merge(
@@ -354,6 +436,17 @@ public class ParquetReader
             }
         }
         this.codecMetrics = ImmutableMap.copyOf(codecMetrics);
+        if (dataSource.isPrefetchEnabled()) {
+            this.columnPrimitiveFields = columnFields.stream()
+                    .map(column -> getPrimitiveFields(ImmutableList.of(column.field())).stream()
+                            // The caller may never read these columns
+                            .filter(field -> !separatelyPlannedColumns.contains(ColumnPath.get(field.getDescriptor().getPath())))
+                            .collect(toImmutableList()))
+                    .collect(toImmutableList());
+        }
+        else {
+            this.columnPrimitiveFields = ImmutableList.of();
+        }
         if (separateChunks.isEmpty()) {
             this.chunkReaders = dataSource.planRead(ranges, memoryContext);
         }
@@ -404,6 +497,12 @@ public class ParquetReader
         // Release memory usage from column readers
         columnReaders.values().forEach(ColumnReader::close);
         columnReaders.clear();
+        levelsReaders.values().forEach(LevelsReader::close);
+        levelsReaders.clear();
+        // Release the offset indexes of the column chunks which were not opened
+        filteredOffsetIndexes.clear();
+        offsetIndexLoaders.clear();
+        nextRowGroupColumns = ImmutableList.of();
 
         for (ChunkedInputStream chunkedInputStream : chunkReaders.values()) {
             chunkedInputStream.close();
@@ -431,6 +530,28 @@ public class ParquetReader
         return page;
     }
 
+    /// Returns the bytes of dictionary storage held in this reader's memory context that the loaded blocks of the
+    /// page reference. Answers only for the current page. The caller must verify that the reader is open and that
+    /// its memory context reports to the requested split context.
+    public long coveredBytes(SourcePage page)
+    {
+        if (!(page instanceof ParquetSourcePage source) || !source.isCurrent(this)) {
+            return 0;
+        }
+        return source.coveredBytes();
+    }
+
+    /// Returns the part of [#coveredBytes(SourcePage)] that one channel's loaded block references. Channels never
+    /// share covered storage, so a sum over distinct channels counts each allocation at most once. The caller must
+    /// make the same checks as for [#coveredBytes(SourcePage)].
+    public long coveredBytes(SourcePage page, int channel)
+    {
+        if (!(page instanceof ParquetSourcePage source) || !source.isCurrent(this)) {
+            return 0;
+        }
+        return source.coveredBytes(channel);
+    }
+
     private class ParquetSourcePage
             implements SourcePage
     {
@@ -441,6 +562,8 @@ public class ParquetReader
         private final int rowNumberColumnIndex = appendRowNumberColumn ? columnFields.size() : -1;
         private final long batchStartRow = lastBatchStartRow();
         private final long[] batchRowNumbers = currentBatchRowNumbers;
+        @Nullable
+        private final RowGroupValueBounds groupValueBounds = currentGroupValueBounds;
         private SelectedPositions selectedPositions;
         @Nullable
         private SelectedPositionsReadMode[] selectedPositionsReadModes;
@@ -449,6 +572,8 @@ public class ParquetReader
 
         private long sizeInBytes;
         private long retainedSizeInBytes;
+        // Negative until coverage is first requested, then kept current as columns load
+        private long coveredBytes = -1;
 
         public ParquetSourcePage(int positionCount)
         {
@@ -509,6 +634,16 @@ public class ParquetReader
         }
 
         @Override
+        public Optional<Domain> getValueBounds(int channel)
+        {
+            checkIndex(channel, blocks.length);
+            if (channel == rowNumberColumnIndex || groupValueBounds == null) {
+                return Optional.empty();
+            }
+            return groupValueBounds.forChannel(channel);
+        }
+
+        @Override
         public Block getBlock(int channel)
         {
             checkState(currentPageId == expectedPageId, "Parquet reader has been advanced beyond block");
@@ -537,8 +672,51 @@ public class ParquetReader
                 blocks[channel] = block;
                 sizeInBytes += block.getSizeInBytes();
                 retainedSizeInBytes += block.getRetainedSizeInBytes();
+                if (coveredBytes >= 0) {
+                    coveredBytes += channelCoveredBytes(channel, block);
+                }
             }
             return block;
+        }
+
+        private boolean isCurrent(ParquetReader reader)
+        {
+            // Reaching the end of the data releases the last row group without advancing the page
+            return reader == ParquetReader.this && expectedPageId == currentPageId && currentRowGroup < rowGroups.size();
+        }
+
+        private long coveredBytes()
+        {
+            if (coveredBytes < 0) {
+                coveredBytes = 0;
+                for (int channel = 0; channel < blocks.length; channel++) {
+                    if (blocks[channel] != null) {
+                        coveredBytes += channelCoveredBytes(channel, blocks[channel]);
+                    }
+                }
+            }
+            return coveredBytes;
+        }
+
+        private long coveredBytes(int channel)
+        {
+            checkIndex(channel, blocks.length);
+            // The cached page total skips the column lookups when nothing is covered
+            if (blocks[channel] == null || coveredBytes() == 0) {
+                return 0;
+            }
+            return channelCoveredBytes(channel, blocks[channel]);
+        }
+
+        private long channelCoveredBytes(int channel, Block block)
+        {
+            // Each channel reads a distinct column, since a column reader can read each batch only once
+            if (channel < columnFields.size() && columnFields.get(channel).field() instanceof PrimitiveField field) {
+                if (columnReaders.get(field.getId()) instanceof FlatColumnReader<?> columnReader) {
+                    return columnReader.coveredBytes(block);
+                }
+            }
+            return 0;
         }
 
         private RuntimeException transformException(Exception exception)
@@ -553,6 +731,9 @@ public class ParquetReader
         @Override
         public Page getPage()
         {
+            if (selectedPositions.positionCount() > 0) {
+                prefetchUnloadedColumns();
+            }
             // ensure all blocks are loaded
             for (int i = 0; i < blocks.length; i++) {
                 getBlock(i);
@@ -563,7 +744,13 @@ public class ParquetReader
         @Override
         public boolean trySelectPositions(int[] positions, int offset, int size)
         {
-            if (!options.isSelectedPositionsPushdownEnabled()) {
+            // The engine calls this for the rows that remain after all of its filters. The selectPositions method does not tell the same,
+            // as a connector also calls it to remove deleted rows, before the filters are evaluated.
+            if (size > 0) {
+                prefetchUnloadedColumns();
+            }
+            // There is nothing to select when all positions remain
+            if (size == selectedPositions.positionCount() || !options.isSelectedPositionsPushdownEnabled()) {
                 return false;
             }
             SelectedPositions newSelectedPositions = selectedPositions.selectPositionsView(positions, offset, size);
@@ -575,13 +762,14 @@ public class ParquetReader
                     try {
                         readModes[channel] = getSelectedPositionsReadMode(columnFields.get(channel).field(), newSelectedPositions, unloadedColumnCount);
                     }
-                    catch (IOException e) {
-                        throw exceptionTransform.apply(e);
+                    catch (IOException | RuntimeException e) {
+                        throw transformException(e);
                     }
                     beneficial |= readModes[channel] != SelectedPositionsReadMode.FULL;
                 }
             }
             if (!beneficial) {
+                retainedSizeInBytes -= sizeOf(selectedPositionsReadModes);
                 selectedPositionsReadModes = null;
                 return false;
             }
@@ -602,6 +790,25 @@ public class ParquetReader
             SelectedPositions newSelectedPositions = selectedPositions.selectPositions(positions, offset, size);
             selectPositions(newSelectedPositions, positions, offset, size);
             resetSelectionTracking();
+        }
+
+        /**
+         * Called once rows of this page are known to be needed, which makes it likely that the remaining columns are needed too
+         */
+        private void prefetchUnloadedColumns()
+        {
+            if (!dataSource.isPrefetchEnabled() || currentPageId != expectedPageId) {
+                return;
+            }
+            if (currentRowGroup == rowGroups.size() || columnReaders.isEmpty()) {
+                // The reader is finished or closed
+                return;
+            }
+            for (int channel = 0; channel < columnFields.size(); channel++) {
+                if (blocks[channel] == null) {
+                    prefetchUnopenedColumnChunks(columnPrimitiveFields.get(channel));
+                }
+            }
         }
 
         private void resetSelectionTracking()
@@ -642,6 +849,7 @@ public class ParquetReader
         private void selectPositions(SelectedPositions newSelectedPositions, int[] positions, int offset, int size)
         {
             selectedPositions = newSelectedPositions;
+            coveredBytes = -1;
             sizeInBytes = 0;
             retainedSizeInBytes = shallowRetainedSizeInBytes();
             for (int i = 0; i < blocks.length; i++) {
@@ -815,7 +1023,7 @@ public class ParquetReader
                 }
             }
 
-            return create(originalPositionCount, newPositions, 0, size);
+            return new SelectedPositions(originalPositionCount, size, newPositions, 0, new SelectionAnalysis());
         }
 
         public SelectedPositions selectPositionsView(int[] positions, int offset, int size)
@@ -832,11 +1040,6 @@ public class ParquetReader
             analyze();
             int[] retainedPositions = Arrays.copyOfRange(positions, positionsOffset, positionsOffset + positionCount);
             return new SelectedPositions(originalPositionCount, positionCount, retainedPositions, 0, analysis);
-        }
-
-        private static SelectedPositions create(int originalPositionCount, int[] positions, int offset, int size)
-        {
-            return new SelectedPositions(originalPositionCount, size, positions, offset, new SelectionAnalysis());
         }
 
         private void analyze()
@@ -906,14 +1109,13 @@ public class ParquetReader
     private SelectedPositionsReadMode getSelectedPositionsReadMode(Field field, SelectedPositions selectedPositions, int unloadedColumnCount)
             throws IOException
     {
-        if (!selectedPositions.hasPositions()) {
+        if (!options.isSelectedPositionsPushdownEnabled() || !selectedPositions.hasPositions()) {
             return SelectedPositionsReadMode.FULL;
         }
         if (!(field instanceof PrimitiveField primitiveField)) {
             return SelectedPositionsReadMode.FULL;
         }
-        if (primitiveField.getDescriptor().getPath().length != 1
-                || primitiveField.getRepetitionLevel() != 0
+        if (!isFlatColumn(primitiveField.getDescriptor())
                 || !columnReaders.get(primitiveField.getId()).supportsSelectedPositions()) {
             return SelectedPositionsReadMode.FULL;
         }
@@ -1089,9 +1291,9 @@ public class ParquetReader
     @VisibleForTesting
     public int getDataPageReadCount()
     {
-        return completedRowGroupDataPageReadCount + columnReaders.values().stream()
-                .mapToInt(ColumnReader::getDataPageReadCount)
-                .sum();
+        return completedRowGroupDataPageReadCount
+                + columnReaders.values().stream().mapToInt(ColumnReader::getDataPageReadCount).sum()
+                + levelsReaders.values().stream().mapToInt(LevelsReader::getDataPageReadCount).sum();
     }
 
     @VisibleForTesting
@@ -1112,6 +1314,10 @@ public class ParquetReader
         if (nextRowInGroup >= currentGroupRowCount && !advanceToNextRowGroup()) {
             return -1;
         }
+        // In the first half of the row group, more of its columns may still turn out to be needed, and they are needed sooner
+        if (!nextRowGroupColumns.isEmpty() && nextRowInGroup >= currentGroupRowCount / 2) {
+            nextRowGroupColumns.removeIf(NextRowGroupColumn::tryPrefetch);
+        }
 
         batchSize = min(nextBatchSize, maxBatchSize);
         nextBatchSize = min(batchSize * BATCH_SIZE_GROWTH_FACTOR, options.getMaxReadBlockRowCount());
@@ -1123,6 +1329,7 @@ public class ParquetReader
             currentBatchRowNumbers = selectedBatchRowNumbers();
         }
         columnReaders.values().forEach(reader -> reader.prepareNextRead(batchSize));
+        levelsReaders.values().forEach(reader -> reader.prepareNextRead(batchSize));
         return batchSize;
     }
 
@@ -1139,6 +1346,7 @@ public class ParquetReader
             throws IOException
     {
         columnReaders.values().forEach(ColumnReader::close);
+        levelsReaders.values().forEach(LevelsReader::close);
         freeCurrentRowGroupBuffers();
         currentRowGroupMemoryContext.close();
         currentRowGroupMemoryContext = memoryContext.newAggregatedMemoryContext();
@@ -1171,9 +1379,67 @@ public class ParquetReader
             currentGroupRowCount = rowCount;
             currentGroupSelectedRows = currentGroupRowRanges.getParquetRowRanges().iterator();
         }
+        currentGroupValueBounds = options.isIgnoreStatistics()
+                ? null
+                : new RowGroupValueBounds(columnFields, currentBlockMetadata, dataSource.getId());
         nextRowInGroup = 0L;
         initializeColumnReaders();
+        if (dataSource.isPrefetchEnabled()) {
+            nextRowGroupColumns = createNextRowGroupColumns();
+        }
         return true;
+    }
+
+    private List<NextRowGroupColumn> createNextRowGroupColumns()
+    {
+        int nextRowGroup = findNextRowGroupWithRows();
+        if (nextRowGroup < 0) {
+            return ImmutableList.of();
+        }
+        List<NextRowGroupColumn> columns = new ArrayList<>(primitiveFields.size());
+        for (PrimitiveField field : primitiveFields) {
+            columns.add(new NextRowGroupColumn(
+                    columnReaders.get(field.getId()),
+                    chunkReaders.get(new ChunkKey(field.getId(), currentRowGroup)),
+                    chunkReaders.get(new ChunkKey(field.getId(), nextRowGroup))));
+        }
+        return columns;
+    }
+
+    private int findNextRowGroupWithRows()
+    {
+        for (int rowGroup = currentRowGroup + 1; rowGroup < rowGroups.size(); rowGroup++) {
+            FilteredRowRanges rowRanges = blockRowRanges[rowGroup];
+            long rowCount = rowRanges == null ? rowGroups.get(rowGroup).prunedBlockMetadata().getRowCount() : rowRanges.getRowCount();
+            if (rowCount > 0) {
+                return rowGroup;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * A column of the next row group which is prefetched once the column was opened in the current row group, and has nothing left to start reading there
+     */
+    private record NextRowGroupColumn(ColumnReader currentColumnReader, ChunkedInputStream currentChunks, ChunkedInputStream nextChunks)
+    {
+        /**
+         * Returns whether the first chunk of the next row group is being read
+         */
+        public boolean tryPrefetch()
+        {
+            return currentColumnReader.hasPageReader() && !currentChunks.hasUnstartedChunks() && nextChunks.prefetchFirstChunk(false);
+        }
+    }
+
+    private void prefetchUnopenedColumnChunks(List<PrimitiveField> fields)
+    {
+        for (PrimitiveField field : fields) {
+            if (!columnReaders.get(field.getId()).hasPageReader()) {
+                // Opening the column reads its first page, which may be a dictionary, even when the rows are in a later chunk
+                chunkReaders.get(new ChunkKey(field.getId(), currentRowGroup)).prefetchFirstChunk(true);
+            }
+        }
     }
 
     private void freeCurrentRowGroupBuffers()
@@ -1182,8 +1448,11 @@ public class ParquetReader
             return;
         }
 
-        for (PrimitiveField field : primitiveFields) {
-            ChunkedInputStream chunkedStream = chunkReaders.get(new ChunkKey(field.getId(), currentRowGroup));
+        for (PhysicalColumn field : physicalColumns) {
+            ChunkKey chunkKey = new ChunkKey(field.id(), currentRowGroup);
+            filteredOffsetIndexes.remove(chunkKey);
+            offsetIndexLoaders.remove(chunkKey);
+            ChunkedInputStream chunkedStream = chunkReaders.get(chunkKey);
             if (chunkedStream != null) {
                 chunkedStream.close();
             }
@@ -1193,8 +1462,11 @@ public class ParquetReader
     private ColumnChunk readVariant(VariantField field)
             throws IOException
     {
-        ColumnChunk metadataChunk = readColumnChunk(field.getMetadata());
-        ColumnChunk valueChunk = readColumnChunk(field.getValue());
+        ColumnChunk metadataChunk = readPrimitive(field.getMetadata());
+        // Some writers make the metadata optional, but every variant must have it
+        if (!field.getMetadata().isRequired() && containsLevel(metadataChunk.getDefinitionLevels(), field.getDefinitionLevel())) {
+            throw new ParquetCorruptionException(dataSource.getId(), "Variant column %s has a row without metadata", variantColumnName(field));
+        }
 
         StructColumnReader.RowBlockPositions variantPositions = StructColumnReader.calculateStructOffsets(
                 field,
@@ -1205,15 +1477,172 @@ public class ParquetReader
 
         // if isNull is present, we need to convert the blocks to not-null-suppressed blocks
         Block metadataBlock = metadataChunk.getBlock();
-        Block valueBlock = valueChunk.getBlock();
         if (valueIsValid.isPresent()) {
-            long[] variantIsValid = valueIsValid.orElseThrow();
-            metadataBlock = toNotNullSupressedBlock(positionsCount, variantIsValid, metadataBlock);
-            valueBlock = toNotNullSupressedBlock(positionsCount, variantIsValid, valueBlock);
+            metadataBlock = toVariantMetadata(positionsCount, valueIsValid.orElseThrow(), metadataBlock);
         }
 
-        Block variantBlock = VariantBlock.create(positionsCount, metadataBlock, valueBlock, valueIsValid);
+        Block variantBlock;
+        if (field.getValue() instanceof UntypedField(PrimitiveField valueField)) {
+            ColumnChunk valueChunk = readPrimitive(valueField);
+            Block valueBlock = valueChunk.getBlock();
+            // The variant is present, but its value is not
+            if (!valueField.isRequired() && containsLevel(valueChunk.getDefinitionLevels(), valueField.getDefinitionLevel() - 1)) {
+                valueBlock = nullToVariantNull(valueBlock);
+            }
+            if (valueIsValid.isPresent()) {
+                valueBlock = toNotNullSupressedBlock(positionsCount, valueIsValid.orElseThrow(), valueBlock);
+            }
+            variantBlock = VariantBlock.create(positionsCount, metadataBlock, valueBlock, valueIsValid);
+        }
+        else {
+            Positions positions = new Positions(
+                    field.getRepetitionLevel(),
+                    field.isRequired() ? field.getDefinitionLevel() : field.getDefinitionLevel() - 1,
+                    field.getDefinitionLevel());
+            try {
+                ShreddedVariantNode shreddedRoot = readVariantValue(field.getValue(), positions).node();
+                variantBlock = VariantBlock.createShredded(
+                        positionsCount,
+                        metadataBlock,
+                        field.getValue().schema(),
+                        shreddedRoot,
+                        valueIsValid);
+            }
+            catch (IllegalArgumentException e) {
+                throw new ParquetCorruptionException(e, dataSource.getId(), "Invalid shredded variant column %s: %s", variantColumnName(field), e.getMessage());
+            }
+        }
         return new ColumnChunk(variantBlock, metadataChunk.getDefinitionLevels(), metadataChunk.getRepetitionLevels());
+    }
+
+    private static String variantColumnName(VariantField field)
+    {
+        String[] metadataPath = field.getMetadata().getDescriptor().getPath();
+        return String.join(".", Arrays.copyOf(metadataPath, metadataPath.length - 1));
+    }
+
+    /// Adds a position for every null variant. The metadata of a null variant is never read, so it can be the one of another variant.
+    private static Block toVariantMetadata(int positionCount, long[] variantIsValid, Block metadata)
+    {
+        return switch (metadata) {
+            case RunLengthEncodedBlock rle -> RunLengthEncodedBlock.create(rle.getValue(), positionCount);
+            case DictionaryBlock dictionary -> addPositions(positionCount, variantIsValid, dictionary, dictionary.getDictionary(), 0);
+            case ValueBlock _ -> toNotNullSupressedBlock(positionCount, variantIsValid, metadata);
+        };
+    }
+
+    /// A value that is missing where one is required must be read as Variant null.
+    private static Block nullToVariantNull(Block valueBlock)
+    {
+        if (valueBlock instanceof RunLengthEncodedBlock rle) {
+            return RunLengthEncodedBlock.create(nullToVariantNull(rle.getValue()), rle.getPositionCount());
+        }
+        if (valueBlock instanceof DictionaryBlock dictionaryBlock) {
+            return dictionaryBlock.createProjection(nullToVariantNull(dictionaryBlock.getDictionary()));
+        }
+        BlockBuilder blockBuilder = VARBINARY.createBlockBuilder(null, valueBlock.getPositionCount());
+        for (int position = 0; position < valueBlock.getPositionCount(); position++) {
+            VARBINARY.writeSlice(blockBuilder, valueBlock.isNull(position) ? Variant.NULL_VALUE.data() : VARBINARY.getSlice(valueBlock, position));
+        }
+        return blockBuilder.build();
+    }
+
+    /// The levels are from any of the columns that hold the value. They show at which positions the objects and arrays around
+    /// the value are present, and where the elements of these arrays start.
+    private record VariantValueChunk(ShreddedVariantNode node, int[] definitionLevels, int[] repetitionLevels) {}
+
+    private VariantValueChunk readVariantValue(VariantValueField field, Positions positions)
+            throws IOException
+    {
+        return switch (field) {
+            case UntypedField(PrimitiveField untypedField) -> {
+                ColumnChunk untypedChunk = readPrimitive(untypedField);
+                yield new VariantValueChunk(
+                        new UntypedNode(toVariantPositions(untypedField, untypedChunk, positions)),
+                        untypedChunk.getDefinitionLevels(),
+                        untypedChunk.getRepetitionLevels());
+            }
+            case TypedPrimitiveField primitiveField -> {
+                Optional<Block> untypedValues = readUntypedValues(primitiveField, positions);
+                ColumnChunk typedChunk = readPrimitive(primitiveField.typedValue());
+                yield new VariantValueChunk(
+                        new PrimitiveNode(untypedValues, toVariantPositions(primitiveField.typedValue(), typedChunk, positions)),
+                        typedChunk.getDefinitionLevels(),
+                        typedChunk.getRepetitionLevels());
+            }
+            case TypedObjectField objectField -> readVariantObject(objectField, readUntypedValues(objectField, positions), positions);
+            case TypedArrayField arrayField -> readVariantArray(arrayField, readUntypedValues(arrayField, positions), positions);
+        };
+    }
+
+    /// Returns the untyped values of a field with typed columns, or empty if this batch does not have any. Filters and projections
+    /// are faster without untyped values, so this does not make them look for a value in every batch.
+    private Optional<Block> readUntypedValues(VariantValueField field, Positions positions)
+            throws IOException
+    {
+        if (field.untypedValue().isEmpty()) {
+            return Optional.empty();
+        }
+        PrimitiveField untypedField = field.untypedValue().orElseThrow();
+        ColumnChunk untypedChunk = readPrimitive(untypedField);
+        if (!containsLevel(untypedChunk.getDefinitionLevels(), untypedField.getDefinitionLevel())) {
+            return Optional.empty();
+        }
+        return Optional.of(toVariantPositions(untypedField, untypedChunk, positions));
+    }
+
+    private VariantValueChunk readVariantObject(TypedObjectField field, Optional<Block> untypedValues, Positions positions)
+            throws IOException
+    {
+        Positions fieldPositions = positions.withParentDefinitionLevel(field.definitionLevel());
+        ShreddedVariantNode[] fieldNodes = new ShreddedVariantNode[field.fields().size()];
+        int[] definitionLevels = null;
+        int[] repetitionLevels = null;
+        for (int i = 0; i < fieldNodes.length; i++) {
+            VariantValueChunk fieldChunk = readVariantValue(field.fields().get(i), fieldPositions);
+            fieldNodes[i] = fieldChunk.node();
+            // The levels of all fields agree on where the object is present, so prefer the ones that are not below an array
+            if (definitionLevels == null || fieldChunk.definitionLevels().length < definitionLevels.length) {
+                definitionLevels = fieldChunk.definitionLevels();
+                repetitionLevels = fieldChunk.repetitionLevels();
+            }
+        }
+        int positionCount = countPositions(positions, definitionLevels, repetitionLevels);
+        long[] objectIsPresent = calculateContainerPresence(positions, field.definitionLevel(), positionCount, definitionLevels, repetitionLevels);
+        return new VariantValueChunk(new ObjectNode(positionCount, untypedValues, Optional.ofNullable(objectIsPresent), fieldNodes), definitionLevels, repetitionLevels);
+    }
+
+    private VariantValueChunk readVariantArray(TypedArrayField field, Optional<Block> untypedValues, Positions positions)
+            throws IOException
+    {
+        VariantValueChunk elementChunk = readVariantValue(
+                field.element(),
+                new Positions(positions.repetitionLevel() + 1, field.elementDefinitionLevel(), field.elementDefinitionLevel()));
+        int[] definitionLevels = elementChunk.definitionLevels();
+        int[] repetitionLevels = elementChunk.repetitionLevels();
+
+        int positionCount = countPositions(positions, definitionLevels, repetitionLevels);
+        long[] arrayIsPresent = calculateContainerPresence(positions, field.definitionLevel(), positionCount, definitionLevels, repetitionLevels);
+        int[] offsets = calculateArrayOffsets(positions, field.definitionLevel(), positionCount, definitionLevels, repetitionLevels);
+        return new VariantValueChunk(new ArrayNode(positionCount, untypedValues, Optional.ofNullable(arrayIsPresent), offsets, elementChunk.node()), definitionLevels, repetitionLevels);
+    }
+
+    /// Adds nulls for the positions where the variant is null or an object around the value is missing, because the column
+    /// chunk does not have a position there.
+    private static Block toVariantPositions(PrimitiveField field, ColumnChunk columnChunk, Positions positions)
+    {
+        int[] definitionLevels = columnChunk.getDefinitionLevels();
+        int[] repetitionLevels = columnChunk.getRepetitionLevels();
+        Block block = columnChunk.getBlock();
+        int positionCount = countPositions(positions, definitionLevels, repetitionLevels);
+        if (block.getPositionCount() == positionCount) {
+            return block;
+        }
+        int blockDefinitionLevel = field.isRequired() ? field.getDefinitionLevel() : field.getDefinitionLevel() - 1;
+        return toNotNullSupressedBlock(
+                positionCount,
+                calculatePresence(positions, blockDefinitionLevel, positionCount, definitionLevels, repetitionLevels),
+                block);
     }
 
     private ColumnChunk readVariantAsJson(VariantField field)
@@ -1222,34 +1651,37 @@ public class ParquetReader
         // The field renders the variant to JSON text, so the column is the JSON type; build its
         // block through that type rather than VARCHAR, since JSON is backed by its own block.
         Type jsonType = field.getType();
-        ColumnChunk metadataChunk = readColumnChunk(field.getMetadata());
+        ColumnChunk variantChunk = readVariant(field);
+        VariantBlock variantBlock = (VariantBlock) variantChunk.getBlock();
+        // For a shredded variant, these are the reconstructed binary values
+        Block metadataBlock = variantBlock.getMetadata();
+        Block valueBlock = variantBlock.getValues();
 
-        int positionCount = metadataChunk.getBlock().getPositionCount();
-        BlockBuilder variantBlock = jsonType.createBlockBuilder(null, max(1, positionCount));
-        ColumnChunk valueChunk = readColumnChunk(field.getValue());
+        int positionCount = variantBlock.getPositionCount();
+        BlockBuilder jsonBlock = jsonType.createBlockBuilder(null, max(1, positionCount));
         for (int position = 0; position < positionCount; position++) {
-            Slice metadata = VARBINARY.getSlice(metadataChunk.getBlock(), position);
-            if (metadata.length() == 0) {
-                variantBlock.appendNull();
+            if (variantBlock.isNull(position)) {
+                jsonBlock.appendNull();
                 continue;
             }
-            Slice value = VARBINARY.getSlice(valueChunk.getBlock(), position);
-            Variant variant = new Variant(value.getBytes(), metadata.getBytes());
-            jsonType.writeSlice(variantBlock, utf8Slice(variant.toJson(zoneId)));
+            Slice metadata = VARBINARY.getSlice(metadataBlock, position);
+            Slice value = VARBINARY.getSlice(valueBlock, position);
+            String json;
+            try {
+                json = new io.trino.parquet.spark.Variant(value.getBytes(), metadata.getBytes()).toJson(zoneId);
+            }
+            catch (IllegalArgumentException e) {
+                throw new ParquetCorruptionException(e, dataSource.getId(), "Malformed variant at position %s", position);
+            }
+            jsonType.writeSlice(jsonBlock, utf8Slice(json));
         }
-        return new ColumnChunk(variantBlock.build(), metadataChunk.getDefinitionLevels(), metadataChunk.getRepetitionLevels());
+        return new ColumnChunk(jsonBlock.build(), variantChunk.getDefinitionLevels(), variantChunk.getRepetitionLevels());
     }
 
     private ColumnChunk readArray(GroupField field)
             throws IOException
     {
-        checkArgument(field.getType() instanceof ArrayType, "Expected array type, found: %s", field.getType());
-        Optional<Field> children = field.getChildren().get(0);
-        if (children.isEmpty()) {
-            return new ColumnChunk(field.getType().createNullBlock(), new int[] {}, new int[] {});
-        }
-        Field elementField = children.get();
-        ColumnChunk columnChunk = readColumnChunk(elementField);
+        ColumnChunk columnChunk = readColumnChunk(field.getChildren().get(0).get());
 
         ListColumnReader.BlockPositions collectionPositions = calculateCollectionOffsets(field, columnChunk.getDefinitionLevels(), columnChunk.getRepetitionLevels());
         int positionsCount = collectionPositions.offsets().length - 1;
@@ -1260,18 +1692,16 @@ public class ParquetReader
     private ColumnChunk readMap(GroupField field)
             throws IOException
     {
-        if (!(field.getType() instanceof MapType mapType)) {
-            throw new ParquetCorruptionException(dataSource.getId(), "Expected map type, found: %s", field.getType());
-        }
+        MapType mapType = (MapType) field.getType();
 
         Block[] blocks = new Block[2];
 
         ColumnChunk columnChunk = readColumnChunk(field.getChildren().get(0).get());
         blocks[0] = columnChunk.getBlock();
         Optional<Field> valueField = field.getChildren().get(1);
-        blocks[1] = valueField.isPresent() ? readColumnChunk(valueField.get()).getBlock() : mapType.getValueType().createNullBlock();
+        blocks[1] = valueField.isPresent() ? readColumnChunk(valueField.get()).getBlock() : RunLengthEncodedBlock.create(mapType.getValueType(), null, blocks[0].getPositionCount());
         ListColumnReader.BlockPositions collectionPositions = calculateCollectionOffsets(field, columnChunk.getDefinitionLevels(), columnChunk.getRepetitionLevels());
-        Block mapBlock = ((MapType) field.getType()).createBlockFromKeyValue(collectionPositions.valueIsValid(), collectionPositions.offsets(), blocks[0], blocks[1]);
+        Block mapBlock = mapType.createBlockFromKeyValue(collectionPositions.valueIsValid(), collectionPositions.offsets(), blocks[0], blocks[1]);
         return new ColumnChunk(mapBlock, columnChunk.getDefinitionLevels(), columnChunk.getRepetitionLevels());
     }
 
@@ -1290,11 +1720,21 @@ public class ParquetReader
             }
         }
 
+        int[] definitionLevels;
+        int[] repetitionLevels;
         if (columnChunk == null) {
-            throw new ParquetCorruptionException(dataSource.getId(), "Struct field does not have any children: %s", field);
+            PresenceField presenceField = field.getPresenceField()
+                    .orElseThrow(() -> new ParquetCorruptionException(dataSource.getId(), "Struct field does not have any children: %s", field));
+            ColumnLevels levels = readPresenceLevels(presenceField);
+            definitionLevels = levels.definitionLevels();
+            repetitionLevels = levels.repetitionLevels();
+        }
+        else {
+            definitionLevels = columnChunk.getDefinitionLevels();
+            repetitionLevels = columnChunk.getRepetitionLevels();
         }
 
-        StructColumnReader.RowBlockPositions structIsNull = StructColumnReader.calculateStructOffsets(field, columnChunk.getDefinitionLevels(), columnChunk.getRepetitionLevels());
+        StructColumnReader.RowBlockPositions structIsNull = StructColumnReader.calculateStructOffsets(field, definitionLevels, repetitionLevels);
         Optional<long[]> valueIsValid = structIsNull.valueIsValid();
         for (int i = 0; i < blocks.length; i++) {
             if (blocks[i] == null) {
@@ -1305,11 +1745,24 @@ public class ParquetReader
             }
         }
         Block rowBlock = RowBlock.fromNotNullSuppressedFieldBlocks(structIsNull.positionsCount(), structIsNull.valueIsValid(), blocks);
-        return new ColumnChunk(rowBlock, columnChunk.getDefinitionLevels(), columnChunk.getRepetitionLevels());
+        return new ColumnChunk(rowBlock, definitionLevels, repetitionLevels);
     }
 
     private static Block toNotNullSupressedBlock(int positionCount, long[] rowIsValid, Block fieldBlock)
     {
+        if (fieldBlock instanceof RunLengthEncodedBlock rle && rle.hasNull()) {
+            return RunLengthEncodedBlock.create(rle.getValue(), positionCount);
+        }
+        if (fieldBlock instanceof DictionaryBlock dictionaryBlock) {
+            ValueBlock dictionary = dictionaryBlock.getDictionary();
+            int nullId = findNullId(dictionary);
+            if (nullId == -1) {
+                nullId = dictionary.getPositionCount();
+                dictionary = dictionary.copyWithAppendedNull();
+            }
+            return addPositions(positionCount, rowIsValid, dictionaryBlock, dictionary, nullId);
+        }
+
         // find a existing position in the block that is null
         int nullIndex = -1;
         if (fieldBlock.mayHaveNull()) {
@@ -1341,8 +1794,40 @@ public class ParquetReader
         return DictionaryBlock.create(positionCount, fieldBlock, dictionaryIds);
     }
 
+    private static int findNullId(ValueBlock dictionary)
+    {
+        if (!dictionary.mayHaveNull()) {
+            return -1;
+        }
+        // The column readers add the null at the end
+        for (int id = dictionary.getPositionCount() - 1; id >= 0; id--) {
+            if (dictionary.isNull(id)) {
+                return id;
+            }
+        }
+        return -1;
+    }
+
+    /// Adds a position with the missing id for every position that is not valid. The other positions keep their ids, so the new
+    /// dictionary must have the same values for them.
+    private static Block addPositions(int positionCount, long[] isValid, DictionaryBlock block, ValueBlock newDictionary, int missingId)
+    {
+        int[] ids = new int[positionCount];
+        int blockPosition = 0;
+        for (int position = 0; position < positionCount; position++) {
+            if (isSet(isValid, 0, position)) {
+                ids[position] = block.getId(blockPosition);
+                blockPosition++;
+            }
+            else {
+                ids[position] = missingId;
+            }
+        }
+        return DictionaryBlock.create(positionCount, newDictionary, ids);
+    }
+
     @Nullable
-    private FilteredOffsetIndex getFilteredOffsetIndex(FilteredRowRanges rowRanges, int rowGroup, long rowGroupRowCount, ColumnPath columnPath)
+    private OffsetIndex getOffsetIndex(int rowGroup, ColumnPath columnPath)
     {
         Optional<ColumnIndexStore> rowGroupColumnIndexStore = this.rowGroups.get(rowGroup).columnIndexStore();
         if (rowGroupColumnIndexStore.isEmpty()) {
@@ -1350,10 +1835,9 @@ public class ParquetReader
         }
         // We have a selective rowRanges for the rowGroup, every column must have a valid offset index
         // to figure out which rows need to be read from the required parquet pages
-        OffsetIndex offsetIndex = requireNonNull(
+        return requireNonNull(
                 rowGroupColumnIndexStore.get().getOffsetIndex(columnPath),
                 format("Missing OffsetIndex for column %s", columnPath));
-        return FilteredOffsetIndex.filterOffsetIndex(offsetIndex, rowRanges.getParquetRowRanges(), rowGroupRowCount);
     }
 
     private ColumnChunk readPrimitive(PrimitiveField field)
@@ -1393,21 +1877,20 @@ public class ParquetReader
     private void updateMaxBytesPerCell(PrimitiveField field, ColumnChunk columnChunk)
     {
         // A leaf under a repeated field holds many values per row, so its size is spread over the rows in the batch
-        int rowCount;
-        if (field.getRepetitionLevel() > 0) {
-            rowCount = batchSize;
-        }
-        else {
-            rowCount = columnChunk.getMaxBlockPositionCount();
-        }
+        int rowCount = field.getRepetitionLevel() > 0 ? batchSize : columnChunk.getMaxBlockPositionCount();
+        updateMaxBytesPerCell(field.getId(), columnChunk.getMaxBlockSize(), rowCount);
+    }
+
+    private void updateMaxBytesPerCell(int fieldId, long blockSize, int rowCount)
+    {
         if (rowCount == 0) {
             return;
         }
-        double previousBytesPerCell = maxBytesPerCell.getOrDefault(field.getId(), 0.0);
-        double bytesPerCell = max(previousBytesPerCell, ((double) columnChunk.getMaxBlockSize()) / rowCount);
+        double previousBytesPerCell = maxBytesPerCell.getOrDefault(fieldId, 0.0);
+        double bytesPerCell = max(previousBytesPerCell, ((double) blockSize) / rowCount);
 
         if (bytesPerCell != previousBytesPerCell) {
-            maxBytesPerCell.put(field.getId(), bytesPerCell);
+            maxBytesPerCell.put(fieldId, bytesPerCell);
             maxCombinedBytesPerRow = max(0, maxCombinedBytesPerRow + bytesPerCell - previousBytesPerCell);
             maxBatchSize = maxCombinedBytesPerRow == 0
                     ? options.getMaxReadBlockRowCount()
@@ -1415,34 +1898,95 @@ public class ParquetReader
         }
     }
 
+    private ColumnLevels readPresenceLevels(PresenceField field)
+            throws IOException
+    {
+        LevelsReader levelsReader = requireNonNull(levelsReaders.get(field.id()), () -> "No levels reader found for presence field: " + field);
+        if (!levelsReader.hasPageReader()) {
+            levelsReader.setPageReader(
+                    createFieldPageReader(field.id(), field.descriptor()),
+                    Optional.ofNullable(blockRowRanges[currentRowGroup]));
+        }
+        ColumnLevels levels = levelsReader.readLevels();
+        long levelsSizeInBytes = ((long) levels.definitionLevels().length + levels.repetitionLevels().length) * Integer.BYTES;
+        int rowCount = field.descriptor().getMaxRepetitionLevel() > 0 ? batchSize : levels.definitionLevels().length;
+        updateMaxBytesPerCell(field.id(), levelsSizeInBytes, rowCount);
+        return levels;
+    }
+
     private ColumnReader initializeColumnReader(PrimitiveField field)
             throws IOException
     {
-        ColumnDescriptor columnDescriptor = field.getDescriptor();
-        int fieldId = field.getId();
-        ColumnReader columnReader = columnReaders.get(fieldId);
+        ColumnReader columnReader = columnReaders.get(field.getId());
         if (!columnReader.hasPageReader()) {
-            validateParquet(currentBlockMetadata.getRowCount() > 0, dataSource.getId(), "Row group has 0 rows");
-            ColumnChunkMetadata metadata = currentBlockMetadata.getColumnChunkMetaData(columnDescriptor);
-            FilteredRowRanges rowRanges = blockRowRanges[currentRowGroup];
-            OffsetIndex offsetIndex = null;
-            if (rowRanges != null) {
-                offsetIndex = getFilteredOffsetIndex(rowRanges, currentRowGroup, currentBlockMetadata.getRowCount(), metadata.getPath());
-            }
-            ChunkedInputStream columnChunkInputStream = chunkReaders.get(new ChunkKey(fieldId, currentRowGroup));
             columnReader.setPageReader(
-                    createPageReader(
-                            dataSource.getId(),
-                            columnChunkInputStream,
-                            metadata,
-                            columnDescriptor,
-                            offsetIndex,
-                            fileCreatedBy,
-                            decryptionContext,
-                            options.getMaxPageReadSize().toBytes()),
-                    Optional.ofNullable(rowRanges));
+                    createFieldPageReader(field.getId(), field.getDescriptor()),
+                    Optional.ofNullable(blockRowRanges[currentRowGroup]));
         }
         return columnReader;
+    }
+
+    private PageReader createFieldPageReader(int fieldId, ColumnDescriptor columnDescriptor)
+            throws IOException
+    {
+        validateParquet(currentBlockMetadata.getRowCount() > 0, dataSource.getId(), "Row group has 0 rows");
+        ColumnChunkMetadata metadata = currentBlockMetadata.getColumnChunkMetaData(columnDescriptor);
+        ChunkKey chunkKey = new ChunkKey(fieldId, currentRowGroup);
+        OffsetIndex offsetIndex = filteredOffsetIndexes.remove(chunkKey);
+        ChunkedInputStream columnChunkInputStream = chunkReaders.get(chunkKey);
+        // Allows to skip whole pages without decoding or reading them
+        Supplier<OffsetIndex> offsetIndexLoader = offsetIndexLoaders.remove(chunkKey);
+        long rowGroupRowCount = currentBlockMetadata.getRowCount();
+        PageReader pageReader = createPageReader(
+                dataSource.getId(),
+                columnChunkInputStream,
+                metadata,
+                columnDescriptor,
+                offsetIndex,
+                offsetIndexLoader,
+                rowGroupRowCount,
+                fileCreatedBy,
+                decryptionContext,
+                options.getMaxPageReadSize().toBytes());
+        if (writeValidation.isPresent() && metadata.getOffsetIndexReference() != null) {
+            OffsetIndex validationOffsetIndex = rowGroups.get(currentRowGroup).columnIndexStore()
+                    .map(store -> store.getOffsetIndex(metadata.getPath()))
+                    .orElseThrow(() -> new ParquetCorruptionException(dataSource.getId(), "Write validation failed: missing offset index for column %s", metadata.getPath()));
+            pageReader.validateOffsetIndex(new OffsetIndexValidation(dataSource.getId(), metadata, columnDescriptor, validationOffsetIndex), columnChunkInputStream);
+        }
+        return pageReader;
+    }
+
+    /**
+     * The pages are skipped based on their locations and first rows, so an offset index which does not match the column chunk is not used.
+     * Pages that continue a row of the previous page have the same first row as the next page, so the first rows are not required to increase.
+     */
+    @VisibleForTesting
+    @Nullable
+    static OffsetIndex usableOffsetIndex(@Nullable OffsetIndex offsetIndex, ColumnChunkMetadata chunkMetadata, long rowGroupRowCount)
+    {
+        // the conversion of an index without pages returns null
+        if (offsetIndex == null || offsetIndex.getPageCount() == 0) {
+            return null;
+        }
+        int pageCount = offsetIndex.getPageCount();
+        long chunkStart = chunkMetadata.getStartingPos();
+        long chunkEnd = chunkStart + chunkMetadata.getTotalSize();
+        long previousOffset = chunkStart - 1;
+        long previousFirstRow = 0;
+        for (int page = 0; page < pageCount; page++) {
+            long offset = offsetIndex.getOffset(page);
+            long firstRow = offsetIndex.getFirstRowIndex(page);
+            if (offset <= previousOffset || offset >= chunkEnd
+                    || offsetIndex.getCompressedPageSize(page) <= 0
+                    || firstRow < previousFirstRow || firstRow > rowGroupRowCount
+                    || (page == 0 && firstRow != 0)) {
+                return null;
+            }
+            previousOffset = offset;
+            previousFirstRow = firstRow;
+        }
+        return offsetIndex;
     }
 
     public List<Column> getColumnFields()
@@ -1468,11 +2012,19 @@ public class ParquetReader
         completedRowGroupDataPageReadCount += columnReaders.values().stream()
                 .mapToInt(ColumnReader::getDataPageReadCount)
                 .sum();
+        completedRowGroupDataPageReadCount += levelsReaders.values().stream()
+                .mapToInt(LevelsReader::getDataPageReadCount)
+                .sum();
         selectedPositionsPushdownCharacteristics.clear();
         for (PrimitiveField field : primitiveFields) {
             columnReaders.put(
                     field.getId(),
                     columnReaderFactory.create(field, currentRowGroupMemoryContext));
+        }
+        for (PresenceField field : presenceFields) {
+            levelsReaders.put(
+                    field.id(),
+                    columnReaderFactory.createLevelsReader(field, currentRowGroupMemoryContext));
         }
     }
 
@@ -1482,6 +2034,14 @@ public class ParquetReader
         fields.forEach(field -> parseField(field, primitiveFields));
 
         return ImmutableList.copyOf(primitiveFields.values());
+    }
+
+    private static List<PresenceField> getPresenceFields(List<Field> fields, Set<Integer> primitiveFieldIds)
+    {
+        Map<Integer, PresenceField> presenceFields = new HashMap<>();
+        fields.forEach(field -> parsePresenceFields(field, primitiveFieldIds, presenceFields));
+
+        return ImmutableList.copyOf(presenceFields.values());
     }
 
     private static void parseField(Field field, Map<Integer, PrimitiveField> primitiveFields)
@@ -1495,8 +2055,38 @@ public class ParquetReader
                     .forEach(child -> parseField(child, primitiveFields));
         }
         else if (field instanceof VariantField variantField) {
-            parseField(variantField.getValue(), primitiveFields);
             parseField(variantField.getMetadata(), primitiveFields);
+            parseVariantValueField(variantField.getValue(), primitiveFields);
+        }
+    }
+
+    private static void parseVariantValueField(VariantValueField field, Map<Integer, PrimitiveField> primitiveFields)
+    {
+        field.untypedValue().ifPresent(untypedValue -> parseField(untypedValue, primitiveFields));
+        switch (field) {
+            case UntypedField _ -> {}
+            case TypedPrimitiveField primitiveField -> parseField(primitiveField.typedValue(), primitiveFields);
+            case TypedObjectField objectField -> objectField.fields().forEach(child -> parseVariantValueField(child, primitiveFields));
+            case TypedArrayField arrayField -> parseVariantValueField(arrayField.element(), primitiveFields);
+        }
+    }
+
+    private static void parsePresenceFields(Field field, Set<Integer> primitiveFieldIds, Map<Integer, PresenceField> presenceFields)
+    {
+        if (field instanceof GroupField groupField) {
+            groupField.getChildren().stream()
+                    .flatMap(Optional::stream)
+                    .forEach(child -> parsePresenceFields(child, primitiveFieldIds, presenceFields));
+            groupField.getPresenceField().ifPresent(presenceField -> {
+                checkArgument(
+                        !primitiveFieldIds.contains(presenceField.id()),
+                        "Presence field %s must not overlap with projected primitive field",
+                        presenceField);
+                checkArgument(
+                        presenceFields.putIfAbsent(presenceField.id(), presenceField) == null,
+                        "Presence field %s is already assigned to another struct",
+                        presenceField);
+            });
         }
     }
 
@@ -1546,26 +2136,38 @@ public class ParquetReader
 
     private static FilteredRowRanges[] calculateFilteredRowRanges(
             List<RowGroupInfo> rowGroups,
-            Optional<FilterPredicate> filter,
-            List<PrimitiveField> primitiveFields,
-            DateTimeZone timeZone)
+            List<TupleDomainParquetPredicate> parquetPredicates,
+            List<PrimitiveField> primitiveFields)
+            throws ParquetCorruptionException
     {
         FilteredRowRanges[] blockRowRanges = new FilteredRowRanges[rowGroups.size()];
-        if (filter.isEmpty()) {
+        if (parquetPredicates.isEmpty()) {
             return blockRowRanges;
         }
         Set<ColumnPath> paths = primitiveFields.stream()
                 .map(field -> ColumnPath.get(field.getDescriptor().getPath()))
                 .collect(toImmutableSet());
+        boolean hasGuardedDomains = parquetPredicates.stream().anyMatch(TupleDomainParquetPredicate::hasGuardedDomains);
+        Optional<FilterPredicate> filter = Optional.empty();
+        if (!hasGuardedDomains) {
+            filter = TupleDomainParquetPredicate.toParquetFilter(parquetPredicates, paths);
+            if (filter.isEmpty()) {
+                return blockRowRanges;
+            }
+        }
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             RowGroupInfo rowGroupInfo = rowGroups.get(rowGroup);
             Optional<ColumnIndexStore> rowGroupColumnIndexStore = rowGroupInfo.columnIndexStore();
             if (rowGroupColumnIndexStore.isEmpty()) {
                 continue;
             }
-            Optional<FilterPredicate> rowGroupFilter = rowGroupInfo.columnIndexPredicate()
-                    .map(predicate -> predicate.toParquetFilter(timeZone))
-                    .orElse(filter);
+            Optional<FilterPredicate> rowGroupFilter = filter;
+            if (rowGroupInfo.columnIndexPredicate().isPresent()) {
+                rowGroupFilter = TupleDomainParquetPredicate.toParquetFilter(ImmutableList.of(rowGroupInfo.columnIndexPredicate().get()), paths);
+            }
+            else if (hasGuardedDomains) {
+                rowGroupFilter = TupleDomainParquetPredicate.toParquetFilter(TupleDomainParquetPredicate.forRowGroup(parquetPredicates, rowGroupInfo.prunedBlockMetadata()), paths);
+            }
             if (rowGroupFilter.isEmpty()) {
                 continue;
             }
@@ -1608,4 +2210,6 @@ public class ParquetReader
             throw new ParquetCorruptionException(dataSource.getId(), "Write validation failed: " + messageFormat, args);
         }
     }
+
+    private record PhysicalColumn(int id, ColumnDescriptor descriptor) {}
 }

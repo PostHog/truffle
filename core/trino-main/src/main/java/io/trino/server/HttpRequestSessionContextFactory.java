@@ -13,6 +13,7 @@
  */
 package io.trino.server;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -37,9 +38,8 @@ import io.trino.spi.session.ResourceEstimates;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
 import io.trino.transaction.TransactionId;
-import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.BadRequestException;
-import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.MultivaluedMap;
 
 import java.net.URLDecoder;
@@ -191,12 +191,13 @@ public class HttpRequestSessionContextFactory
                 queryDataEncoding);
     }
 
-    public Identity extractAuthorizedIdentity(HttpServletRequest servletRequest, HttpHeaders httpHeaders)
+    public Identity extractAuthorizedIdentity(ContainerRequestContext requestContext)
     {
-        return extractAuthorizedIdentity(authenticatedIdentity(servletRequest), httpHeaders.getRequestHeaders());
+        return extractAuthorizedIdentity(authenticatedIdentity(requestContext), requestContext.getHeaders());
     }
 
-    public Identity extractAuthorizedIdentity(Optional<Identity> optionalAuthenticatedIdentity, MultivaluedMap<String, String> headers)
+    @VisibleForTesting
+    Identity extractAuthorizedIdentity(Optional<Identity> optionalAuthenticatedIdentity, MultivaluedMap<String, String> headers)
             throws AccessDeniedException
     {
         ProtocolHeaders protocolHeaders;
@@ -264,7 +265,7 @@ public class HttpRequestSessionContextFactory
                 .map(identity -> Identity.from(identity).withUser(user))
                 .orElseGet(() -> Identity.forUser(user))
                 .withAdditionalConnectorRoles(parseConnectorRoleHeaders(protocolHeaders, headers))
-                .withAdditionalExtraCredentials(parseExtraCredentials(protocolHeaders, headers))
+                .withAdditionalExtraCredentials(parseExtraCredentials(authenticatedIdentity, protocolHeaders, headers))
                 .withAdditionalGroups(groupProvider.getGroups(user))
                 .withEnabledRoles(systemEnabledRoles.build())
                 .build();
@@ -347,11 +348,16 @@ public class HttpRequestSessionContextFactory
         return role;
     }
 
-    private static Map<String, String> parseExtraCredentials(ProtocolHeaders protocolHeaders, MultivaluedMap<String, String> headers)
+    private static Map<String, String> parseExtraCredentials(Optional<Identity> authenticatedIdentity, ProtocolHeaders protocolHeaders, MultivaluedMap<String, String> headers)
     {
         Map<String, String> credentials = parseProperty(headers, protocolHeaders.requestExtraCredential());
+        // Extra credentials set by the authenticator are authoritative and must not be overridden by the client
+        Set<String> authenticatedCredentialNames = authenticatedIdentity
+                .map(identity -> identity.getExtraCredentials().keySet())
+                .orElse(ImmutableSet.of());
         for (String name : credentials.keySet()) {
             assertRequest(!name.startsWith("internal$"), "Invalid extra credential name: %s", name);
+            assertRequest(!authenticatedCredentialNames.contains(name), "Invalid extra credential name: %s", name);
         }
         return credentials;
     }

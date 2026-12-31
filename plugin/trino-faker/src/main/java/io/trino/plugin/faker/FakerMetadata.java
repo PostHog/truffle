@@ -60,15 +60,12 @@ import io.trino.spi.statistics.DoubleRange;
 import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.statistics.TableStatisticsMetadata;
-import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.HyperLogLogType;
-import io.trino.spi.type.MapType;
 import io.trino.spi.type.P4HyperLogLogType;
 import io.trino.spi.type.QuantileDigestType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TimeType;
 import io.trino.spi.type.TimestampType;
@@ -141,6 +138,7 @@ import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
@@ -177,7 +175,7 @@ public class FakerMetadata
     public FakerMetadata(FakerConfig config, FunctionBundle functionBundle)
     {
         this.schemas.add(new SchemaInfo(SCHEMA_NAME, Map.of()));
-        this.nullProbability = config.getNullProbability();
+        this.nullProbability = config.getNullProbability().toDouble();
         this.defaultLimit = config.getDefaultLimit();
         this.isSequenceDetectionEnabled = config.isSequenceDetectionEnabled();
         this.isDictionaryDetectionEnabled = config.isDictionaryDetectionEnabled();
@@ -557,9 +555,7 @@ public class FakerMetadata
                 type.getBaseName().equals(StandardTypes.TDIGEST) ||
                 type instanceof P4HyperLogLogType ||
                 isCharacterType(type) ||
-                type instanceof RowType ||
-                type instanceof ArrayType ||
-                type instanceof MapType ||
+                isStructural(type) ||
                 type.getBaseName().equals(StandardTypes.JSON) ||
                 type.getBaseName().equals(StandardTypes.IPADDRESS) ||
                 type instanceof UuidType);
@@ -860,16 +856,16 @@ public class FakerMetadata
             SchemaTableName viewName,
             ConnectorViewDefinition definition,
             Map<String, Object> viewProperties,
-            boolean replace)
+            SaveMode saveMode)
     {
         checkArgument(viewProperties.isEmpty(), "This connector does not support creating views with properties");
         checkSchemaExists(viewName.getSchemaName());
         checkTableNotExists(viewName);
 
-        if (replace) {
+        if (saveMode == SaveMode.REPLACE) {
             views.put(viewName, definition);
         }
-        else if (views.putIfAbsent(viewName, definition) != null) {
+        else if (views.putIfAbsent(viewName, definition) != null && saveMode == SaveMode.FAIL) {
             throw new TrinoException(ALREADY_EXISTS, "View '%s' already exists".formatted(viewName));
         }
     }

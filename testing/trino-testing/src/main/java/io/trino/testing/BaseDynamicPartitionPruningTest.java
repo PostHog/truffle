@@ -25,39 +25,46 @@ import io.trino.spi.QueryId;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.tpch.TpchTable;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.Isolated;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.SystemSessionProperties.COLOCATED_JOIN;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
 import static io.trino.spi.predicate.Domain.none;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.PARTITIONED;
 import static io.trino.sql.planner.OptimizerConfig.JoinReorderingStrategy.NONE;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
+import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
 import static io.trino.tpch.TpchTable.LINE_ITEM;
 import static io.trino.tpch.TpchTable.ORDERS;
 import static io.trino.tpch.TpchTable.SUPPLIER;
 import static io.trino.util.DynamicFiltersTestUtil.getSimplifiedDomainString;
+import static io.trino.util.DynamicFiltersTestUtil.getSimplifiedRangeDomainString;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
 @TestInstance(PER_CLASS)
-@Isolated
+@SequentialMethods
 public abstract class BaseDynamicPartitionPruningTest
         extends AbstractTestQueryFramework
 {
@@ -91,6 +98,7 @@ public abstract class BaseDynamicPartitionPruningTest
         return Session.builder(super.getSession())
                 .setSystemProperty(JOIN_REORDERING_STRATEGY, NONE.name())
                 .setSystemProperty(JOIN_DISTRIBUTION_TYPE, PARTITIONED.name()) // Avoid node local DF
+                .setSystemProperty(JOIN_SHORT_CIRCUIT_ENABLED, "false")
                 .build();
     }
 
@@ -180,7 +188,7 @@ public abstract class BaseDynamicPartitionPruningTest
 
         DynamicFilterDomainStats domainStats = getOnlyElement(dynamicFiltersStats.getDynamicFilterDomainStats());
         assertThat(domainStats.getSimplifiedDomain())
-                .isEqualTo(getSimplifiedDomainString(1L, 100L, 100, BIGINT));
+                .isEqualTo(getSimplifiedRangeDomainString(1L, 100L, BIGINT));
     }
 
     @Test
@@ -229,7 +237,7 @@ public abstract class BaseDynamicPartitionPruningTest
         List<DynamicFilterDomainStats> domainStats = dynamicFiltersStats.getDynamicFilterDomainStats();
         assertThat(domainStats).map(DynamicFilterDomainStats::getSimplifiedDomain)
                 .containsExactlyInAnyOrder(
-                        getSimplifiedDomainString(2L, 3L, 2, BIGINT),
+                        getSimplifiedRangeDomainString(2L, 3L, BIGINT),
                         getSimplifiedDomainString(2L, 2L, 1, BIGINT));
     }
 
@@ -324,7 +332,7 @@ public abstract class BaseDynamicPartitionPruningTest
 
         DynamicFilterDomainStats domainStats = getOnlyElement(dynamicFiltersStats.getDynamicFilterDomainStats());
         assertThat(domainStats.getSimplifiedDomain())
-                .isEqualTo(getSimplifiedDomainString(1L, 100L, 100, BIGINT));
+                .isEqualTo(getSimplifiedRangeDomainString(1L, 100L, BIGINT));
     }
 
     @Test
@@ -410,7 +418,7 @@ public abstract class BaseDynamicPartitionPruningTest
 
         DynamicFilterDomainStats domainStats = getOnlyElement(dynamicFiltersStats.getDynamicFilterDomainStats());
         assertThat(domainStats.getSimplifiedDomain())
-                .isEqualTo(getSimplifiedDomainString(1L, 100L, 100, BIGINT));
+                .isEqualTo(getSimplifiedRangeDomainString(1L, 100L, BIGINT));
     }
 
     @Test
@@ -431,7 +439,6 @@ public abstract class BaseDynamicPartitionPruningTest
         }
     }
 
-    // TODO: use joinDistributionTypeProvider when https://github.com/trinodb/trino/issues/4713 is done as currently waiting for BROADCAST DFs doesn't work for bucketed tables
     @Test
     @Timeout(30)
     public void testJoinDynamicFilteringMultiJoinOnBucketedTables()
@@ -445,7 +452,38 @@ public abstract class BaseDynamicPartitionPruningTest
         assertUpdate("INSERT INTO t0_bucketed VALUES (1, 1), (1, 2)", 2);
         assertUpdate("INSERT INTO t1_bucketed VALUES (2, 10), (2, 20)", 2);
         assertUpdate("INSERT INTO t2_bucketed VALUES (3, 1, 1), (3, 2, 2)", 2);
-        testJoinDynamicFilteringMultiJoin(PARTITIONED, "t0_bucketed", "t1_bucketed", "t2_bucketed");
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            testJoinDynamicFilteringMultiJoin(joinDistributionType, "t0_bucketed", "t1_bucketed", "t2_bucketed");
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinDynamicFilteringOnColocatedBucketedTables()
+    {
+        assertUpdate("DROP TABLE IF EXISTS t0_colocated");
+        assertUpdate("DROP TABLE IF EXISTS t1_colocated");
+        createPartitionedAndBucketedTable("t0_colocated", ImmutableList.of("v0 bigint", "k0 integer"), ImmutableList.of("k0"), ImmutableList.of("v0"));
+        createPartitionedAndBucketedTable("t1_colocated", ImmutableList.of("v1 bigint", "k1 integer"), ImmutableList.of("k1"), ImmutableList.of("v1"));
+        assertUpdate("INSERT INTO t0_colocated SELECT v, 1 FROM UNNEST(sequence(0, 99)) t(v) UNION ALL SELECT v, 2 FROM UNNEST(sequence(1000, 1099)) t(v)", 200);
+        assertUpdate("INSERT INTO t1_colocated SELECT v, 1 FROM UNNEST(sequence(0, 99)) t(v)", 100);
+
+        Session session = Session.builder(getSession())
+                .setSystemProperty(COLOCATED_JOIN, "true")
+                .build();
+        @Language("SQL") String query = "SELECT v0, v1 FROM t0_colocated JOIN t1_colocated ON v0 = v1";
+        MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(session, query);
+        assertThat(searchFrom(result.queryPlan().orElseThrow().getRoot())
+                .where(node -> node instanceof ExchangeNode exchange && exchange.getScope() == REMOTE && exchange.getType() != GATHER)
+                .matches())
+                .as("remote exchange below the output")
+                .isFalse();
+
+        long filteredInputPositions = getQueryInputPositions(session, query, 100);
+        long unfilteredInputPositions = getQueryInputPositions(withDynamicFilteringDisabled(session), query, 100);
+        assertThat(filteredInputPositions)
+                .as("filtered input positions")
+                .isLessThan(unfilteredInputPositions);
     }
 
     private void testJoinDynamicFilteringMultiJoin(JoinDistributionType joinDistributionType, String t0, String t1, String t2)

@@ -13,6 +13,7 @@
  */
 package io.trino.cost;
 
+import io.airlift.slice.Slice;
 import io.trino.cost.ComposableStatsCalculator.Rule;
 import io.trino.cost.StatsCalculator.Context;
 import io.trino.matching.Pattern;
@@ -35,6 +36,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.spi.statistics.StatsUtil.toStatsRepresentation;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
+import static io.trino.sql.analyzer.ExpressionAnalyzer.isStringType;
 import static io.trino.sql.planner.plan.Patterns.values;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static java.util.stream.Collectors.toList;
@@ -110,6 +112,10 @@ public class ValuesStatsRule
                 .filter(OptionalDouble::isPresent)
                 .mapToDouble(OptionalDouble::getAsDouble)
                 .toArray();
+        // a NaN value has no place in a range, so a range covering one stays unknown
+        if (DoubleStream.of(valuesAsDoubles).anyMatch(Double::isNaN)) {
+            valuesAsDoubles = new double[0];
+        }
 
         double lowValue = DoubleStream.of(valuesAsDoubles).min().orElse(Double.NEGATIVE_INFINITY);
         double highValue = DoubleStream.of(valuesAsDoubles).max().orElse(Double.POSITIVE_INFINITY);
@@ -117,11 +123,17 @@ public class ValuesStatsRule
         double nonNullValuesCount = nonNullValues.size();
         long distinctValuesCount = nonNullValues.stream().distinct().count();
 
-        return SymbolStatsEstimate.builder()
+        SymbolStatsEstimate.Builder statistics = SymbolStatsEstimate.builder()
                 .setNullsFraction((valuesCount - nonNullValuesCount) / valuesCount)
                 .setLowValue(lowValue)
                 .setHighValue(highValue)
-                .setDistinctValuesCount(distinctValuesCount)
-                .build();
+                .setDistinctValuesCount(distinctValuesCount);
+        if (isStringType(type)) {
+            statistics.setAverageRowSize(nonNullValues.stream()
+                    .mapToInt(value -> ((Slice) value).length())
+                    .average()
+                    .orElseThrow());
+        }
+        return statistics.build();
     }
 }

@@ -31,6 +31,8 @@ import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
+import io.trino.execution.buffer.PageDeserializer;
+import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.metadata.Split;
 import io.trino.operator.ExchangeOperator.ExchangeOperatorFactory;
@@ -38,21 +40,24 @@ import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 import io.trino.split.RemoteSplit;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.cache.SafeCaches.buildNonEvictableCacheWithWeakInvalidateAll;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
@@ -62,14 +67,15 @@ import static io.trino.operator.PageAssertions.assertPagesEqual;
 import static io.trino.operator.TestingTaskBuffer.PAGE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.util.Collections.nCopies;
+import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestExchangeOperator
 {
     private static final List<Type> TYPES = ImmutableList.of(VARCHAR);
@@ -86,6 +92,7 @@ public class TestExchangeOperator
     private ScheduledExecutorService scheduledExecutor;
     private HttpClient httpClient;
     private DirectExchangeClientSupplier directExchangeClientSupplier;
+    private DirectExchangeClient lastExchangeClient;
     private ExecutorService pageBufferClientCallbackExecutor;
 
     @SuppressWarnings("resource")
@@ -97,20 +104,23 @@ public class TestExchangeOperator
         pageBufferClientCallbackExecutor = Executors.newSingleThreadExecutor();
         httpClient = new TestingHttpClient(new TestingExchangeHttpClientHandler(taskBuffers, SERDE_FACTORY), scheduler);
 
-        directExchangeClientSupplier = (_, _, _, memoryContext, taskFailureListener, _) -> new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
-                new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, MEGABYTE)),
-                DataSize.of(10, MEGABYTE),
-                DataSize.of(32, MEGABYTE),
-                3,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                httpClient,
-                scheduler,
-                memoryContext,
-                pageBufferClientCallbackExecutor,
-                taskFailureListener);
+        directExchangeClientSupplier = (_, _, _, memoryContext, taskFailureListener, _) -> {
+            lastExchangeClient = new DirectExchangeClient(
+                    "localhost",
+                    DataIntegrityVerification.ABORT,
+                    new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, MEGABYTE)),
+                    DataSize.of(10, MEGABYTE),
+                    DataSize.of(32, MEGABYTE),
+                    3,
+                    new Duration(1, TimeUnit.MINUTES),
+                    true,
+                    httpClient,
+                    scheduler,
+                    memoryContext,
+                    pageBufferClientCallbackExecutor,
+                    taskFailureListener);
+            return lastExchangeClient;
+        };
     }
 
     @AfterAll
@@ -156,7 +166,7 @@ public class TestExchangeOperator
 
     private static Split newRemoteSplit(TaskId taskId)
     {
-        return new Split(REMOTE_CATALOG_HANDLE, new RemoteSplit(new DirectExchangeInput(taskId, "http://localhost/" + taskId)));
+        return new Split(REMOTE_CATALOG_HANDLE, new RemoteSplit(new DirectExchangeInput(taskId, "http://localhost/" + taskId, "node-instance")));
     }
 
     @Test
@@ -265,7 +275,75 @@ public class TestExchangeOperator
         waitForFinished(operator);
     }
 
+    @Test
+    public void testSharedExchangeClientStatusReportedOncePerPipeline()
+            throws Exception
+    {
+        taskBuffers.invalidateAll();
+
+        List<SourceOperator> operators = createExchangeOperators(3);
+        SourceOperator operator = operators.getFirst();
+
+        operator.addSplit(newRemoteSplit(TASK_1_ID));
+        operator.addSplit(newRemoteSplit(TASK_2_ID));
+        operator.addSplit(newRemoteSplit(TASK_3_ID));
+        for (SourceOperator sourceOperator : operators) {
+            sourceOperator.noMoreSplits();
+        }
+        taskBuffers.getUnchecked(TASK_1_ID).addPages(10, true);
+        taskBuffers.getUnchecked(TASK_2_ID).addPages(10, true);
+        taskBuffers.getUnchecked(TASK_3_ID).addPages(10, true);
+
+        waitForPages(operator, 30);
+        for (SourceOperator sourceOperator : operators) {
+            waitForFinished(sourceOperator);
+        }
+
+        // the drivers share one exchange client, so its requests must not be counted once per driver
+        DirectExchangeClientStatus clientStatus = lastExchangeClient.getStatus();
+        DirectExchangeClientStatus pipelineStatus = getExchangeClientStatus(operator);
+        assertThat(pipelineStatus.getSuccessfulRequestsCount()).isEqualTo(clientStatus.getSuccessfulRequestsCount());
+        assertThat(pipelineStatus.getRequestDuration().getTotal()).isEqualTo(clientStatus.getRequestDuration().getTotal());
+    }
+
+    @Test
+    public void testMemoryReservationIncludesBufferedPages()
+            throws Exception
+    {
+        taskBuffers.invalidateAll();
+
+        SourceOperator operator = createExchangeOperator();
+
+        operator.addSplit(newRemoteSplit(TASK_1_ID));
+        operator.noMoreSplits();
+        List<Page> pages = ImmutableList.of(PAGE, createSequencePage(TYPES, 10_000, 0));
+        taskBuffers.getUnchecked(TASK_1_ID).addPages(pages, true);
+        assertEventually(() -> assertThat(getExchangeClientStatus(operator).getBufferedPages()).isEqualTo(2));
+
+        PageSerializer serializer = SERDE_FACTORY.createSerializer(Optional.empty());
+        PageDeserializer deserializer = SERDE_FACTORY.createDeserializer(Optional.empty());
+        for (Page page : pages) {
+            assertThat(operator.getOutput()).isNotNull();
+            deserializer.deserialize(serializer.serialize(page));
+            assertThat(operator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes())
+                    .isEqualTo(getExchangeClientStatus(operator).getBufferedBytes() + deserializer.getRetainedSizeInBytes());
+        }
+
+        waitForFinished(operator);
+    }
+
+    private static DirectExchangeClientStatus getExchangeClientStatus(Operator operator)
+    {
+        OperatorStats exchangeStats = getOnlyElement(operator.getOperatorContext().getDriverContext().getPipelineContext().getPipelineStats().getOperatorSummaries());
+        return (DirectExchangeClientStatus) requireNonNull(exchangeStats.getInfo(), "operator info is null");
+    }
+
     private SourceOperator createExchangeOperator()
+    {
+        return getOnlyElement(createExchangeOperators(1));
+    }
+
+    private List<SourceOperator> createExchangeOperators(int count)
     {
         ExchangeOperatorFactory operatorFactory = new ExchangeOperatorFactory(
                 0,
@@ -274,15 +352,18 @@ public class TestExchangeOperator
                 SERDE_FACTORY,
                 RetryPolicy.NONE,
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
-                TYPES);
+                TYPES,
+                ImmutableList.of());
 
-        DriverContext driverContext = createTaskContext(scheduler, scheduledExecutor, TEST_SESSION)
-                .addPipelineContext(0, true, true, false)
-                .addDriverContext();
+        PipelineContext pipelineContext = createTaskContext(scheduler, scheduledExecutor, TEST_SESSION).addPipelineContext(0, true, true, false);
 
-        SourceOperator operator = operatorFactory.createOperator(driverContext);
+        lastExchangeClient = null;
+        ImmutableList.Builder<SourceOperator> operators = ImmutableList.builder();
+        for (int i = 0; i < count; i++) {
+            operators.add(operatorFactory.createOperator(pipelineContext.addDriverContext()));
+        }
         operatorFactory.noMoreOperators();
-        return operator;
+        return operators.build();
     }
 
     private static List<Page> waitForPages(Operator operator, int expectedPageCount)

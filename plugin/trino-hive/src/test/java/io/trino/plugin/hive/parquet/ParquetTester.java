@@ -131,6 +131,7 @@ import static org.apache.hadoop.hive.serde2.typeinfo.TypeInfoUtils.getTypeInfosF
 import static org.apache.parquet.column.ParquetProperties.WriterVersion.PARQUET_1_0;
 import static org.apache.parquet.format.CompressionCodec.GZIP;
 import static org.apache.parquet.format.CompressionCodec.LZ4;
+import static org.apache.parquet.format.CompressionCodec.LZ4_RAW;
 import static org.apache.parquet.format.CompressionCodec.SNAPPY;
 import static org.apache.parquet.format.CompressionCodec.UNCOMPRESSED;
 import static org.apache.parquet.format.CompressionCodec.ZSTD;
@@ -169,8 +170,8 @@ class ParquetTester
     public static ParquetTester fullParquetTester()
     {
         return new ParquetTester(
-                ImmutableSet.of(GZIP, UNCOMPRESSED, SNAPPY, LZ4, ZSTD),
-                ImmutableSet.of(GZIP, UNCOMPRESSED, SNAPPY, ZSTD),
+                ImmutableSet.of(GZIP, UNCOMPRESSED, SNAPPY, LZ4, LZ4_RAW, ZSTD),
+                ImmutableSet.of(GZIP, UNCOMPRESSED, SNAPPY, LZ4_RAW, ZSTD),
                 ImmutableSet.copyOf(WriterVersion.values()),
                 ImmutableSet.of(SESSION, SESSION_USE_NAME));
     }
@@ -328,11 +329,12 @@ class ParquetTester
 
         // write Trino parquet
         for (CompressionCodec compressionCodec : writerCompressions) {
-            for (ConnectorSession session : sessions) {
-                try (TempFile tempFile = new TempFile("test", "parquet")) {
-                    OptionalInt min = stream(writeValues).mapToInt(Iterables::size).min();
-                    checkState(min.isPresent());
-                    writeParquetColumnTrino(tempFile.getFile(), columnTypes, columnNames, getIterators(readValues), min.orElseThrow(), compressionCodec, schemaOptions);
+            try (TempFile tempFile = new TempFile("test", "parquet")) {
+                OptionalInt min = stream(writeValues).mapToInt(Iterables::size).min();
+                checkState(min.isPresent());
+                writeParquetColumnTrino(tempFile.getFile(), columnTypes, columnNames, getIterators(readValues), min.orElseThrow(), compressionCodec, schemaOptions);
+                // the session only affects reading, so read the same file with each session
+                for (ConnectorSession session : sessions) {
                     assertFileContents(
                             session,
                             tempFile.getFile(),
@@ -361,22 +363,23 @@ class ParquetTester
     {
         for (WriterVersion version : versions) {
             for (CompressionCodec compressionCodec : compressions) {
-                for (ConnectorSession session : sessions) {
-                    try (TempFile tempFile = new TempFile("test", "parquet")) {
-                        JobConf jobConf = new JobConf(false);
-                        jobConf.setEnum(COMPRESSION, compressionCodec);
-                        jobConf.setBoolean(ENABLE_DICTIONARY, true);
-                        jobConf.setEnum(WRITER_VERSION, version);
-                        writeParquetColumn(
-                                jobConf,
-                                tempFile.getFile(),
-                                compressionCodec,
-                                createTableProperties(columnNames, objectInspectors),
-                                getStandardStructObjectInspector(columnNames, objectInspectors),
-                                getIterators(writeValues),
-                                parquetSchema,
-                                schemaOptions.isSingleLevelArray(),
-                                DateTimeZone.getDefault());
+                try (TempFile tempFile = new TempFile("test", "parquet")) {
+                    JobConf jobConf = new JobConf(false);
+                    jobConf.setEnum(COMPRESSION, compressionCodec);
+                    jobConf.setBoolean(ENABLE_DICTIONARY, true);
+                    jobConf.setEnum(WRITER_VERSION, version);
+                    writeParquetColumn(
+                            jobConf,
+                            tempFile.getFile(),
+                            compressionCodec,
+                            createTableProperties(columnNames, objectInspectors),
+                            getStandardStructObjectInspector(columnNames, objectInspectors),
+                            getIterators(writeValues),
+                            parquetSchema,
+                            schemaOptions.isSingleLevelArray(),
+                            DateTimeZone.getDefault());
+                    // the session only affects reading, so read the same file with each session
+                    for (ConnectorSession session : sessions) {
                         assertFileContents(
                                 session,
                                 tempFile.getFile(),
@@ -532,6 +535,8 @@ class ParquetTester
                         compressionCodec != UNCOMPRESSED,
                         tableProperties,
                         () -> {});
+        ParquetHiveSerDe serde = new ParquetHiveSerDe();
+        serde.initialize(jobConf, tableProperties, null);
         Object row = objectInspector.create();
         List<StructField> fields = ImmutableList.copyOf(objectInspector.getAllStructFieldRefs());
         while (stream(valuesByField).allMatch(Iterator::hasNext)) {
@@ -539,8 +544,6 @@ class ParquetTester
                 Object value = valuesByField[field].next();
                 objectInspector.setStructFieldData(row, fields.get(field), value);
             }
-            ParquetHiveSerDe serde = new ParquetHiveSerDe();
-            serde.initialize(jobConf, tableProperties, null);
             Writable record = serde.serialize(row, objectInspector);
             recordWriter.write(record);
         }

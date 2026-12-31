@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.log.Logger;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.PrefetchedSlice;
 import io.trino.parquet.crypto.AesCipherUtils;
 import io.trino.parquet.crypto.ColumnDecryptionContext;
 import io.trino.parquet.crypto.FileDecryptionContext;
@@ -35,6 +36,7 @@ import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -46,8 +48,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -74,14 +76,30 @@ public class ParquetMetadata
     private final ParquetDataSourceId dataSourceId;
     private final FileMetadata fileMetadata;
     private final Optional<FileDecryptionContext> decryptionContext;
+    private final Optional<PrefetchedSlice> prefetchedPageIndexes;
 
-    public ParquetMetadata(FileMetaData parquetMetadata, ParquetDataSourceId dataSourceId, Optional<FileDecryptionContext> decryptionContext)
+    public ParquetMetadata(
+            FileMetaData parquetMetadata,
+            ParquetDataSourceId dataSourceId,
+            Optional<FileDecryptionContext> decryptionContext,
+            Optional<PrefetchedSlice> prefetchedPageIndexes)
             throws ParquetCorruptionException
     {
-        this(parquetMetadata, dataSourceId, decryptionContext, 0);
+        this(parquetMetadata, dataSourceId, decryptionContext, prefetchedPageIndexes, 0);
     }
 
     public ParquetMetadata(FileMetaData parquetMetadata, ParquetDataSourceId dataSourceId, Optional<FileDecryptionContext> decryptionContext, long firstRowIndex)
+            throws ParquetCorruptionException
+    {
+        this(parquetMetadata, dataSourceId, decryptionContext, Optional.empty(), firstRowIndex);
+    }
+
+    private ParquetMetadata(
+            FileMetaData parquetMetadata,
+            ParquetDataSourceId dataSourceId,
+            Optional<FileDecryptionContext> decryptionContext,
+            Optional<PrefetchedSlice> prefetchedPageIndexes,
+            long firstRowIndex)
             throws ParquetCorruptionException
     {
         if (firstRowIndex < 0) {
@@ -95,6 +113,7 @@ public class ParquetMetadata
         this.parquetMetadata = parquetMetadata;
         this.dataSourceId = requireNonNull(dataSourceId, "dataSourceId is null");
         this.decryptionContext = requireNonNull(decryptionContext, "decryptionContext is null");
+        this.prefetchedPageIndexes = requireNonNull(prefetchedPageIndexes, "prefetchedPageIndexes is null");
     }
 
     public FileMetadata getFileMetaData()
@@ -105,6 +124,11 @@ public class ParquetMetadata
     public Optional<FileDecryptionContext> getDecryptionContext()
     {
         return decryptionContext;
+    }
+
+    public Optional<PrefetchedSlice> getPrefetchedPageIndexes()
+    {
+        return prefetchedPageIndexes;
     }
 
     @Override
@@ -124,10 +148,7 @@ public class ParquetMetadata
     public List<BlockMetadata> getBlocks(long splitStart, long splitLength)
             throws IOException
     {
-        List<SchemaElement> schema = parquetMetadata.getSchema();
-        validateParquet(!schema.isEmpty(), dataSourceId, "Schema is empty");
-
-        MessageType messageType = readParquetSchema(schema);
+        MessageType messageType = fileMetadata.getSchema();
         List<BlockMetadata> blocks = new ArrayList<>();
         List<RowGroup> rowGroups = parquetMetadata.getRow_groups();
 
@@ -158,7 +179,7 @@ public class ParquetMetadata
                     if (cryptoMetaData == null) {
                         // Plaintext column
                         metaData = columnChunk.getMeta_data();
-                        columnPath = getPath(metaData.getPath_in_schema());
+                        columnPath = getPath(messageType, metaData.getPath_in_schema());
                         decryptionContext.ifPresent(context -> context.initPlaintextColumn(columnPath));
                     }
                     else {
@@ -167,13 +188,13 @@ public class ParquetMetadata
                             // Column encrypted with footer key
                             validateParquetCrypto(columnChunk.getMeta_data() != null, dataSourceId, "Column metadata is null");
                             metaData = columnChunk.getMeta_data();
-                            columnPath = getPath(metaData.getPath_in_schema());
+                            columnPath = getPath(messageType, metaData.getPath_in_schema());
                             decryptionContext.get().initializeColumnCryptoMetadata(columnPath, true, Optional.empty());
                         }
                         else {
                             // Column encrypted with column key
                             EncryptionWithColumnKey columnKeyStruct = cryptoMetaData.getENCRYPTION_WITH_COLUMN_KEY();
-                            columnPath = getPath(columnKeyStruct.getPath_in_schema());
+                            columnPath = getPath(messageType, columnKeyStruct.getPath_in_schema());
                             Optional<ColumnMetaData> decryptedMetadata = decryptColumnMetadata(columnPath, rowGroup, columnKeyStruct.getKey_metadata(), columnChunk, decryptionContext.get(), columnOrdinal);
                             if (decryptedMetadata.isEmpty()) {
                                 // User does not have access to the column key. Column is considered hidden.
@@ -239,23 +260,28 @@ public class ParquetMetadata
         return column.getStartingPos();
     }
 
-    private static MessageType readParquetSchema(List<SchemaElement> schema)
+    private static MessageType readMessageType(FileMetaData parquetMetadata, ParquetDataSourceId dataSourceId)
+            throws ParquetCorruptionException
     {
-        Iterator<SchemaElement> schemaIterator = schema.iterator();
+        List<SchemaElement> schema = parquetMetadata.getSchema();
+        validateParquet(!schema.isEmpty(), dataSourceId, "Schema is empty");
+
+        ListIterator<SchemaElement> schemaIterator = schema.listIterator();
         SchemaElement rootSchema = schemaIterator.next();
         Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children());
+        readTypeSchema(builder, schema, schemaIterator, rootSchema.getNum_children(), false);
         return builder.named(rootSchema.name);
     }
 
-    private static void readTypeSchema(Types.GroupBuilder<?> builder, Iterator<SchemaElement> schemaIterator, int typeCount)
+    private static void readTypeSchema(Types.GroupBuilder<?> builder, List<SchemaElement> schema, ListIterator<SchemaElement> schemaIterator, int typeCount, boolean insideVariant)
     {
         for (int i = 0; i < typeCount; i++) {
+            int elementIndex = schemaIterator.nextIndex();
             SchemaElement element = schemaIterator.next();
             Types.Builder<?, ?> typeBuilder;
             if (element.type == null) {
                 typeBuilder = builder.group(Type.Repetition.valueOf(element.repetition_type.name()));
-                readTypeSchema((Types.GroupBuilder<?>) typeBuilder, schemaIterator, element.num_children);
+                readTypeSchema((Types.GroupBuilder<?>) typeBuilder, schema, schemaIterator, element.num_children, insideVariant || isShreddedOrAnnotatedVariant(schema, elementIndex));
             }
             else {
                 Types.PrimitiveBuilder<?> primitiveBuilder = builder.primitive(getPrimitive(element.type), Type.Repetition.valueOf(element.repetition_type.name()));
@@ -307,8 +333,55 @@ public class ParquetMetadata
             if (element.isSetField_id()) {
                 typeBuilder.id(element.field_id);
             }
-            typeBuilder.named(element.name.toLowerCase(Locale.ENGLISH));
+            // The names inside a shredded variant are the keys of its objects, which are data
+            typeBuilder.named(insideVariant ? element.name : element.name.toLowerCase(Locale.ENGLISH));
         }
+    }
+
+    /// Returns whether a group is annotated as a variant or has the columns of a shredded variant. Some writers do not annotate
+    /// variant columns, but this can be wrong for a struct with the same columns.
+    private static boolean isShreddedOrAnnotatedVariant(List<SchemaElement> schema, int groupIndex)
+    {
+        SchemaElement group = schema.get(groupIndex);
+        if (group.isSetLogicalType() && group.getLogicalType().isSetVARIANT()) {
+            return true;
+        }
+        if (group.getNum_children() != 2 && group.getNum_children() != 3) {
+            return false;
+        }
+        boolean hasMetadata = false;
+        boolean hasTypedValue = false;
+        int childIndex = groupIndex + 1;
+        for (int i = 0; i < group.getNum_children(); i++) {
+            if (i > 0) {
+                childIndex = skipElement(schema, childIndex);
+            }
+            SchemaElement child = schema.get(childIndex);
+            switch (child.getName()) {
+                case "metadata", "value" -> {
+                    if (child.getType() != org.apache.parquet.format.Type.BYTE_ARRAY || child.isSetLogicalType() || child.isSetConverted_type()) {
+                        return false;
+                    }
+                    hasMetadata |= child.getName().equals("metadata");
+                }
+                case "typed_value" -> hasTypedValue = true;
+                default -> {
+                    return false;
+                }
+            }
+        }
+        return hasMetadata && hasTypedValue;
+    }
+
+    /// Returns the index of the first element after an element and its descendants.
+    private static int skipElement(List<SchemaElement> schema, int index)
+    {
+        int remaining = 1;
+        while (remaining > 0) {
+            remaining += schema.get(index).getNum_children() - 1;
+            index++;
+        }
+        return index;
     }
 
     private static Optional<ColumnMetaData> decryptColumnMetadata(ColumnPath columnPath, RowGroup rowGroup, byte[] columnKeyMetadata, ColumnChunk columnChunk, FileDecryptionContext decryptionContext, int columnOrdinal)
@@ -327,12 +400,22 @@ public class ParquetMetadata
         return Optional.of(Util.readColumnMetaData(tempInputStream, columnDecryptionContext.get().metadataDecryptor(), columnMetaDataAAD));
     }
 
-    private static ColumnPath getPath(List<String> pathInSchema)
+    /// Returns the path with the names of the schema, which are lower case except inside a variant.
+    private static ColumnPath getPath(MessageType schema, List<String> pathInSchema)
     {
         requireNonNull(pathInSchema, "pathInSchema is null");
-        String[] path = pathInSchema.stream()
-                .map(value -> value.toLowerCase(Locale.ENGLISH))
-                .toArray(String[]::new);
+        String[] path = new String[pathInSchema.size()];
+        Type parent = schema;
+        for (int i = 0; i < path.length; i++) {
+            String name = pathInSchema.get(i);
+            if (!(parent instanceof GroupType group) || !group.containsField(name)) {
+                name = name.toLowerCase(Locale.ENGLISH);
+            }
+            path[i] = name;
+            if (parent instanceof GroupType group && group.containsField(name)) {
+                parent = group.getType(name);
+            }
+        }
         return ColumnPath.get(path);
     }
 
@@ -343,19 +426,6 @@ public class ParquetMetadata
             columnEncodings.add(getEncoding(encoding));
         }
         return Collections.unmodifiableSet(columnEncodings);
-    }
-
-    private static MessageType readMessageType(FileMetaData parquetMetadata, ParquetDataSourceId dataSourceId)
-            throws ParquetCorruptionException
-    {
-        List<SchemaElement> schema = parquetMetadata.getSchema();
-        validateParquet(!schema.isEmpty(), dataSourceId, "Schema is empty");
-
-        Iterator<SchemaElement> schemaIterator = schema.iterator();
-        SchemaElement rootSchema = schemaIterator.next();
-        Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children());
-        return builder.named(rootSchema.name);
     }
 
     private static Map<String, String> keyValueMetaData(FileMetaData parquetMetadata)

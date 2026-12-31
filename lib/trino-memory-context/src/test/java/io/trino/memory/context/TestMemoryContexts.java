@@ -20,6 +20,9 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.connector.MemoryContext;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
@@ -298,6 +301,42 @@ public class TestMemoryContexts
         })
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("SimpleAggregatedMemoryContext is already closed");
+    }
+
+    @Test
+    public void testRefusedReportLeavesNoCharge()
+    {
+        List<Long> reports = new ArrayList<>();
+        long granule = DataSize.of(1, MEGABYTE).toBytes();
+        RuntimeException refusal = new IllegalStateException("limit exceeded");
+        AggregatedMemoryContext aggregateContext = newAggregatedMemoryContext(bytes -> {
+            if (bytes > granule) {
+                throw refusal;
+            }
+            reports.add(bytes);
+        });
+        LocalMemoryContext localContext = aggregateContext.newLocalMemoryContext("test");
+        localContext.setBytes(granule);
+        assertThatThrownBy(() -> localContext.setBytes(granule + 1)).isSameAs(refusal);
+
+        localContext.close();
+        assertThat(reports).containsExactly(granule, 0L);
+    }
+
+    @Test
+    public void testCoarseGrainRefusedReport()
+    {
+        long granule = DataSize.of(1, MEGABYTE).toBytes();
+        LocalMemoryContext delegate = newAggregatedMemoryContext(bytes -> {
+            if (bytes > granule) {
+                throw new IllegalStateException("limit exceeded");
+            }
+        }).newLocalMemoryContext("test");
+        CoarseGrainLocalMemoryContext coarseGrainContext = new CoarseGrainLocalMemoryContext(delegate, granule);
+        coarseGrainContext.setBytes(granule);
+        assertThatThrownBy(() -> coarseGrainContext.setBytes(granule + 1)).hasMessage("limit exceeded");
+        assertThat(coarseGrainContext.getBytes()).isEqualTo(granule);
+        assertThat(coarseGrainContext.getExactBytes()).isEqualTo(granule);
     }
 
     private static class TestConnectorMemoryContext

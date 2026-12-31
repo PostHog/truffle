@@ -36,6 +36,28 @@ public class TestRowPatternMatchingInWindow
     }
 
     @Test
+    public void testPatternsDifferingInRangeQuantifierBound()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    count(*) OVER (ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING PATTERN (A{2,}) DEFINE A AS true),
+                    count(*) OVER (ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING PATTERN (A{,2}) DEFINE A AS true)
+                FROM (VALUES 1, 2, 3, 4) t(v)
+                """))
+                .matches("VALUES (BIGINT '4', BIGINT '2'), (BIGINT '0', BIGINT '0'), (BIGINT '0', BIGINT '2'), (BIGINT '0', BIGINT '0')");
+
+        assertThat(assertions.query(
+                """
+                SELECT
+                    count(*) OVER (ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING PATTERN (A{,2}) DEFINE A AS true),
+                    count(*) OVER (ORDER BY v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING PATTERN (A{2,}) DEFINE A AS true)
+                FROM (VALUES 1, 2, 3, 4) t(v)
+                """))
+                .matches("VALUES (BIGINT '2', BIGINT '4'), (BIGINT '0', BIGINT '0'), (BIGINT '2', BIGINT '0'), (BIGINT '0', BIGINT '0')");
+    }
+
+    @Test
     public void testSimpleQuery()
     {
         assertThat(assertions.query("SELECT id, val OVER w, label OVER w " +
@@ -957,6 +979,21 @@ public class TestRowPatternMatchingInWindow
                         "     (3, 5), " +
                         "     (4, 4), " +
                         "     (5, 5) ");
+    }
+
+    @Test
+    public void testWideDecimalFrameBound()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT count(*) OVER (
+                    ORDER BY v
+                    ROWS BETWEEN CURRENT ROW AND CAST(1 AS decimal(38, 0)) FOLLOWING
+                    PATTERN (A+)
+                    DEFINE A AS true)
+                FROM (VALUES 1, 2, 3, 4) t(v)
+                """))
+                .matches("VALUES BIGINT '2', BIGINT '0', BIGINT '2', BIGINT '0'");
     }
 
     @Test

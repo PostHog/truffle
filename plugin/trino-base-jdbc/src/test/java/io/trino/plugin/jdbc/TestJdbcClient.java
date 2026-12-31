@@ -18,11 +18,11 @@ import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Optional;
 
@@ -42,11 +42,11 @@ import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 // H2 does not support concurrent DDL: https://github.com/h2database/h2database/issues/2913#issuecomment-704267549
-@Execution(SAME_THREAD)
+@SequentialMethods
 @TestInstance(PER_CLASS)
 public class TestJdbcClient
 {
@@ -82,6 +82,17 @@ public class TestJdbcClient
                 new SchemaTableName("example", "timestamps"),
                 new SchemaTableName("example", "view_source"),
                 new SchemaTableName("example", "view"));
+
+        String expectedCatalog = catalogName.toUpperCase(ENGLISH);
+        assertThat(jdbcClient.getAllTableHandles(session, Optional.of("example")))
+                .extracting(
+                        handle -> handle.getRequiredNamedRelation().getSchemaTableName(),
+                        handle -> handle.getRequiredNamedRelation().getRemoteTableName())
+                .containsExactly(
+                        tuple(new SchemaTableName("example", "numbers"), new RemoteTableName(Optional.of(expectedCatalog), Optional.of("EXAMPLE"), "NUMBERS")),
+                        tuple(new SchemaTableName("example", "timestamps"), new RemoteTableName(Optional.of(expectedCatalog), Optional.of("EXAMPLE"), "TIMESTAMPS")),
+                        tuple(new SchemaTableName("example", "view_source"), new RemoteTableName(Optional.of(expectedCatalog), Optional.of("EXAMPLE"), "VIEW_SOURCE")),
+                        tuple(new SchemaTableName("example", "view"), new RemoteTableName(Optional.of(expectedCatalog), Optional.of("EXAMPLE"), "VIEW")));
 
         assertThat(jdbcClient.getTableNames(session, Optional.of("tpch"))).containsExactly(
                 new SchemaTableName("tpch", "lineitem"),

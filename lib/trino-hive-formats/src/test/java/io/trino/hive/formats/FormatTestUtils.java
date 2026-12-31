@@ -319,8 +319,8 @@ public final class FormatTestUtils
 
     private static Object unwrapLazy(LazyObjectBase lazyObject)
     {
-        if (lazyObject instanceof LazyPrimitive) {
-            return ((LazyPrimitive<?, ?>) lazyObject).getWritableObject();
+        if (lazyObject instanceof LazyPrimitive<?, ?> lazyPrimitive) {
+            return lazyPrimitive.getWritableObject();
         }
         if (lazyObject instanceof LazyBinaryArray lazyBinaryArray) {
             return lazyBinaryArray.getList();
@@ -670,10 +670,5 @@ public final class FormatTestUtils
         LineBuffer lineBuffer = new LineBuffer(bufferSize, bufferSize);
         lineBuffer.write(value.getInput(), value.length());
         return lineBuffer;
-    }
-
-    public static boolean isScalarType(Type type)
-    {
-        return !(type instanceof ArrayType) && !(type instanceof MapType) && !(type instanceof RowType);
     }
 }

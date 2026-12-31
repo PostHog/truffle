@@ -30,12 +30,15 @@ import io.trino.spi.connector.ConnectorMaterializedViewDefinition;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorNodePartitioningProvider;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.ConnectorSplitSource;
+import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableExecuteHandle;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableLayout;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableProperties;
+import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
@@ -45,6 +48,7 @@ import io.trino.spi.connector.JoinType;
 import io.trino.spi.connector.MaterializedViewFreshness;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.SortItem;
@@ -110,6 +114,7 @@ public class MockConnectorFactory
     private final BiFunction<ConnectorSession, SchemaTablePrefix, Map<SchemaTableName, ConnectorMaterializedViewDefinition>> getMaterializedViews;
     private final BiFunction<ConnectorSession, SchemaTableName, MaterializedViewFreshness> getMaterializedViewFreshness;
     private final BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle;
+    private final BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials;
     private final Function<SchemaTableName, List<ColumnMetadata>> getColumns;
     private final Function<SchemaTableName, Optional<String>> getComment;
     private final Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles;
@@ -130,9 +135,10 @@ public class MockConnectorFactory
     private final BiFunction<ConnectorSession, SchemaTablePrefix, List<GrantInfo>> listTablePrivileges;
     private final Collection<FunctionMetadata> functions;
     private final Collection<String> branches;
-    private final Function<SchemaTableName, List<List<?>>> data;
+    private final BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data;
     private final Function<SchemaTableName, Metrics> metrics;
     private final Function<SchemaTableName, Metrics> splitSourceMetrics;
+    private final Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources;
     private final Set<Procedure> procedures;
     private final Set<TableProcedureMetadata> tableProcedures;
     private final Set<ConnectorTableFunction> tableFunctions;
@@ -147,6 +153,7 @@ public class MockConnectorFactory
 
     // access control
     private final ListRoleGrants roleGrants;
+    private final Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles;
     private final Optional<ConnectorAccessControl> accessControl;
     private final OptionalInt maxWriterTasks;
     private final BiFunction<ConnectorSession, ConnectorTableExecuteHandle, Optional<ConnectorTableLayout>> getLayoutForTableExecute;
@@ -154,6 +161,12 @@ public class MockConnectorFactory
     private final WriterScalingOptions writerScalingOptions;
     private final Supplier<Set<ConnectorCapabilities>> capabilities;
     private final boolean allowSplittingReadIntoMultipleSubQueries;
+    private final boolean concurrentMetadata;
+    private final boolean singleStatementWritesOnly;
+    private final Supplier<ConnectorTransactionHandle> beginTransaction;
+    private final Consumer<ConnectorTransactionHandle> commit;
+    private final Consumer<ConnectorTransactionHandle> rollback;
+    private final CreateTable createTable;
 
     private MockConnectorFactory(
             String name,
@@ -171,6 +184,7 @@ public class MockConnectorFactory
             BiFunction<ConnectorSession, SchemaTablePrefix, Map<SchemaTableName, ConnectorMaterializedViewDefinition>> getMaterializedViews,
             BiFunction<ConnectorSession, SchemaTableName, MaterializedViewFreshness> getMaterializedViewFreshness,
             BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle,
+            BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials,
             Function<SchemaTableName, List<ColumnMetadata>> getColumns,
             Function<SchemaTableName, Optional<String>> getComment,
             Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles,
@@ -191,9 +205,10 @@ public class MockConnectorFactory
             BiFunction<ConnectorSession, SchemaTablePrefix, List<GrantInfo>> listTablePrivileges,
             Collection<FunctionMetadata> functions,
             Collection<String> branches,
-            Function<SchemaTableName, List<List<?>>> data,
+            BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data,
             Function<SchemaTableName, Metrics> metrics,
             Function<SchemaTableName, Metrics> splitSourceMetrics,
+            Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources,
             Set<Procedure> procedures,
             Set<TableProcedureMetadata> tableProcedures,
             Set<ConnectorTableFunction> tableFunctions,
@@ -204,6 +219,7 @@ public class MockConnectorFactory
             Supplier<List<PropertyMetadata<?>>> columnProperties,
             Optional<ConnectorNodePartitioningProvider> partitioningProvider,
             ListRoleGrants roleGrants,
+            Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles,
             Optional<ConnectorAccessControl> accessControl,
             boolean allowMissingColumnsOnInsert,
             Function<ConnectorTableFunctionHandle, ConnectorSplitSource> tableFunctionSplitsSources,
@@ -211,7 +227,13 @@ public class MockConnectorFactory
             BiFunction<ConnectorSession, ConnectorTableExecuteHandle, Optional<ConnectorTableLayout>> getLayoutForTableExecute,
             WriterScalingOptions writerScalingOptions,
             Supplier<Set<ConnectorCapabilities>> capabilities,
-            boolean allowSplittingReadIntoMultipleSubQueries)
+            boolean allowSplittingReadIntoMultipleSubQueries,
+            boolean concurrentMetadata,
+            boolean singleStatementWritesOnly,
+            Supplier<ConnectorTransactionHandle> beginTransaction,
+            Consumer<ConnectorTransactionHandle> commit,
+            Consumer<ConnectorTransactionHandle> rollback,
+            CreateTable createTable)
     {
         this.name = requireNonNull(name, "name is null");
         this.sessionProperties = ImmutableList.copyOf(requireNonNull(sessionProperties, "sessionProperties is null"));
@@ -228,6 +250,7 @@ public class MockConnectorFactory
         this.getMaterializedViews = requireNonNull(getMaterializedViews, "getMaterializedViews is null");
         this.getMaterializedViewFreshness = requireNonNull(getMaterializedViewFreshness, "getMaterializedViewFreshness is null");
         this.getTableHandle = requireNonNull(getTableHandle, "getTableHandle is null");
+        this.getTableCredentials = requireNonNull(getTableCredentials, "getTableCredentials is null");
         this.getColumns = requireNonNull(getColumns, "getColumns is null");
         this.getComment = requireNonNull(getComment, "getComment is null");
         this.getColumnHandles = requireNonNull(getColumnHandles, "getColumnHandles is null");
@@ -254,10 +277,12 @@ public class MockConnectorFactory
         this.columnProperties = requireNonNull(columnProperties, "columnProperties is null");
         this.partitioningProvider = requireNonNull(partitioningProvider, "partitioningProvider is null");
         this.roleGrants = requireNonNull(roleGrants, "roleGrants is null");
+        this.listEnabledRoles = requireNonNull(listEnabledRoles, "listEnabledRoles is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
         this.data = requireNonNull(data, "data is null");
         this.metrics = requireNonNull(metrics, "metrics is null");
         this.splitSourceMetrics = requireNonNull(splitSourceMetrics, "splitSourceMetrics is null");
+        this.splitSources = requireNonNull(splitSources, "splitSources is null");
         this.procedures = requireNonNull(procedures, "procedures is null");
         this.tableProcedures = requireNonNull(tableProcedures, "tableProcedures is null");
         this.tableFunctions = requireNonNull(tableFunctions, "tableFunctions is null");
@@ -269,6 +294,12 @@ public class MockConnectorFactory
         this.writerScalingOptions = requireNonNull(writerScalingOptions, "writerScalingOptions is null");
         this.capabilities = requireNonNull(capabilities, "capabilities is null");
         this.allowSplittingReadIntoMultipleSubQueries = allowSplittingReadIntoMultipleSubQueries;
+        this.concurrentMetadata = concurrentMetadata;
+        this.singleStatementWritesOnly = singleStatementWritesOnly;
+        this.beginTransaction = requireNonNull(beginTransaction, "beginTransaction is null");
+        this.commit = requireNonNull(commit, "commit is null");
+        this.rollback = requireNonNull(rollback, "rollback is null");
+        this.createTable = requireNonNull(createTable, "createTable is null");
     }
 
     @Override
@@ -295,6 +326,7 @@ public class MockConnectorFactory
                 getMaterializedViews,
                 getMaterializedViewFreshness,
                 getTableHandle,
+                getTableCredentials,
                 getColumns,
                 getComment,
                 getColumnHandles,
@@ -316,11 +348,13 @@ public class MockConnectorFactory
                 functions,
                 branches,
                 roleGrants,
+                listEnabledRoles,
                 partitioningProvider,
                 accessControl,
                 data,
                 metrics,
                 splitSourceMetrics,
+                splitSources,
                 procedures,
                 tableProcedures,
                 tableFunctions,
@@ -335,7 +369,13 @@ public class MockConnectorFactory
                 getLayoutForTableExecute,
                 writerScalingOptions,
                 capabilities,
-                allowSplittingReadIntoMultipleSubQueries);
+                allowSplittingReadIntoMultipleSubQueries,
+                concurrentMetadata,
+                singleStatementWritesOnly,
+                beginTransaction,
+                commit,
+                rollback,
+                createTable);
     }
 
     public static MockConnectorFactory create()
@@ -432,6 +472,12 @@ public class MockConnectorFactory
         Set<RoleGrant> apply(ConnectorSession session, Optional<Set<String>> roles, Optional<Set<String>> grantees, OptionalLong limit);
     }
 
+    @FunctionalInterface
+    public interface CreateTable
+    {
+        void apply(ConnectorSession session, ConnectorTransactionHandle transaction, ConnectorTableMetadata tableMetadata, SaveMode saveMode);
+    }
+
     public static final class Builder
     {
         private String name = "mock";
@@ -451,6 +497,7 @@ public class MockConnectorFactory
             throw new UnsupportedOperationException("getMaterializedViewFreshness is not implemented");
         };
         private BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle = defaultGetTableHandle();
+        private BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials = (_, _) -> Optional.empty();
         private Function<SchemaTableName, List<ColumnMetadata>> getColumns = defaultGetColumns();
         private boolean getColumnsSet;
         private Function<SchemaTableName, Optional<String>> getComment = _ -> Optional.empty();
@@ -472,9 +519,10 @@ public class MockConnectorFactory
         private ApplyTableFunction applyTableFunction = (_, _) -> Optional.empty();
         private ApplyTableScanRedirect applyTableScanRedirect = (_, _) -> Optional.empty();
         private BiFunction<ConnectorSession, SchemaTableName, Optional<CatalogSchemaTableName>> redirectTable = (_, _) -> Optional.empty();
-        private Function<SchemaTableName, List<List<?>>> data = _ -> ImmutableList.of();
+        private BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data = (_, _) -> ImmutableList.of();
         private Function<SchemaTableName, Metrics> metrics = _ -> EMPTY;
         private Function<SchemaTableName, Metrics> splitSourceMetrics = _ -> EMPTY;
+        private Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources = _ -> Optional.empty();
         private Set<Procedure> procedures = ImmutableSet.of();
         private Set<TableProcedureMetadata> tableProcedures = ImmutableSet.of();
         private Set<ConnectorTableFunction> tableFunctions = ImmutableSet.of();
@@ -489,6 +537,7 @@ public class MockConnectorFactory
         // access control
         private boolean provideAccessControl;
         private ListRoleGrants roleGrants = defaultRoleAuthorizations();
+        private Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles = Optional.empty();
         private Grants<String> schemaGrants = new AllowAllGrants<>();
         private Grants<SchemaTableName> tableGrants = new AllowAllGrants<>();
         private Function<SchemaTableName, ViewExpression> rowFilter = _ -> null;
@@ -499,6 +548,13 @@ public class MockConnectorFactory
         private WriterScalingOptions writerScalingOptions = WriterScalingOptions.DISABLED;
         private Supplier<Set<ConnectorCapabilities>> capabilities = ImmutableSet::of;
         private boolean allowSplittingReadIntoMultipleSubQueries;
+        private boolean concurrentMetadata;
+
+        private boolean singleStatementWritesOnly = true;
+        private Supplier<ConnectorTransactionHandle> beginTransaction = () -> MockConnectorTransactionHandle.INSTANCE;
+        private Consumer<ConnectorTransactionHandle> commit = _ -> {};
+        private Consumer<ConnectorTransactionHandle> rollback = _ -> {};
+        private CreateTable createTable = (_, _, _, _) -> {};
 
         private Builder() {}
 
@@ -591,6 +647,12 @@ public class MockConnectorFactory
         public Builder withGetTableHandle(BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle)
         {
             this.getTableHandle = requireNonNull(getTableHandle, "getTableHandle is null");
+            return this;
+        }
+
+        public Builder withGetTableCredentials(BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials)
+        {
+            this.getTableCredentials = requireNonNull(getTableCredentials, "getTableCredentials is null");
             return this;
         }
 
@@ -731,6 +793,12 @@ public class MockConnectorFactory
 
         public Builder withData(Function<SchemaTableName, List<List<?>>> data)
         {
+            requireNonNull(data, "data is null");
+            return withData((tableName, _) -> data.apply(tableName));
+        }
+
+        public Builder withData(BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data)
+        {
             this.data = requireNonNull(data, "data is null");
             return this;
         }
@@ -744,6 +812,12 @@ public class MockConnectorFactory
         public Builder withSplitSourceMetrics(Function<SchemaTableName, Metrics> splitSourceMetrics)
         {
             this.splitSourceMetrics = requireNonNull(splitSourceMetrics, "splitSourceMetrics is null");
+            return this;
+        }
+
+        public Builder withSplitSources(Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources)
+        {
+            this.splitSources = requireNonNull(splitSources, "splitSources is null");
             return this;
         }
 
@@ -814,6 +888,12 @@ public class MockConnectorFactory
             return this;
         }
 
+        public Builder withListEnabledRoles(Function<ConnectorSession, Set<String>> listEnabledRoles)
+        {
+            this.listEnabledRoles = Optional.of(requireNonNull(listEnabledRoles, "listEnabledRoles is null"));
+            return this;
+        }
+
         public Builder withSchemaGrants(Grants<String> schemaGrants)
         {
             provideAccessControl = true;
@@ -872,6 +952,42 @@ public class MockConnectorFactory
             return this;
         }
 
+        public Builder withConcurrentMetadata()
+        {
+            this.concurrentMetadata = true;
+            return this;
+        }
+
+        public Builder withSingleStatementWritesOnly(boolean singleStatementWritesOnly)
+        {
+            this.singleStatementWritesOnly = singleStatementWritesOnly;
+            return this;
+        }
+
+        public Builder withBeginTransaction(Supplier<ConnectorTransactionHandle> beginTransaction)
+        {
+            this.beginTransaction = requireNonNull(beginTransaction, "beginTransaction is null");
+            return this;
+        }
+
+        public Builder withCommit(Consumer<ConnectorTransactionHandle> commit)
+        {
+            this.commit = requireNonNull(commit, "commit is null");
+            return this;
+        }
+
+        public Builder withRollback(Consumer<ConnectorTransactionHandle> rollback)
+        {
+            this.rollback = requireNonNull(rollback, "rollback is null");
+            return this;
+        }
+
+        public Builder withCreateTable(CreateTable createTable)
+        {
+            this.createTable = requireNonNull(createTable, "createTable is null");
+            return this;
+        }
+
         public MockConnectorFactory build()
         {
             Optional<ConnectorAccessControl> accessControl = Optional.empty();
@@ -894,6 +1010,7 @@ public class MockConnectorFactory
                     getMaterializedViews,
                     getMaterializedViewFreshness,
                     getTableHandle,
+                    getTableCredentials,
                     getColumns,
                     getComment,
                     getColumnHandles,
@@ -917,6 +1034,7 @@ public class MockConnectorFactory
                     data,
                     metrics,
                     splitSourceMetrics,
+                    splitSources,
                     procedures,
                     tableProcedures,
                     tableFunctions,
@@ -927,6 +1045,7 @@ public class MockConnectorFactory
                     columnProperties,
                     partitioningProvider,
                     roleGrants,
+                    listEnabledRoles,
                     accessControl,
                     allowMissingColumnsOnInsert,
                     tableFunctionSplitsSources,
@@ -934,7 +1053,13 @@ public class MockConnectorFactory
                     getLayoutForTableExecute,
                     writerScalingOptions,
                     capabilities,
-                    allowSplittingReadIntoMultipleSubQueries);
+                    allowSplittingReadIntoMultipleSubQueries,
+                    concurrentMetadata,
+                    singleStatementWritesOnly,
+                    beginTransaction,
+                    commit,
+                    rollback,
+                    createTable);
         }
 
         public static Function<ConnectorSession, List<String>> defaultListSchemaNames()
