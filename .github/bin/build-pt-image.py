@@ -11,7 +11,8 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-import xml.etree.ElementTree as ET
+# Only parses the pom.xml of this repository, which is not untrusted input
+import xml.etree.ElementTree as ET  # nosemgrep: python.lang.security.use-defused-xml.use-defused-xml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASE_IMAGE = "trino-pt-base:latest"
@@ -126,7 +127,7 @@ def detect_arch(machine=None):
 
 
 def read_corretto_release(pom_path):
-    root = ET.parse(pom_path).getroot()
+    root = ET.parse(pom_path).getroot()  # nosemgrep: python.lang.security.use-defused-xml-parse.use-defused-xml-parse
     match = re.match(r"(\{[^}]+\})", root.tag)
     ns = match.group(1) if match else ""
     elem = root.find(f"{ns}properties/{ns}corretto.release")
