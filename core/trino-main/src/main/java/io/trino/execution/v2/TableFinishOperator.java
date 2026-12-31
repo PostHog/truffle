@@ -258,10 +258,10 @@ public final class TableFinishOperator
         }
     }
 
-    // As in stock, a connector that cannot get the memory to finish the write fails
+    // As in stock, a connector that cannot get the memory to finish the write fails, and does not wait inside its commit
     private void setFinishMemory(long bytes)
     {
-        if (bytes > finishMemory.bytes() && !finishMemory.tryReserve(bytes)) {
+        if (bytes > finishMemory.bytes() && !finishMemory.tryReserveWithoutWaiting(bytes)) {
             throw new TrinoException(EXCEEDED_LOCAL_MEMORY_LIMIT, "Insufficient memory to finish table write");
         }
         finishMemory.set(bytes);

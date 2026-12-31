@@ -19,7 +19,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
-import io.trino.ExceededMemoryLimitException;
+import io.airlift.units.DataSize;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedException;
 import io.trino.metadata.TestingFunctionResolution;
@@ -28,6 +28,7 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.TableFinishInfo;
 import io.trino.operator.TableFinishOperator.TableFinisher;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.VariableWidthBlock;
@@ -58,6 +59,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.execution.SplitRunner.BlockedReason.OUTPUT;
 import static io.trino.execution.SplitRunner.BlockedReason.SOURCE;
@@ -278,13 +280,24 @@ public class TestV2TableFinishOperator
     @Test
     public void testRefusedFinishMemoryFailsAndReleasesMemory()
     {
+        // More than the query may use
+        assertFinishMemoryRefused(1L << 50);
+        // Within the limit of the query, but another query holds the pool. The finish fails rather than waits for it.
+        try (MemoryPressureFixture _ = MemoryPressureFixture.peerLeaving(harness.task(), DataSize.of(4, MEGABYTE).toBytes())) {
+            assertFinishMemoryRefused(DataSize.of(16, MEGABYTE).toBytes());
+        }
+    }
+
+    private void assertFinishMemoryRefused(long bytes)
+    {
         var finish = submit((_, _, _, memory) -> {
-            memory.setBytes(1L << 50);
+            memory.setBytes(bytes);
             throw new AssertionError("reservation should fail before publication");
         });
         assertThatThrownBy(() -> finish.done().get(10, SECONDS))
                 .rootCause()
-                .isInstanceOf(ExceededMemoryLimitException.class);
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Insufficient memory to finish table write");
         assertThat(finish.driver().getMemoryUsage()).isZero();
     }
 

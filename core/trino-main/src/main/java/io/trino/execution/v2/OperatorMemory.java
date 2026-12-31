@@ -431,6 +431,17 @@ public final class OperatorMemory
                 reserve(bytes);
                 return true;
             }
+            return tryReserveWithoutWaiting(bytes);
+        }
+
+        /**
+         * Like {@link #tryReserve}, but also returns false, rather than waits or
+         * fails the query, when the query fails at its budget.
+         */
+        public boolean tryReserveWithoutWaiting(long bytes)
+        {
+            checkOpen();
+            checkArgument(bytes >= 0, "bytes is negative");
             long charged = roundUp(bytes);
             if (charged <= this.bytes) {
                 return true;
