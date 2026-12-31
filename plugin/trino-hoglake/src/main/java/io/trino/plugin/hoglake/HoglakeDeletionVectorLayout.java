@@ -34,7 +34,7 @@ import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.plugin.hoglake.HoglakeDeletionVector.invalid;
 
 /**
- * Allocation preflight for Roaring 1.6.22's deserialize(DataInput). The input
+ * Allocation preflight for Roaring 2.0.0's deserialize(DataInput). The input
  * remains immutable between inspection and decoding. No allocation is sized
  * from a header until its complete payload has been checked. Deserialization clears the
  * fresh bitmap's initial arrays, then retains containerCount entries and creates
@@ -117,6 +117,8 @@ record HoglakeDeletionVectorLayout(int serializedBytes, long retainedBytes, long
         // Constructor arrays are discarded by deserialize's initial clear().
         // Cover their allocation as well, even though they are no longer live.
         scratch += sizeOfCharArray(4) + sizeOfObjectArray(4);
+        // clear() replaces them with new empty arrays, which are discarded as well
+        scratch += sizeOfCharArray(0) + sizeOfObjectArray(0);
         return new HoglakeDeletionVectorLayout(input.position(), retained, scratch);
     }
 

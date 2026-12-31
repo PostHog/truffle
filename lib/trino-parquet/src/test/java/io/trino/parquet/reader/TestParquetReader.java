@@ -2055,8 +2055,42 @@ public class TestParquetReader
             }
             assertThat(reader.getMetrics().getMetrics()).containsEntry(COLUMN_INDEX_ROWS_FILTERED, new LongCount(2));
         }
-        // 3000000000 is read as -1294967296 (https://github.com/trinodb/trino/issues/31908)
-        assertThat(values.build()).containsExactly(1L, 2L, 1L, -1_294_967_296L);
+        assertThat(values.build()).containsExactly(1L, 2L, 1L, 3_000_000_000L);
+    }
+
+    @Test
+    public void testUnsignedIntegerStatisticsAboveSignBit(@TempDir Path directory)
+            throws IOException
+    {
+        MessageType schema = Types.buildMessage()
+                .required(INT32).as(intType(32, false)).named("value")
+                .named("test");
+        for (boolean dictionary : ImmutableList.of(false, true)) {
+            File file = directory.resolve("unsigned-%s.parquet".formatted(dictionary)).toFile();
+            try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file.toPath()))
+                    .withType(schema)
+                    .withWriteMode(OVERWRITE)
+                    .withDictionaryEncoding(dictionary)
+                    .withPageRowCountLimit(2)
+                    // the page row count limit is only enforced when the page size is checked, by default after 100 rows
+                    .withMinRowCountForPageSizeCheck(1)
+                    .build()) {
+                SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+                for (long value : ImmutableList.of(3000000000L, 3000000001L, 4294967294L, 4294967295L)) {
+                    writer.write(factory.newGroup().append("value", (int) value));
+                }
+            }
+
+            // Every bound has the sign bit set. The reader returns unsigned values, so the bounds must be unsigned too.
+            ImmutableList.Builder<Long> values = ImmutableList.builder();
+            try (ParquetReader reader = createFilteredParquetReader(file, ImmutableList.of(BIGINT), ImmutableList.of("value"), TupleDomain.withColumnDomains(ImmutableMap.of("value", Domain.singleValue(BIGINT, 3_000_000_000L))))) {
+                for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                    values.addAll(blockValues(page.getBlock(0)));
+                }
+                assertThat(reader.getMetrics().getMetrics()).containsEntry(COLUMN_INDEX_ROWS_FILTERED, new LongCount(2));
+            }
+            assertThat(values.build()).containsExactly(3_000_000_000L, 3_000_000_001L);
+        }
     }
 
     @Test

@@ -299,8 +299,13 @@ public final class ParquetTypeUtils
             List<RowType.Field> fields = rowType.getFields();
             boolean structHasParameters = false;
             for (RowType.Field rowField : fields) {
-                String name = rowField.getName().orElseThrow().toLowerCase(Locale.ENGLISH);
-                Optional<Field> field = constructField(dataSourceId, rowField.getType(), lookupColumnByName(groupColumnIO, name), false);
+                String name = rowField.getName().orElseThrow();
+                // The fields of a shredded variant are case-sensitive keys, which the footer schema keeps in their original case
+                ColumnIO fieldColumnIO = groupColumnIO.getChild(name);
+                if (fieldColumnIO == null) {
+                    fieldColumnIO = lookupColumnByName(groupColumnIO, name.toLowerCase(Locale.ENGLISH));
+                }
+                Optional<Field> field = constructField(dataSourceId, rowField.getType(), fieldColumnIO, false);
                 structHasParameters |= field.isPresent();
                 fieldsBuilder.add(field);
             }

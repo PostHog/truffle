@@ -83,6 +83,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -639,6 +640,30 @@ public class TestShreddedVariantWriter
         assertThatThrownBy(() -> VariantGroupLayout.of(object(field("props", object(field("É", untyped()), field("é", untyped()))))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Shredded VARIANT object $.props has fields that differ only by case: É and é");
+    }
+
+    @Test
+    public void testKeysThatLowercaseDoesNotRoundTrip()
+            throws IOException
+    {
+        // The lowercase form of the dotted capital I has two characters, and String.equalsIgnoreCase
+        // matches the dotless small i to the capital I, although their lowercase forms differ
+        for (List<String> keys : ImmutableList.of(
+                ImmutableList.of("\u0130stanbul", "city"),
+                ImmutableList.of("\u0130stanbul"),
+                ImmutableList.of("\u0131s\u0131", "ISI"),
+                ImmutableList.of("ISI", "\u0131s\u0131"))) {
+            VariantGroupLayout schema = VariantGroupLayout.of(object(keys.stream()
+                    .map(key -> field(key, primitive(ShreddedType.STRING)))
+                    .toArray(ObjectField[]::new)));
+            Object[] entries = keys.stream().flatMap(key -> Stream.of(key, "value of " + key)).toArray();
+            List<Optional<Variant>> rows = ImmutableList.of(Optional.of(variantObject(entries)));
+            Slice file = write(schema, rows);
+            assertSameVariants(read(file), rows, keys.toString());
+            for (String key : keys) {
+                assertPrunedPaths(file, ImmutableList.of(ImmutableList.of(key(key))));
+            }
+        }
     }
 
     @Test

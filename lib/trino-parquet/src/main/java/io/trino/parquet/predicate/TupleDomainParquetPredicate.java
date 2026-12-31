@@ -100,6 +100,7 @@ import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Objects.requireNonNull;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 
@@ -443,7 +444,7 @@ public class TupleDomainParquetPredicate
 
         // The bounds of an unsigned integer follow unsigned order, but the reader returns the stored bits as a signed value,
         // so bounds on both sides of the sign bit arrive as a non-negative minimum and a negative maximum.
-        // TODO https://github.com/trinodb/trino/issues/31908 these bounds must change if the reader returns unsigned values
+        // The exception is an INT32 column read as BIGINT, which the reader returns as unsigned values.
         boolean unsignedInteger = column.getPrimitiveType().getLogicalTypeAnnotation() instanceof IntLogicalTypeAnnotation annotation && !annotation.isSigned();
 
         if (type.equals(BOOLEAN)) {
@@ -462,11 +463,17 @@ public class TupleDomainParquetPredicate
             throw new VerifyException("Impossible boolean statistics");
         }
 
+        boolean readAsUnsigned = unsignedInteger && type.equals(BIGINT) && column.getPrimitiveType().getPrimitiveTypeName() == INT32;
+
         if (type.equals(BIGINT) || type.equals(INTEGER) || type.equals(DATE) || type.equals(SMALLINT) || type.equals(TINYINT)) {
             SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             for (int i = 0; i < minimums.size(); i++) {
                 long min = asLong(minimums.get(i));
                 long max = asLong(maximums.get(i));
+                if (readAsUnsigned) {
+                    min = Integer.toUnsignedLong(toIntExact(min));
+                    max = Integer.toUnsignedLong(toIntExact(max));
+                }
                 if (isStatisticsOverflow(type, min, max) || (unsignedInteger && min >= 0 && max < 0)) {
                     return Domain.create(ValueSet.all(type), hasNullValue);
                 }

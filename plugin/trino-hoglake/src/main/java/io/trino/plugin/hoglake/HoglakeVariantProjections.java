@@ -24,7 +24,6 @@ import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.FieldDereference;
-import io.trino.spi.expression.FunctionName;
 import io.trino.spi.expression.Lambda;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.type.VarcharType;
@@ -38,6 +37,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.spi.expression.StandardFunctions.SUBSCRIPT_FUNCTION_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VariantType.VARIANT;
 
@@ -55,9 +55,6 @@ import static io.trino.spi.type.VariantType.VARIANT;
  */
 final class HoglakeVariantProjections
 {
-    // Connector expressions name builtin functions in lowercase, including operators
-    private static final FunctionName SUBSCRIPT = new FunctionName("$operator$subscript");
-
     private HoglakeVariantProjections() {}
 
     public static Optional<ProjectionApplicationResult<ConnectorTableHandle>> applyProjection(
@@ -143,7 +140,7 @@ final class HoglakeVariantProjections
         List<HoglakeVariantPathStep> path = new ArrayList<>();
         ConnectorExpression current = expression;
         while (current instanceof Call call &&
-                call.getFunctionName().equals(SUBSCRIPT) &&
+                call.getFunctionName().equals(SUBSCRIPT_FUNCTION_NAME) &&
                 call.getType().equals(VARIANT) &&
                 call.getArguments().size() == 2 &&
                 call.getArguments().get(1) instanceof Constant subscript &&

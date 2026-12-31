@@ -76,6 +76,8 @@ public class DuckLakeModule
 
         configBinder(binder).bindConfig(ParquetReaderConfig.class);
         configBinder(binder).bindConfig(ParquetWriterConfig.class);
+        // Data files keep their layout unless page indexes are turned on for the catalog
+        configBinder(binder).bindConfigDefaults(ParquetWriterConfig.class, config -> config.setPageIndexEnabled(false));
 
         binder.bind(PooledDuckLakeConnectionFactory.class).in(Scopes.SINGLETON);
         binder.bind(ConnectionFactory.class).to(PooledDuckLakeConnectionFactory.class).in(Scopes.SINGLETON);

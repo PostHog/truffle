@@ -114,12 +114,13 @@ jobs:
       pull-requests: read # to list changed files of the PR
     runs-on: ubuntu-latest
     outputs:
+      # GitHub lists at most 3000 changed files of a PR, so the filters of a larger one may miss changes. Such a PR runs everything.
       docs: ${{ steps.filter.outputs.docs }}
       non_docs: ${{ steps.filter.outputs.non_docs }}
-      maven: ${{ steps.filter.outputs.maven }}
-      product_tests: ${{ steps.filter.outputs.product_tests }}
-      artifact_checks: ${{ steps.filter.outputs.artifact_checks }}
-      jdbc_compat: ${{ steps.filter.outputs.jdbc_compat }}
+      maven: ${{ steps.filter.outputs.maven == 'true' || github.event.pull_request.changed_files >= 3000 }}
+      product_tests: ${{ steps.filter.outputs.product_tests == 'true' || github.event.pull_request.changed_files >= 3000 }}
+      artifact_checks: ${{ steps.filter.outputs.artifact_checks == 'true' || github.event.pull_request.changed_files >= 3000 }}
+      jdbc_compat: ${{ steps.filter.outputs.jdbc_compat == 'true' || github.event.pull_request.changed_files >= 3000 }}
     steps:
       # The filter lists changed files with the GitHub API for pull requests, but needs a checkout for merge queue runs
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -600,12 +601,14 @@ jobs:
         :trino-exchange-filesystem,
         :trino-http-event-listener,
         :trino-http-server-event-listener,
+        :trino-jmx,
         :trino-ldap-group-provider,
         :trino-opa,
         :trino-password-authenticators,
         :trino-ranger,
         :trino-session-property-managers,
         :trino-spooling-filesystem,
+        :trino-teradata-functions,
         :trino-tpcds,
         :trino-tpch,
         :trino-product-tests,

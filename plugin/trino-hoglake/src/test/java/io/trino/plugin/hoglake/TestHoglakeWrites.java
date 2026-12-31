@@ -45,6 +45,7 @@ import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
 import org.apache.parquet.format.FieldRepetitionType;
 import org.apache.parquet.format.LogicalTypes;
+import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.AfterAll;
@@ -820,7 +821,11 @@ final class TestHoglakeWrites
         List<List<SchemaElement>> schemas = new ArrayList<>();
         for (HoglakeDtos.ScanFile file : files.get(tableName)) {
             try (var input = storage.create(ConnectorIdentity.ofUser("test")).newInputFile(Location.of(file.dataFile().path())).newStream()) {
-                schemas.add(ConnectorTestFixtures.fileMetaData(input.readAllBytes()).getSchema());
+                FileMetaData metadata = ConnectorTestFixtures.fileMetaData(input.readAllBytes());
+                schemas.add(metadata.getSchema());
+                // The connector does not write page indexes
+                assertThat(metadata.getRow_groups()).allSatisfy(rowGroup -> assertThat(rowGroup.getColumns())
+                        .noneMatch(column -> column.isSetColumn_index_offset() || column.isSetOffset_index_offset()));
             }
         }
         assertThat(schemas).isNotEmpty();

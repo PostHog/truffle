@@ -465,7 +465,8 @@ public class TestV2ControlPlane
         TaskId taskId = new TaskId(new StageId(queryId, 1), 0, 0);
         TaskUpdateRequest request = new TaskUpdateRequest(
                 Session.builder(getSession()).setQueryId(queryId).build().toSessionRepresentation(),
-                ImmutableMap.of(),
+                // the coordinator never sends a caller token, but a worker must not use one either
+                ImmutableMap.of("internal$caller_token", "synthetic-token", "internal$caller_token_catalogs", "tpch", "ordinary", "value"),
                 Span.getInvalid(),
                 Optional.of(fragment),
                 ImmutableMap.of(),
@@ -491,6 +492,8 @@ public class TestV2ControlPlane
         assertEventually(() -> assertThat(stream.welcome().inventory())
                 .singleElement()
                 .satisfies(task -> assertThat(task.appliedSequence()).isEqualTo(2)));
+        assertThat(worker.getTaskManager().getQueryContext(queryId).getTaskContextByTaskId(taskId).getSession().getIdentity().getExtraCredentials())
+                .containsExactly(Map.entry("ordinary", "value"));
         // only the command that skipped one is rejected
         assertThat(rejections.poll(10, SECONDS)).extracting(CommandRejected::sequence).isEqualTo(3L);
 

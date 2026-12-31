@@ -375,7 +375,7 @@ public class TestShreddedVariantReader
                 ImmutableList.of(new byte[] {0x14}));
         assertThatThrownBy(() -> readPhysicalColumn(dataSource, "v", ParquetReaderOptions.defaultOptions()))
                 .isInstanceOf(ParquetCorruptionException.class)
-                .hasMessageContaining("VARIANT value is truncated");
+                .hasMessageContaining("Invalid shredded VARIANT: Range [0, 0 + 5) out of bounds for length 1");
 
         // An array whose offsets leave its element one value byte is copied without decoding
         // the element, as in an unshredded column

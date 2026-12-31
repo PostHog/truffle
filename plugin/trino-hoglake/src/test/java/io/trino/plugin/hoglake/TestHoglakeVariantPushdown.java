@@ -337,9 +337,9 @@ final class TestHoglakeVariantPushdown
     @Test
     void prunedColumnCapturedByLambda()
     {
-        // The lambda captures the whole column
+        // The engine offers the subscripts inside the lambda too
         String query = "SELECT CAST(v['a'] AS varchar), transform(ARRAY[1, -1], x -> IF(x > 0, CAST(v['$Browser'] AS varchar), '-')) FROM events";
-        assertThat(explain(query)).doesNotContain("pruned to");
+        assertThat(explain(query)).contains("v:variant pruned to [['a'], ['$Browser']]");
         assertThat(rows(query)).containsExactlyInAnyOrder(
                 List.of("1", List.of("Chrome", "-")),
                 Arrays.asList("one", Arrays.asList(null, "-")),

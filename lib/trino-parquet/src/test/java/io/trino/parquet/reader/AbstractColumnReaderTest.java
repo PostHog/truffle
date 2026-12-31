@@ -479,8 +479,7 @@ public abstract class AbstractColumnReaderTest
         }
         // Read and assert
         reader.setPageReader(getPageReaderMock(pages, getDictionaryPage(dictionaryWriter)), Optional.empty());
-        // When there is a mix of dictionary and non-dictionary pages, we don't produce DictionaryBlock
-        boolean expectsDictionaryBlock = format.expectsDictionaryBlock() && !addOrdinaryPage;
+        int dictionaryRowCount = nullPatterns.size() * pageValueCount;
         int rowCount = pages.size() * pageValueCount;
         int row = 0;
         while (row < rowCount) {
@@ -491,6 +490,9 @@ public abstract class AbstractColumnReaderTest
             Block block = readBlock(reader, readCount);
             // A single value or only nulls are never returned as DictionaryBlock
             if (readCount > 1 && !(block instanceof RunLengthEncodedBlock)) {
+                // When there is a mix of dictionary and non-dictionary pages, only batches from dictionary pages can be DictionaryBlocks
+                boolean expectsDictionaryBlock = format.expectsDictionaryBlock() &&
+                        (!addOrdinaryPage || (producesDictionaryBlocksForMixedEncodings() && row + readCount <= dictionaryRowCount));
                 assertThat(block instanceof DictionaryBlock).isEqualTo(expectsDictionaryBlock);
             }
             for (int position = 0; position < readCount; position++) {

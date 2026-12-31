@@ -19,6 +19,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.ExceededMemoryLimitException;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedException;
 import io.trino.metadata.TestingFunctionResolution;
@@ -255,6 +256,42 @@ public class TestV2TableFinishOperator
                 .toList();
         assertEqualsIgnoreOrder(counts, empty ? ImmutableList.of() : ImmutableList.of(Map.entry("a", 5L), Map.entry("b", 1L)));
         assertThat(published).singleElement().satisfies(page -> assertPageEquals(ImmutableList.of(BIGINT), page, rowPagesBuilder(BIGINT).row(empty ? 0L : 6L).buildPage()));
+    }
+
+    @Test
+    public void testFinishMemoryAccountedAndReleased()
+            throws Exception
+    {
+        AtomicReference<Long> reserved = new AtomicReference<>();
+        TableFinisher finisher = (_, _, _, memory) -> {
+            long before = harness.task().getMemoryReservation().toBytes();
+            memory.setBytes(before + 100_000);
+            reserved.set(harness.task().getMemoryReservation().toBytes() - before);
+            return Optional.empty();
+        };
+        var finish = submit(finisher);
+        finish.awaitSuccess();
+        assertThat(reserved.get()).isGreaterThanOrEqualTo(100_000);
+        assertThat(finish.driver().getMemoryUsage()).isZero();
+    }
+
+    @Test
+    public void testRefusedFinishMemoryFailsAndReleasesMemory()
+    {
+        var finish = submit((_, _, _, memory) -> {
+            memory.setBytes(1L << 50);
+            throw new AssertionError("reservation should fail before publication");
+        });
+        assertThatThrownBy(() -> finish.done().get(10, SECONDS))
+                .rootCause()
+                .isInstanceOf(ExceededMemoryLimitException.class);
+        assertThat(finish.driver().getMemoryUsage()).isZero();
+    }
+
+    private TestingExchangeDriver submit(TableFinisher finisher)
+    {
+        var finish = TableFinishOperator.createOperatorFactory(1, ID, finisher, ImmutableList.of(), ImmutableList.of(), ImmutableList.of(), HASH_STRATEGY_COMPILER, StatisticAggregationsDescriptor.empty(), tableExecuteContextManager, true);
+        return harness.submit(values(rowPagesBuilder(BIGINT, VARBINARY).row(1L, null).row(null, utf8Slice("first")).build()), ImmutableList.of(finish), collect(2, new ArrayList<>()));
     }
 
     /**

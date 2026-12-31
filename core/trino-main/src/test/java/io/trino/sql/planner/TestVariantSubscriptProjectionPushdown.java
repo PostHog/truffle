@@ -33,7 +33,6 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
-import io.trino.spi.expression.FunctionName;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.ir.Cast;
@@ -52,9 +51,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Predicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.expression.StandardFunctions.CAST_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OPERATOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.SUBSCRIPT_FUNCTION_NAME;
 import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -87,8 +88,6 @@ public class TestVariantSubscriptProjectionPushdown
     private static final ColumnHandle PRUNED_VARIANT_COLUMN = new MockConnectorColumnHandle("v_pruned", VARIANT);
     private static final ColumnHandle COMPUTED_COLUMN = new MockConnectorColumnHandle("k_value", VARCHAR);
 
-    // Connector expressions name builtin functions in lowercase, including mangled operator names
-    private static final FunctionName SUBSCRIPT_FUNCTION_NAME = new FunctionName("$operator$subscript");
     private static final ResolvedFunction VARIANT_SUBSCRIPT = new TestingFunctionResolution().resolveOperator(SUBSCRIPT, ImmutableList.of(VARIANT, VARCHAR));
 
     @Test
@@ -97,7 +96,7 @@ public class TestVariantSubscriptProjectionPushdown
         List<List<ConnectorExpression>> projections = new CopyOnWriteArrayList<>();
         try (PlanTester planTester = createPlanTester(projections)) {
             // The engine translates the returned projection back to an expression, which
-            // resolves the lowercase operator name
+            // resolves the standard function name to the operator
             assertPlan(
                     planTester,
                     "SELECT CAST(v['k'] AS varchar) FROM test_table",
@@ -110,13 +109,13 @@ public class TestVariantSubscriptProjectionPushdown
         }
 
         // The engine offers the projection on v once. Later optimizer passes offer the returned
-        // projection on the pruned column again, and the connector must decline it.
+        // projection, or only its subscript, on the pruned column again, and the connector must decline them.
         List<ConnectorExpression> projectionOnVariant = ImmutableList.of(castSubscriptProjection(new Variable("v", VARIANT)));
-        List<ConnectorExpression> projectionOnPruned = ImmutableList.of(castSubscriptProjection(new Variable("pruned", VARIANT)));
+        ConnectorExpression projectionOnPruned = castSubscriptProjection(new Variable("pruned", VARIANT));
         assertThat(projections).containsOnlyOnce(projectionOnVariant);
         assertThat(projections.subList(projections.indexOf(projectionOnVariant) + 1, projections.size()))
                 .isNotEmpty()
-                .containsOnly(projectionOnPruned);
+                .containsOnly(ImmutableList.of(projectionOnPruned), ImmutableList.of(getOnlyElement(projectionOnPruned.getChildren())));
     }
 
     @Test

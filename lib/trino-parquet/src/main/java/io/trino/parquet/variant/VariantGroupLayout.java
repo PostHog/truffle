@@ -294,7 +294,8 @@ public final class VariantGroupLayout
     }
 
     /// Returns the type that reads the group: a row of `metadata`, `value`, and,
-    /// if the group has it, `typed_value`.
+    /// if the group has it, `typed_value`. The object fields have their original names,
+    /// because the footer keeps the case of names inside a variant.
     public RowType physicalType()
     {
         ImmutableList.Builder<RowType.Field> fields = ImmutableList.builder();
@@ -317,7 +318,7 @@ public final class VariantGroupLayout
         return switch (typedValue) {
             case PrimitiveValue primitive -> primitive.type();
             case ObjectValue object -> RowType.from(object.fields().stream()
-                    .map(field -> field(field.name().toLowerCase(ENGLISH), RowType.from(valueFields(field.value()))))
+                    .map(field -> field(field.name(), RowType.from(valueFields(field.value()))))
                     .collect(toImmutableList()));
             case ArrayValue array -> new ArrayType(RowType.from(valueFields(array.element())));
         };
