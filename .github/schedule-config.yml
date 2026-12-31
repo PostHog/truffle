@@ -52,6 +52,8 @@
 - { modules: testing/trino-faulttolerant-tests, profile: default }
 - { modules: testing/trino-tests, shards: 4 }
 # The shards above run everything the module runs by default, including what upstream splits into the test-core,
-# test-execution-and-joins, test-protocol, test-protocol-retrieval and test-v2 profiles. The default run excludes the
-# TPC-H and TPC-DS suites, which replace the SuiteTpch, SuiteTpcds and SuiteParquet product tests.
+# test-execution-and-joins, test-protocol and test-protocol-retrieval profiles. The default run excludes the
+# TPC-H and TPC-DS suites, which replace the SuiteTpch, SuiteTpcds and SuiteParquet product tests, and the V2 engine
+# suites, whose timing suffers from the other suites of a shard.
 - { modules: testing/trino-tests, profile: test-tpc }
+- { modules: testing/trino-tests, profile: test-v2 }

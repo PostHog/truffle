@@ -648,8 +648,9 @@ class TestBuild(unittest.TestCase):
                 [f"test ({mod} ({i}/{total}))" for i in range(1, total + 1)],
             )
 
-        # The module's default run excludes the TPC suites, so only this profile covers them.
+        # The module's default run excludes the TPC and V2 engine suites, so only these profiles cover them.
         self.assertIn("test (testing/trino-tests, test-tpc)", pr_names)
+        self.assertIn("test (testing/trino-tests, test-v2)", pr_names)
 
         # Unshipped connectors and extended hive profiles stay off PRs.
         pr_modules = {item["modules"] for item in pr_matrix["include"]}

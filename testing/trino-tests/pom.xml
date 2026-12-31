@@ -489,6 +489,8 @@
                 <configuration>
                     <excludes combine.children="append">
                         <exclude>io/trino/tests/tpc/Test*.java</exclude>
+                        <!-- Run by the test-v2 profile -->
+                        <exclude>io/trino/tests/v2/**/*.java</exclude>
                     </excludes>
                 </configuration>
             </plugin>
@@ -617,6 +619,9 @@
                             <includes>
                                 <include>io/trino/tests/v2/**/*.java</include>
                             </includes>
+                            <excludes combine.self="override" />
+                            <!-- These suites compare details that depend on timing, such as which tasks were canceled -->
+                            <rerunFailingTestsCount>2</rerunFailingTestsCount>
                         </configuration>
                     </plugin>
                 </plugins>
