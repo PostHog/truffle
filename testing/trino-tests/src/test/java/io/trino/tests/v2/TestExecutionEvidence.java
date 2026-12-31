@@ -20,6 +20,7 @@ import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskState;
+import io.trino.execution.buffer.BufferState;
 import io.trino.spi.QueryId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.tests.v2.ExecutionRoute.OperatorStep;
@@ -265,6 +266,33 @@ public class TestExecutionEvidence
         List<SpanView> missing = ImmutableList.of(spans.getFirst(), span(PIPELINE_SPAN, pipelineAttributes(TASK).build(), 0));
         assertThat(routeViolations(ExecutionRoute.join(QUERY, ImmutableList.of(valuesTask(1)), missing), ImmutableMap.of()))
                 .containsExactly(TASK + " pipeline 0: 1 drivers but 0 V2 driver entries", TASK + " pipeline 0: no native operator attribute");
+    }
+
+    @Test
+    public void testRouteWithTaskCanceledAfterItsWork()
+    {
+        TaskId rootTask = TaskId.valueOf(QUERY + ".0.0.0");
+        // The coordinator can cancel an upstream task that is done before it receives the task's final status
+        assertThat(canceledRoute(TASK, 0, BufferState.FINISHED)).isEmpty();
+        // Work remains, the output was not read, or the task delivers the query output
+        assertThat(canceledRoute(TASK, 1, BufferState.FINISHED)).containsExactly(TASK + ": ended CANCELED");
+        assertThat(canceledRoute(TASK, 0, ABORTED)).containsExactly(TASK + ": ended CANCELED");
+        assertThat(canceledRoute(rootTask, 0, BufferState.FINISHED)).containsExactly(rootTask + ": ended CANCELED");
+    }
+
+    private static List<String> canceledRoute(TaskId taskId, int runningDrivers, BufferState bufferState)
+    {
+        PipelineRoute pipeline = new PipelineRoute(0, 1, 0, runningDrivers, 1 - runningDrivers, valuesTask(1).pipelines().getFirst().operators(), Optional.empty());
+        TaskRoute task = new TaskRoute(
+                taskId,
+                CANCELED,
+                Optional.of(SINGLE_DISTRIBUTION),
+                ImmutableList.of(pipeline),
+                Optional.of(new TaskEnd(0, 0, 0, bufferState, 3, 1, 0, ImmutableSet.of())),
+                Optional.empty());
+        return routeViolations(
+                ExecutionRoute.join(QUERY, ImmutableList.of(task), ImmutableList.of(span(TASK_SPAN, taskAttributes(taskId, "v2").build(), 0), pipelineSpan(taskId, 1, VALUES_BINDINGS))),
+                ImmutableMap.of());
     }
 
     private static List<String> check(int drivers, SpanView... pipelineSpans)

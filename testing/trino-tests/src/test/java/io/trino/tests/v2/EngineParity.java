@@ -26,7 +26,6 @@ import io.trino.execution.StageInfo;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskState;
-import io.trino.execution.buffer.BufferState;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.QueryId;
@@ -39,7 +38,6 @@ import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.tests.v2.ExecutionEvidence.Expectation;
 import io.trino.tests.v2.ExecutionRoute.OperatorStep;
 import io.trino.tests.v2.ExecutionRoute.PipelineRoute;
-import io.trino.tests.v2.ExecutionRoute.TaskEnd;
 import io.trino.tests.v2.ExecutionRoute.TaskRoute;
 
 import java.io.IOException;
@@ -67,6 +65,8 @@ import static io.trino.execution.TaskState.CANCELED;
 import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static io.trino.tests.v2.ExecutionEvidence.ROOT_STAGE;
+import static io.trino.tests.v2.ExecutionEvidence.canceledAfterWorkDone;
 import static io.trino.tests.v2.ExecutionEvidence.disabled;
 import static io.trino.tests.v2.ExecutionEvidence.incompleteStartup;
 import static io.trino.tests.v2.ExecutionEvidence.routeViolations;
@@ -89,8 +89,6 @@ public final class EngineParity
 {
     private static final Logger log = Logger.get(EngineParity.class);
     private static final Duration SETTLE_TIMEOUT = new Duration(30, SECONDS);
-    // The stage whose task delivers the query output
-    private static final int ROOT_STAGE = 0;
     // What sends the client its rows: the stock operator, or the V2 sink that takes over its route
     private static final Set<String> CLIENT_SINKS = ImmutableSet.of("TaskOutputOperator", "TaskOutputSink");
 
@@ -433,21 +431,11 @@ public final class EngineParity
             return;
         }
         assertThat(outcome.route().tasks().stream()
-                .filter(task -> task.state() != FINISHED && !(task.state() == CANCELED && task.stage() != ROOT_STAGE && (testCase.stopsEarly() || workDone(task))))
+                .filter(task -> task.state() != FINISHED && !(testCase.stopsEarly() && task.state() == CANCELED && task.stage() != ROOT_STAGE) && !canceledAfterWorkDone(task))
                 .map(task -> task.taskId() + " " + task.state())
                 .toList())
                 .describedAs("%s: tasks of %s that ended other than finished, or canceled upstream %s\n%s", testCase, outcome.queryId(), testCase.stopsEarly() ? "early or after all their work" : "after all their work", describe(outcome.route()))
                 .isEmpty();
-    }
-
-    /**
-     * Every driver of the task completed and its output buffer finished.
-     */
-    private static boolean workDone(TaskRoute task)
-    {
-        return !task.pipelines().isEmpty()
-                && task.pipelines().stream().allMatch(pipeline -> pipeline.queuedDrivers() == 0 && pipeline.runningDrivers() == 0)
-                && task.end().map(TaskEnd::bufferState).equals(Optional.of(BufferState.FINISHED));
     }
 
     /**

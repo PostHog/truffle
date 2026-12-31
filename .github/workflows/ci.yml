@@ -115,8 +115,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       # GitHub lists at most 3000 changed files of a PR, so the filters of a larger one may miss changes. Such a PR runs everything.
-      docs: ${{ steps.filter.outputs.docs }}
-      non_docs: ${{ steps.filter.outputs.non_docs }}
+      docs: ${{ steps.filter.outputs.docs == 'true' || github.event.pull_request.changed_files >= 3000 }}
+      non_docs: ${{ steps.filter.outputs.non_docs == 'true' || github.event.pull_request.changed_files >= 3000 }}
       maven: ${{ steps.filter.outputs.maven == 'true' || github.event.pull_request.changed_files >= 3000 }}
       product_tests: ${{ steps.filter.outputs.product_tests == 'true' || github.event.pull_request.changed_files >= 3000 }}
       artifact_checks: ${{ steps.filter.outputs.artifact_checks == 'true' || github.event.pull_request.changed_files >= 3000 }}
