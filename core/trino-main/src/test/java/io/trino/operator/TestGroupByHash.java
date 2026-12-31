@@ -522,17 +522,21 @@ public class TestGroupByHash
         Session dictionaryAggregation = Session.builder(TEST_SESSION)
                 .setSystemProperty(DICTIONARY_AGGREGATION, "true")
                 .build();
+        // dictionary aggregation is on by default
+        Session adaptiveLookBack = Session.builder(TEST_SESSION)
+                .setSystemProperty(DICTIONARY_AGGREGATION, "false")
+                .build();
         for (LongKeyType keyType : LONG_KEY_TYPES) {
             for (boolean addPage : new boolean[] {false, true}) {
                 // a dictionary is small up to half of the page
-                assertLongDictionaryLookBack(TEST_SESSION, keyType.type(), 100, addPage, true);
-                assertLongDictionaryLookBack(TEST_SESSION, keyType.type(), 99, addPage, false);
+                assertLongDictionaryLookBack(adaptiveLookBack, keyType.type(), 100, addPage, true);
+                assertLongDictionaryLookBack(adaptiveLookBack, keyType.type(), 99, addPage, false);
                 assertLongDictionaryLookBack(dictionaryAggregation, keyType.type(), 99, addPage, true);
             }
         }
 
         // small pages over a large dictionary start the look-back once it has at most four entries for each of their rows
-        GroupByHash groupByHash = createLongGroupByHash(BIGINT);
+        GroupByHash groupByHash = createLongGroupByHash(adaptiveLookBack, BIGINT);
         groupByHash = assertLookBackStartsOnPage(groupByHash, createLongSequenceBlock(0, 120), 3);
         assertLookBackStartsOnPage(groupByHash, createLongSequenceBlock(0, 121), 4);
     }

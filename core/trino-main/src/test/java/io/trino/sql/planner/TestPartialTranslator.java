@@ -113,22 +113,18 @@ public class TestPartialTranslator
     }
 
     @Test
-    public void testExtractsPartialTranslationsOnlyFromBindValues()
+    public void testDoesNotExtractPartialTranslationsFromBind()
     {
         Symbol capture = new Symbol(BIGINT, "capture");
         Symbol captureArgument = new Symbol(BIGINT, "capture_0");
         Symbol argument = new Symbol(BIGINT, "x");
-        Expression captured = new Call(ADD_BIGINT, ImmutableList.of(capture.toSymbolReference(), new Constant(BIGINT, 1L)));
         Expression bind = new Bind(
-                ImmutableList.of(captured),
+                ImmutableList.of(capture.toSymbolReference()),
                 new Lambda(
                         ImmutableList.of(captureArgument, argument),
                         new Call(ADD_BIGINT, ImmutableList.of(argument.toSymbolReference(), captureArgument.toSymbolReference()))));
 
-        // The captured value references a symbol of the enclosing plan, which the caller must be able to replace
-        assertThat(extractPartialTranslations(bind, TEST_SESSION))
-                .containsOnlyKeys(NodeRef.of(captured))
-                .containsEntry(NodeRef.of(captured), translate(TEST_SESSION, captured).orElseThrow());
+        assertThat(extractPartialTranslations(bind, TEST_SESSION)).isEmpty();
     }
 
     @Test

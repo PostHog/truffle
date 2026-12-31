@@ -666,6 +666,10 @@ public class TestHttpRemoteTask
                     RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), callerSession(), new TaskId(new StageId("race", 1), attempt, 0), COORDINATOR_NODE);
                     testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
                     remoteTask.start();
+                    // An update is not sent once termination starts, so let the first one through in some attempts
+                    if (attempt % 4 < 2) {
+                        poll(() -> !testingTaskResource.getTaskUpdateRequests().isEmpty());
+                    }
                     // Updates are sent while the task is aborted or cancelled
                     CountDownLatch go = new CountDownLatch(1);
                     Future<?> updates = executor.submit(() -> {

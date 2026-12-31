@@ -2368,7 +2368,7 @@ public class DuckLakeMetadata
                 || type.equals(INTEGER)
                 || type.equals(BIGINT)
                 || type.equals(BOOLEAN)
-                || type instanceof VarcharType varcharType && varcharType.isUnbounded()
+                || (type instanceof VarcharType varcharType && varcharType.isUnbounded())
                 || isTemporalType(type);
     }
 
