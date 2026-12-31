@@ -448,6 +448,9 @@ public class TestTupleDomainParquetPredicate
         assertThat(getDomain(columnDescriptor, BIGINT, 10, intColumnStats((int) 3000000000L, (int) 4294967295L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(BIGINT, 3000000000L, true, 4294967295L, true)), false));
         assertThat(getDomain(columnDescriptor, BIGINT, 10, intColumnStats(0, (int) 4294967295L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(BIGINT, 0L, true, 4294967295L, true)), false));
 
+        // bounds of 1 and 3000000000 that a writer ordered as signed do not limit the unsigned values
+        assertThat(getDomain(columnDescriptor, BIGINT, 10, intColumnStats((int) 3000000000L, 1), ID, UTC)).isEqualTo(notNull(BIGINT));
+
         // 3000000000 and 4294967295 are read as -1294967296 and -1
         assertThat(getDomain(columnDescriptor, INTEGER, 10, intColumnStats((int) 3000000000L, (int) 4294967295L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(INTEGER, -1294967296L, true, -1L, true)), false));
         // 0 and 4294967295 straddle the sign bit, so the values between them are read on both sides of zero

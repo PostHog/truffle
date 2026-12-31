@@ -471,6 +471,11 @@ public class TupleDomainParquetPredicate
                 long min = asLong(minimums.get(i));
                 long max = asLong(maximums.get(i));
                 if (readAsUnsigned) {
+                    // Only a writer that ordered the bounds as signed can put them on these sides of the sign bit,
+                    // and such bounds do not limit the unsigned values
+                    if (min < 0 && max >= 0) {
+                        return Domain.create(ValueSet.all(type), hasNullValue);
+                    }
                     min = Integer.toUnsignedLong(toIntExact(min));
                     max = Integer.toUnsignedLong(toIntExact(max));
                 }
