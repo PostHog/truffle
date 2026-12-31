@@ -247,12 +247,12 @@ public final class PredicateUtils
                 if (options.isUseColumnIndex()) {
                     columnIndex = singlePredicate
                             ? getColumnIndexStore(
-                                    dataSource,
-                                    block,
-                                    columnsRead,
-                                    getColumnPaths(candidateColumns.get()),
-                                    parquetMetadata.getDecryptionContext(),
-                                    parquetMetadata.getPrefetchedPageIndexes())
+                            dataSource,
+                            block,
+                            columnsRead,
+                            getColumnPaths(candidateColumns.get()),
+                            parquetMetadata.getDecryptionContext(),
+                            parquetMetadata.getPrefetchedPageIndexes())
                             : indexStore.get();
                 }
                 Optional<BloomFilterStore> bloomFilterStore = getBloomFilterStore(dataSource, block, parquetTupleDomain, options, parquetMetadata.getDecryptionContext());

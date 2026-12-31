@@ -403,7 +403,7 @@ public class TestShreddedVariantReader
                 .hasMessageContaining("Dictionary offsets must not decrease");
     }
 
-    /// Writes a VARIANT group with only `metadata` and `value` columns, which the
+    /// Writes a VARIANT group with only the metadata and value columns, which the
     /// shredded reader also reads.
     private static ParquetDataSource writeUnshreddedVariants(List<byte[]> metadata, List<byte[]> values)
             throws IOException
