@@ -657,7 +657,7 @@ public class TestHttpRemoteTask
             throws Exception
     {
         CoordinatorTaskCredentials coordinatorTaskCredentials = new CoordinatorTaskCredentials(true);
-        int updatesSent = 0;
+        int racingUpdatesSent = 0;
         try (ExecutorService executor = Executors.newFixedThreadPool(2)) {
             for (int attempt = 0; attempt < 30; attempt++) {
                 TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
@@ -670,18 +670,24 @@ public class TestHttpRemoteTask
                     if (attempt % 4 < 2) {
                         poll(() -> !testingTaskResource.getTaskUpdateRequests().isEmpty());
                     }
+                    int updatesBeforeRace = testingTaskResource.getTaskUpdateRequests().size();
                     // Updates are sent while the task is aborted or cancelled
                     CountDownLatch go = new CountDownLatch(1);
                     Future<?> updates = executor.submit(() -> {
                         go.await();
                         for (int split = 0; split < 20; split++) {
                             remoteTask.addSplits(ImmutableMultimap.of(TABLE_SCAN_NODE_ID, new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit())));
+                            // Spread the splits over several updates
+                            Thread.sleep(1);
                         }
                         return null;
                     });
                     boolean abort = attempt % 2 == 0;
+                    int terminationDelayMillis = attempt % 10;
                     Future<?> termination = executor.submit(() -> {
                         go.await();
+                        // Terminate at different points among the updates
+                        Thread.sleep(terminationDelayMillis);
                         if (abort) {
                             remoteTask.abort();
                         }
@@ -696,15 +702,15 @@ public class TestHttpRemoteTask
                     poll(() -> remoteTask.getTaskStatus().state().isDone());
                     // A leaked entry is never removed, so this fails rather than waits forever
                     poll(() -> coordinatorTaskCredentials.size() == 0);
-                    updatesSent += testingTaskResource.getTaskUpdateRequests().size();
+                    racingUpdatesSent += testingTaskResource.getTaskUpdateRequests().size() - updatesBeforeRace;
                 }
                 finally {
                     httpRemoteTaskFactory.stop();
                 }
             }
         }
-        // Some updates got through before termination, so entries were registered and removed
-        assertThat(updatesSent).isPositive();
+        // Some updates were sent while the task was terminated, so entries were registered and removed
+        assertThat(racingUpdatesSent).isPositive();
         assertThat(coordinatorTaskCredentials.size()).isZero();
     }
 
